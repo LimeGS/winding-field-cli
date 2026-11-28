@@ -400,6 +400,34 @@ def test_render_ct_defaults_to_sheet_with_slim(tmp_path, monkeypatch, extra, wan
     assert seen["flattening_scope"] == want
 
 
+def test_render_ct_time_limit_defaults_to_twelve_hours_and_takes_an_extension(
+    tmp_path, monkeypatch
+):
+    import winding_field.native_pipeline as native_pipeline
+    import winding_field.workflow as workflow
+    from winding_field import scroll
+
+    seen = []
+    monkeypatch.setattr(
+        native_pipeline,
+        "render_mesh",
+        lambda reader, output, volume, config: seen.append(config) or dict(status="COMPLETE"),
+    )
+    monkeypatch.setattr(workflow, "open_volume", lambda config: _NoVolume())
+    args = _render_args(tmp_path)
+    scroll.render_ct(args)
+    again = ["render-ct", "--mesh", args.mesh, "--source", "unused", "--render-pitch-um", "0.5",
+             "--output", args.output]  # fmt: skip
+    extended = [*again, "--surface-time-limit", "600", "--extra-surface-seconds", "90"]
+    scroll.render_ct(scroll._parser().parse_args(extended))
+    assert [c["surface_time_limit_s"] for c in seen] == [43200.0, 600.0]
+    assert [c["extra_surface_seconds"] for c in seen] == [0.0, 90.0]
+    # The extension is not a setting: the output's identity stays the one it was made with.
+    settings = native_pipeline._settings(seen[1])
+    assert "extra_surface_seconds" not in settings
+    assert settings == native_pipeline._settings(dict(seen[1], extra_surface_seconds=0.0))
+
+
 class _NoVolume:
     remote = False
 
@@ -415,6 +443,11 @@ class _NoVolume:
         (dict(status="PARTIAL", coverage_fraction=0.125, coverage_target=1.0, target_met=False,
               elapsed_s=1800.0), 4, "only 12.5% of the mesh area was flattened"),
         (dict(status="PAUSED", reason="TIME_LIMIT", elapsed_s=1800.0), 4, "TIME_LIMIT"),
+        (dict(status="PAUSED", reason="TIME_LIMIT", elapsed_s=43200.5, time_limit_s=43200.0), 4,
+         "(time limit 43200 s). Repeat the same command with --extra-surface-seconds N"),
+        (dict(status="PAUSED", reason="STOP", elapsed_s=12.0, time_limit_s=43200.0), 4,
+         "render paused (STOP) before the level finished: no LEVEL.json; components already "
+         "published are kept"),
         # A full map without CT contrast is PARTIAL but not short of its coverage target.
         (dict(status="PARTIAL", coverage_fraction=1.0, coverage_target=1.0, target_met=True), 0,
          None),

@@ -316,9 +316,8 @@ the remaining repeated decodes (25.0 s against 33.8 s on the first 1,612 tiles).
   follows world +Z on every level. A piece that cannot be flattened whole (a failed
   or folded solve) uses the chart route under its own component and is listed in
   `LEVEL.json` → `sheet_flatten.fallback`; per-piece iterations and edge-stretch/area
-  percentiles are in `sheet_flatten.pieces`. It needs `--flattening-method slim` and,
-  for multi-million-face meshes, a larger `--surface-time-limit`. Pieces are cut and
-  seeded before any is solved; while that runs, `STATUS.json` → `sheet_progress`
+  percentiles are in `sheet_flatten.pieces`. It needs `--flattening-method slim`. Pieces
+  are cut and seeded before any is solved; while that runs, `STATUS.json` → `sheet_progress`
   (also in `work.sqlite` state) counts `prepared` and `finished` pieces out of
   `pieces`. Pieces without a whole-sheet seed share Flatboi calls (up to 65,536
   faces each). `--flatten-workers N` cuts and seeds pieces in N processes with the
@@ -326,12 +325,21 @@ the remaining repeated decodes (25.0 s against 33.8 s on the first 1,612 tiles).
   uses a core. Pass
   `--flattening-scope charts` to reproduce a render made before 2.0.0 (its identity has
   no scope key, so a resume with the new default is refused).
+- **Time limit: 12 h per level, extendable.** `--surface-time-limit` (default 43200
+  active seconds, accumulated over every invocation on the same output) bounds one level.
+  A 32 M-face PHerc0175A level took just over 4 h on one core (flatten 1.6 h, then its
+  8,086 small components published one by one). The limit is part of the output's
+  identity, so a paused output is not continued with a larger one: repeat the **same
+  command** with `--extra-surface-seconds N`, which adds N seconds to that output's limit
+  and records it (`LEVEL.json` → `time_extensions`), like `resume
+  --extra-surface-seconds` for a run. What was published before the pause is kept.
 - **A short render is an error.** When the result is `PAUSED` (time limit or STOP) or
-  flattens less than `--coverage-target` of the mesh area, `render-ct` still writes
-  `LEVEL.json` and the JSON result, prints `scroll: WARNING ...` with the flattened
-  percentage on stderr and exits 4. A chart render that hits the UV budget (60 % of
-  `--surface-time-limit`) renders only the charts it flattened, so a 12 % mosaic no
-  longer passes as a success.
+  flattens less than `--coverage-target` of the mesh area, `render-ct` prints the JSON
+  result and `scroll: WARNING ...` on stderr and exits 4. A paused level has no
+  `LEVEL.json` yet; its components published so far stay in the output. A chart render
+  that hits the UV budget (60 % of the time limit) renders only the charts it flattened
+  and writes `LEVEL.json` with the flattened percentage, so a 12 % mosaic no longer
+  passes as a success.
 
   On a synthetic 20 × 14 mm curved, non-developable sheet (radius 8 mm, 80 µm bumps),
   decimated 1/9 to 51,800 faces and rasterized at 8.64 µm:
