@@ -67,6 +67,14 @@ def _settings(config):
             cut="holes-kept-igl-cut-to-disk",
             layout="v-follows-world-z",
         )
+    if config.get("main_sheet_only") is not None:
+        if type(config["main_sheet_only"]) is not bool:
+            raise ValueError("main_sheet_only must be a boolean")
+        if config["main_sheet_only"]:
+            if scope != "sheet":
+                raise ValueError("main_sheet_only requires flattening_scope sheet")
+            # Opt-in: recorded only when enabled, so other identities are unchanged.
+            result["main_sheet_only"] = True
     # Opt-in render storage/output modes; absent keys keep existing identities unchanged.
     for key in ("render_keep_xyz", "render_tiled"):
         if key in config:
@@ -189,7 +197,12 @@ def _geometry_and_render(
 
         # One global map per connected piece; charts are stored already assembled.
         flatten_sheet(
-            reader, store, settings["chart_faces"], offline=offline, workers=flatten_workers
+            reader,
+            store,
+            settings["chart_faces"],
+            offline=offline,
+            workers=flatten_workers,
+            main_only=settings.get("main_sheet_only", False),
         )
         if until == "flatten":
             return None
@@ -261,15 +274,24 @@ def _geometry_and_render(
         for c in rendered["components"]
     )
     textured = settings.get("ct_texture", True)
-    complete = mapped["coverage_fraction"] >= 1.0 - 1e-12 and (usable or not textured) and all_tiff
+    covered = mapped["coverage_fraction"]
     if sheet:
         rendered = dict(rendered, sheet_flatten=store.get("sheet_flatten"))
+    if settings.get("main_sheet_only", False):
+        # The level is measured against what was asked for: the main piece without the
+        # faces it gave up. coverage_fraction stays the fraction of the whole level.
+        selected = mapped["source_area"] - rendered["sheet_flatten"]["skipped"]["area"]
+        covered = min(1.0, mapped["mapped_area"] / selected)
+        rendered.update(
+            main_sheet_only=True, selected_area=selected, selected_coverage_fraction=covered
+        )
+    complete = covered >= 1.0 - 1e-12 and (usable or not textured) and all_tiff
     return dict(
         mapped,
         **rendered,
         status="COMPLETE" if complete else "PARTIAL",
         coverage_target=target,
-        target_met=mapped["coverage_fraction"] + 1e-12 >= target,
+        target_met=covered + 1e-12 >= target,
         usable_render=usable,
         usable_render_reason=None
         if usable

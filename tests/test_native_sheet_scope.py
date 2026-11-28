@@ -423,9 +423,102 @@ def test_render_ct_time_limit_defaults_to_twelve_hours_and_takes_an_extension(
     assert [c["surface_time_limit_s"] for c in seen] == [43200.0, 600.0]
     assert [c["extra_surface_seconds"] for c in seen] == [0.0, 90.0]
     # The extension is not a setting: the output's identity stays the one it was made with.
-    settings = native_pipeline._settings(seen[1])
+    # Checked with LSCM settings: SLIM ones exist only where Flatboi does (Linux x86_64).
+    plain = dict(seen[1], flattening_method="default", flattening_scope=None)
+    settings = native_pipeline._settings(plain)
     assert "extra_surface_seconds" not in settings
-    assert settings == native_pipeline._settings(dict(seen[1], extra_surface_seconds=0.0))
+    assert settings == native_pipeline._settings(dict(plain, extra_surface_seconds=0.0))
+
+
+def test_render_ct_main_sheet_only_is_an_opt_in_setting_of_the_sheet_scope(tmp_path, monkeypatch):
+    import winding_field.native_pipeline as native_pipeline
+    import winding_field.workflow as workflow
+    from winding_field import scroll
+
+    seen = []
+    monkeypatch.setattr(
+        native_pipeline,
+        "render_mesh",
+        lambda reader, output, volume, config: seen.append(config) or dict(status="COMPLETE"),
+    )
+    monkeypatch.setattr(workflow, "open_volume", lambda config: _NoVolume())
+    args = _render_args(tmp_path)
+    scroll.render_ct(args)
+    only = ["render-ct", "--mesh", args.mesh, "--source", "unused", "--render-pitch-um", "0.5",
+            "--output", args.output, "--main-sheet-only"]  # fmt: skip
+    scroll.render_ct(scroll._parser().parse_args(only))
+    assert "main_sheet_only" not in seen[0] and seen[1]["main_sheet_only"] is True
+    # Outside the sheet scope it is refused, and off it leaves the settings as they were.
+    assert native_pipeline._settings({"main_sheet_only": False}) == native_pipeline._settings({})
+    with pytest.raises(ValueError, match="requires flattening_scope sheet"):
+        native_pipeline._settings({"main_sheet_only": True})
+    with pytest.raises(ValueError, match="must be a boolean"):
+        native_pipeline._settings({"main_sheet_only": 1})
+
+
+def test_main_sheet_only_is_recorded_in_the_sheet_settings_only_when_enabled(
+    flatboi_app,  # noqa: F811
+):
+    from winding_field.native_pipeline import _settings
+
+    # Recorded only when enabled, so every other output keeps its identity.
+    sheet = {"flattening_method": "slim", "flattening_scope": "sheet"}
+    settings = _settings(sheet)
+    assert _settings(dict(sheet, main_sheet_only=False)) == settings
+    assert _settings(dict(sheet, main_sheet_only=True)) == dict(settings, main_sheet_only=True)
+    with pytest.raises(ValueError, match="must be a boolean"):
+        _settings(dict(sheet, main_sheet_only=1))
+
+
+def test_render_ct_main_sheet_only_renders_the_largest_piece_and_reports_the_rest(
+    tmp_path,
+    monkeypatch,
+    flatboi_app,  # noqa: F811
+):
+    from test_native_render import analytic_ct
+    from winding_field import scroll
+    import winding_field.workflow as workflow
+
+    # Two flat pieces, the larger one second: 2 * 8 * 6 and 2 * 3 * 3 faces of area 1/2.
+    # Flat in z like plane_bundle: their outlines fall on pixel borders, so no TIFXYZ cell
+    # straddles one (such a cell is left out and makes the level PARTIAL).
+    large = np.array([[x, y, 4.0] for y in range(1, 8) for x in range(2, 11)], float)
+    small = np.array([[x, y, 8.0] for y in range(1, 5) for x in range(2, 6)], float)
+    faces = np.concatenate([grid_faces(4, 4), grid_faces(9, 7) + len(small)])
+    mesh = bundle(tmp_path, np.concatenate([small, large]), faces)
+    volume = analytic_ct(tmp_path)
+    monkeypatch.setattr(workflow, "open_volume", lambda config: volume.thing)
+
+    def render(output, *extra):
+        argv = ["render-ct", "--mesh", str(mesh), "--source", "unused", "--no-ct-texture",
+                "--render-pitch-um", "0.5", "--chart-faces", "16", "--flattening-scope", "sheet",
+                "--output", str(tmp_path / output), *extra]  # fmt: skip
+        args = scroll._parser().parse_args(argv)
+        return args, scroll.render_ct(args)
+
+    _, full = render("full")
+    assert full["status"] == "COMPLETE" and len(full["components"]) == 2
+    assert "skipped" not in full["sheet_flatten"] and "main_sheet_only" not in full
+    args, result = render("main", "--main-sheet-only")
+    assert result["status"] == "COMPLETE" and result["target_met"] is True
+    assert scroll.render_short(result) is None
+    assert result["main_sheet_only"] is True and len(result["components"]) == 1
+    (piece,) = result["sheet_flatten"]["pieces"]
+    assert piece["faces"] == 96 and result["sheet_flatten"]["fallback"] == []
+    assert result["sheet_flatten"]["skipped"] == dict(pieces=1, faces=18, area=pytest.approx(9.0))
+    # The level-wide fraction stays honest; the target is met on the main piece.
+    assert result["coverage_fraction"] == pytest.approx(48 / 57)
+    assert result["selected_area"] == pytest.approx(48.0)
+    assert result["selected_coverage_fraction"] == pytest.approx(1.0)
+    assert result["components"][0]["tifxyz"]["status"] == "WRITTEN"
+    level = json.loads((tmp_path / "main" / "LEVEL.json").read_text())
+    assert level["sheet_flatten"]["skipped"]["pieces"] == 1 and level["main_sheet_only"] is True
+    identity = json.loads((tmp_path / "main" / "IDENTITY.json").read_text())
+    assert identity["settings"]["main_sheet_only"] is True
+    assert scroll.render_ct(args)["status"] == "COMPLETE"  # verified, not redone
+    args.main_sheet_only = False
+    with pytest.raises(ValueError, match="identity"):
+        scroll.render_ct(args)
 
 
 class _NoVolume:
@@ -442,6 +535,9 @@ class _NoVolume:
          None),
         (dict(status="PARTIAL", coverage_fraction=0.125, coverage_target=1.0, target_met=False,
               elapsed_s=1800.0), 4, "only 12.5% of the mesh area was flattened"),
+        (dict(status="PARTIAL", coverage_fraction=0.5, selected_coverage_fraction=0.25,
+              coverage_target=1.0, target_met=False, elapsed_s=10.0), 4,
+         "only 25.0% of the main sheet area was flattened"),
         (dict(status="PAUSED", reason="TIME_LIMIT", elapsed_s=1800.0), 4, "TIME_LIMIT"),
         (dict(status="PAUSED", reason="TIME_LIMIT", elapsed_s=43200.5, time_limit_s=43200.0), 4,
          "(time limit 43200 s). Repeat the same command with --extra-surface-seconds N"),
