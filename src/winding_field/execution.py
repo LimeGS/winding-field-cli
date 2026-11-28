@@ -25,6 +25,7 @@ EXECUTION = {
     "constraint_cache_bytes": (),
     "observation_cache_bytes": (),
     "field_cache_bytes": (),
+    "field_observation_disk": (),
     # Field CPU preparation pool (test_perf_equivalence.py).
     "field_cpu_workers": (),
     "field_cpu_buffer_bytes": (),
