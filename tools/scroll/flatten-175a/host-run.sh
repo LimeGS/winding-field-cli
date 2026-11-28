@@ -8,7 +8,8 @@
 #   bash host-run.sh stop                      no new levels start; running ones finish
 #   bash host-run.sh upload                    rolling upload of finished levels to HF; needs the
 #                                              token in $R/hf-token (mode 600; never printed)
-# R=/workspace/175a by default. SHARD=i/n as in extract-flatten.sh (0-1/5 = 2 of every 5 levels).
+# R=/workspace/175a by default. SHARD=i/n as in extract-flatten.sh (0-1/5 = 2 of every 5 levels),
+# or LIST=file with this host's W values instead of a shard.
 set -euo pipefail
 R=${R:-/workspace/175a}
 PKG=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -38,7 +39,7 @@ PY
 case "${1:-}" in
   plan)
     facts
-    DRY=1 J=1 SHARD="$SHARD" bash "$PKG/extract-flatten.sh" "$R/levels" "$OUT" | head -4
+    DRY=1 J=1 SHARD="$SHARD" LIST="${LIST:-}" bash "$PKG/extract-flatten.sh" "$R/levels" "$OUT" | head -4
     echo "suggested J: the smaller of the levels of this host and the two limits above; pass it as J=..."
     ;;
   start)
@@ -46,8 +47,8 @@ case "${1:-}" in
     [ -f "$R/marks/levels" ] || { echo "host-setup.sh has not finished" >&2; exit 1; }
     mkdir -p "$OUT"
     if pgrep -f "extract-flatten.sh $R/levels" >/dev/null; then echo "already running" >&2; exit 1; fi
-    echo "$(date -u +%FT%TZ) start SHARD=$SHARD J=$J commit $(git -C "$R/cli" rev-parse HEAD)" >> "$R/launches.log"
-    PUBLISHED="$R/levels/published-obj.json" J="$J" SHARD="$SHARD" PITCH_UM=34.56 \
+    echo "$(date -u +%FT%TZ) start SHARD=$SHARD LIST=${LIST:-} J=$J commit $(git -C "$R/cli" rev-parse HEAD)" >> "$R/launches.log"
+    PUBLISHED="$R/levels/published-obj.json" J="$J" SHARD="$SHARD" LIST="${LIST:-}" PITCH_UM=34.56 \
       setsid nohup bash "$PKG/extract-flatten.sh" "$R/levels" "$OUT" >> "$R/run.log" 2>&1 < /dev/null &
     # Metrics once a minute (read-only): load, memory, disk, processes. For the timing report.
     if ! pgrep -f "175a-metrics-loop" >/dev/null; then
