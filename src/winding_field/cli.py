@@ -712,6 +712,15 @@ def main(argv=None):
                 "the field starts (a run prepared on a CPU host, solved on a GPU host)",
             )
             p.add_argument(
+                "--set",
+                action="append",
+                default=[],
+                metavar="KEY=VALUE",
+                help="change an execution setting (memory, caches, CPU workers, disk reserve) "
+                "for the rest of the run; recorded in RUN.json execution_changes. Settings "
+                "that define the numerical problem are refused (see winding_field/execution.py)",
+            )
+            p.add_argument(
                 "--field-sweeps",
                 type=int,
                 help="absolute total sweep budget: continue a field (also a finished ordinary one) from its checkpoint; retries do not add sweeps",
@@ -1341,6 +1350,7 @@ def main(argv=None):
             )
             result = run(config)
         else:
+            from .execution import parse_assignments
             from .workflow import run
 
             root = Path(args.run).expanduser().resolve()
@@ -1381,6 +1391,7 @@ def main(argv=None):
                     field_sweeps=getattr(args, "field_sweeps", None),
                     offline=args.offline,
                     device=resolve_device(args.device) if getattr(args, "device", None) else None,
+                    execution=parse_assignments(getattr(args, "set", None)) or None,
                 )
         print(json.dumps(result, indent=2, allow_nan=False))
         if args.command == "doctor" and not result.get("preflight", {}).get("ready", True):
