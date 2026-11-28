@@ -43,4 +43,4 @@ Output per level in `$R/out/W<w>/`: `mesh/` (OBJ, `MESH.json`), `flat/LEVEL.json
 `lists/level-faces.json` has the faces of each published level (2,235 M in all; W −50 is the
 largest with 36.8 M, W −127 the smallest with 2.5 M). Work and peak memory per level scale
 with it. `lists/*.txt` are `LIST` files for a pair of hosts of different speed: the slow host
-takes the smallest levels up to its share of the memory channels and of its RAM.
+takes the smallest levels up to its share of the memory channels and of its RAM (`assign.py`).
