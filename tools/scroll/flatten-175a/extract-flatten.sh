@@ -16,6 +16,9 @@
 #              i may be a list or range for uneven hosts: SHARD=0-3/11 takes 4 of every 11
 #              levels (e.g. three hosts with 16, 16 and 12 memory channels: 0-3/11, 4-7/11, 8-10/11)
 #   W_FROM/W_TO  inclusive W range, applied before the shard
+#   LIST=file  this host takes exactly the W values in the file (whitespace separated), in
+#              that order, instead of a shard: for hosts of different speed (small levels to
+#              the slow one)
 #   DRY=1  print the level list and the node plan, run nothing
 # Needs CLI >= the commit with `render-ct --main-sheet-only` (and the 12 h default limit).
 # Per level: wf prepared mesh (single level) -> wf scroll render-ct --no-ct-texture --main-sheet-only
@@ -81,7 +84,7 @@ one() {
 export -f one
 
 # Levels of this host, then one list per NUMA node (round robin), with that node's allowed CPUs.
-PLAN=$(python3 - "$LEVELDIR/LEVELS.json" "$SHARD" "$W_FROM" "$W_TO" <<'PY'
+PLAN=$(python3 - "$LEVELDIR/LEVELS.json" "$SHARD" "$W_FROM" "$W_TO" "${LIST:-}" <<'PY'
 import glob, json, os, sys
 levels = sorted(json.load(open(sys.argv[1]))["W"])
 part, _, n = sys.argv[2].partition("/")
@@ -92,6 +95,12 @@ for piece in part.split(","):
 lo, hi = int(sys.argv[3]), int(sys.argv[4])
 assert offsets and all(0 <= i < n for i in offsets), "SHARD=i/n needs 0 <= i < n (i: 2, 0-3 or 0,5)"
 mine = [w for k, w in enumerate(w for w in levels if lo <= w <= hi) if k % n in offsets]
+if sys.argv[5]:
+    assert sys.argv[2] == "0/1", "LIST and SHARD are alternatives"
+    listed = [int(v) for v in open(sys.argv[5]).read().split()]
+    unknown = sorted(set(listed) - set(levels))
+    assert not unknown and len(set(listed)) == len(listed), f"LIST: unknown or repeated levels {unknown}"
+    mine = [w for w in listed if lo <= w <= hi]
 allowed = os.sched_getaffinity(0)
 nodes = []
 for path in sorted(glob.glob("/sys/devices/system/node/node[0-9]*/cpulist")):

@@ -19,7 +19,7 @@ split the levels over the hosts in proportion to their channels (`SHARD`).
 | `configs_175a.py` | the 98 requests, equal to the published `surfaces/W<w>/config.json` except `field.path` |
 | `published_obj.py` | sha256 of the published OBJs; each re-extracted OBJ is compared with it (`MESHDIFF`) |
 | `calibrate.sh` | `bash calibrate.sh K [N]`: K pinned SLIM solves of the W −66 benchmark, seconds per iteration |
-| `host-run.sh` | `plan`, `start` (needs `SHARD` and `J`), `status`, `stop`, `upload` |
+| `host-run.sh` | `plan`, `start` (needs `J`, and `SHARD` or `LIST`), `status`, `stop`, `upload` |
 | `extract-flatten.sh` | the batch: one process per level, pinned per NUMA node, resumable |
 | `upload_levels.py` | rolling upload of the products of finished levels (about 15 files, 230 MB per level) |
 | `summary.py` | one line per level |
