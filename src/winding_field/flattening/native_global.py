@@ -64,6 +64,10 @@ class _NeedsDisk(Exception):
     """A piece flattened with its holes kept came out distorted: cut it to a disk."""
 
 
+class _HandlesLeft(ValueError):
+    """A piece kept handles and no cut left it whole: a disk cut through them collapses."""
+
+
 def _manifold_pieces(faces):
     """Split vertices so faces meet only across regular edges; group faces into pieces.
 
@@ -651,12 +655,16 @@ def _prepare(vertices, faces, minimal, check, unroll=False):
 
     try:
         with tempfile.TemporaryDirectory(prefix="sheet-seed-") as scratch:
-            made = seeded = rows = handles = None
+            made = seeded = rows = handles = holes_error = None
             if minimal:
                 try:
                     made, seeded, rows, handles = _keep_holes(vertices, faces, check, unroll)
-                except ValueError:
-                    seeded = None
+                except _HandlesLeft:
+                    # Charts: the disk cut below would run through the handles.
+                    raise
+                except ValueError as error:
+                    # Kept for the receipt: the disk map below is gated in ``commit``.
+                    seeded, holes_error = None, str(error) or type(error).__name__
             if seeded:
                 (cut, topology), (seed, initialization) = made, seeded
             elif unroll:
@@ -681,6 +689,7 @@ def _prepare(vertices, faces, minimal, check, unroll=False):
             minimal=bool(seeded),
             rows=rows,
             handles=handles,
+            holes_error=holes_error,
         )
     except (ValueError, RuntimeError, MemoryError) as error:
         return dict(error=str(error) or type(error).__name__)
@@ -700,6 +709,7 @@ def _keep_holes(vertices, faces, check, unroll=False):
     faces = faces.astype(np.int64, copy=False)
     world, f, up, rows = vertices, faces, None, None
     aside, handles = handle_collars(vertices, faces, check)
+    genus, left = int(handles["genus"]), int(handles["genus_left"])
     if aside.any():
         world, f, up, rows = _part(vertices, faces, np.flatnonzero(~aside))
         lengths = handles.pop("loop_length")
@@ -707,6 +717,7 @@ def _keep_holes(vertices, faces, check, unroll=False):
             genus=handles["genus"],
             loops=handles["loops"],
             genus_left=handles["genus_left"],
+            **({"long_loops": handles["long_loops"]} if handles["long_loops"] else {}),
             collar_faces=handles["collar_faces"],
             rounds=len(handles["rounds"]),
             loop_length=dict(
@@ -717,7 +728,16 @@ def _keep_holes(vertices, faces, check, unroll=False):
         )
     else:
         handles = None
-    made = _minimal_cut(world, f, check, rows is not None)
+    try:
+        made = _minimal_cut(world, f, check, rows is not None)
+    except ValueError as error:
+        if left:
+            # 175A W -81: 118 handles, none with a loop to cut, and ``cut_to_disk`` left the
+            # piece in parts. Without this the caller cut it to a disk and the map collapsed.
+            raise _HandlesLeft(
+                f"no whole-sheet seed: {left} of {genus} handles were not cut ({error})"
+            ) from error
+        raise
     if made is None:
         if rows is None:
             return None, None, None, None
@@ -908,11 +928,20 @@ def flatten_sheet(
                 f"edge stretch p01 {stretch['p01']:.3f}, p50 {stretch['p50']:.3f}, "
                 f"p99 {stretch['p99']:.3f}"
             )
-        if piece.get("retried") and not (
+        if not piece["minimal"] and not (
             stretch["p01"] > DISK_STRETCH[0] and stretch["p99"] < DISK_STRETCH[1]
         ):
-            # Neither with its holes nor as a disk: a collapsed map is worse than charts.
-            raise ValueError("whole-sheet map is distorted with holes kept and as a disk")
+            # A disk map is checked however the piece got there: after a refused map with
+            # its holes, or at once when the holes could not be kept (175A W -81: the disk
+            # cut ran through 13,000 holes and the solve "converged" on a collapsed disc).
+            # A collapsed map is worse than charts.
+            if piece.get("retried"):
+                raise ValueError("whole-sheet map is distorted with holes kept and as a disk")
+            reason = f"; holes not kept: {piece['holes_error']}" if piece.get("holes_error") else ""
+            raise ValueError(
+                f"whole-sheet map is distorted as a disk (edge stretch p01 {stretch['p01']:.3f}, "
+                f"p99 {stretch['p99']:.3f}){reason}"
+            )
         quality = dict(
             method="SLIM",
             backend="flatboi",
@@ -953,6 +982,7 @@ def flatten_sheet(
                 aside_faces=int(aside),
                 **extra,
                 handles=piece.get("handles"),
+                **({"holes_error": piece["holes_error"]} if piece.get("holes_error") else {}),
                 seam_vertex_copies=int(piece["topology"]["seam_duplicates"]),
                 holes=int(piece["topology"].get("holes", 0)),
                 euler_characteristic=piece["topology"]["original"]["euler_characteristic"],
