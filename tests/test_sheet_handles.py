@@ -232,6 +232,28 @@ def test_a_piece_with_no_inner_edge_has_no_handles(tmp_path, relaxed_solve):
     assert max(p["handles"]["loops"] for p in receipt["pieces"] if p["handles"]) == 3
 
 
+def test_a_handle_wider_than_the_last_radius_is_cut_along_its_shortest_loop(monkeypatch):
+    # PHerc0175A W -81: 3 of 118 handles had no loop within 256 edges (wraps touching along
+    # a band), were left in the piece, and the cut that keeps the holes then broke it.
+    from winding_field.flattening import handles
+    from winding_field.flattening.native_global import _part
+
+    vertices, faces = tunnel_sheet()
+    monkeypatch.setattr(handles, "DOUBLINGS", 0)
+    # One edge of radius sees no loop around a tube of 8 edges.
+    v, f, parent, report = handles.cut_handles(vertices, faces, radius_edges=1)
+    assert report["rounds"][0]["found"] == 0 and np.isinf(report["rounds"][1]["radius"])
+    assert report["loops"] == 3 and report["genus_left"] == 0 and report["loop_long"] == [True] * 3
+    assert genus(f)[0] == 0 and max(report["loop_length"]) < 12
+    aside, report = handles.handle_collars(vertices, faces, radius_edges=1)
+    assert report["long_loops"] == 3
+    # No collar around such a loop: only the faces at the loop itself leave the piece
+    # (8 edges around a tube, at most 6 faces at each of its vertices).
+    assert 0 < aside.sum() <= 3 * 8 * 6
+    _, kept, _, _ = _part(vertices, faces, np.flatnonzero(~aside))
+    assert genus(kept)[0] == 0
+
+
 def test_the_faces_around_each_tunnel_leave_a_piece_with_only_holes():
     from winding_field.flattening.handles import handle_collars
     from winding_field.flattening.native_global import _part
