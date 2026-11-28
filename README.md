@@ -297,6 +297,24 @@ a field that meshes or surfaces were built from is not, use a new output. Repeat
 the target adds nothing and lower targets are rejected. For `--bounded-preparation`,
 only an unpublished field can be extended and verification still gates publication.
 
+A resume can also change how the rest of the run executes, without starting over:
+
+```bash
+wf resume "$RUN" --field-sweeps 9 --set field_memory=field \
+  --set field_cpu_workers=32 --set field_cpu_buffer_bytes=8589934592
+```
+
+`--set KEY=VALUE` (repeatable; VALUE is JSON or a plain string) accepts only execution
+settings, listed in `winding_field/execution.py`: field memory tier and caches, the field
+CPU pool, colour-batch local workers, status policy, disk reserve, the CT cache and
+(once prepare and fibres are done) import workers. The field knobs are pinned byte for
+byte (`tests/test_perf_equivalence.py`, `tests/test_execution.py`); the others never reach
+the numbers. Every
+change is recorded in `RUN.json["execution_changes"]`. A setting that defines the
+numerical problem (inputs, geometry, chunk, halo, coarse settings, weights, tolerances,
+orientation, scope, device or kernel once the field started) is refused by name; use a
+new output, with `--reuse-from` to keep prepare and fibres.
+
 ### Opt-in automatic field convergence
 
 Legacy commands above keep their current operators and limits. For a **new**
