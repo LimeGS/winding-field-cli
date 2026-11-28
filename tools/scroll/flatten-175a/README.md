@@ -39,3 +39,8 @@ Output per level in `$R/out/W<w>/`: `mesh/` (OBJ, `MESH.json`), `flat/LEVEL.json
 `flat/component-*/tifxyz/` (x, y, z in level-0 voxels of the 8.64 µm volume, `scale` 0.25 at
 34.56 µm per pixel), and the markers `DONE`, `SHORT` (finished under its coverage target),
 `FAILED`, `MESHDIFF`, `UPLOADED`. VC3D (`vc_tifxyz2obj`) opens this TIFXYZ as written.
+
+`lists/level-faces.json` has the faces of each published level (2,235 M in all; W −50 is the
+largest with 36.8 M, W −127 the smallest with 2.5 M). Work and peak memory per level scale
+with it. `lists/*.txt` are `LIST` files for a pair of hosts of different speed: the slow host
+takes the smallest levels up to its share of the memory channels and of its RAM.
