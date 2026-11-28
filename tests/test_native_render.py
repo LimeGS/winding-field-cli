@@ -392,6 +392,68 @@ def test_resume_finishes_the_frozen_partial_raster_without_moving_its_geometry(
             )
 
 
+def test_a_level_paused_at_its_time_limit_continues_with_extra_seconds(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    import winding_field.native_store as storage
+    from winding_field.native_pipeline import render_mesh
+    from winding_field.surface_mesh import MeshReader
+    from winding_field.util import file_sha
+
+    clock = [1000.0]
+    monkeypatch.setattr(
+        storage, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    )
+    config = {"chart_faces": 8, "surface_time_limit_s": 3.0, "render_pitch_um": 0.5}
+    out = tmp_path / "out"
+
+    def products(root):
+        return {
+            str(path.relative_to(root)): file_sha(path)
+            for path in sorted(root.glob("component-*/**/*"))
+            if path.is_file() and path.suffix in (".png", ".tif", ".npz")
+        }
+
+    def late():
+        # The limit runs out once the first tile is stored: part of the level is published.
+        if any(out.glob("component-*/tiles/*.npz")):
+            clock[0] += 10.0
+        return False
+
+    with MeshReader(plane_bundle(tmp_path)) as reader, analytic_ct(tmp_path) as volume:
+        whole = render_mesh(reader, tmp_path / "whole", volume, config)
+        assert whole["status"] == "COMPLETE" and "time_extensions" not in whole
+        paused = render_mesh(reader, out, volume, config, stop=late)
+        assert paused["status"] == "PAUSED" and paused["reason"] == "TIME_LIMIT"
+        assert paused["elapsed_s"] >= paused["time_limit_s"] == 3.0
+        kept = products(out)
+        assert kept and not (out / "LEVEL.json").exists()
+        # Elapsed time is cumulative: the same command pauses again without doing anything.
+        again = render_mesh(reader, out, volume, config)
+        assert again["reason"] == "TIME_LIMIT" and products(out) == kept
+        # The limit is part of the identity, so a larger one is another output.
+        with pytest.raises(ValueError, match="identity"):
+            render_mesh(reader, out, volume, dict(config, surface_time_limit_s=60.0))
+        with pytest.raises(ValueError, match="extra surface seconds"):
+            render_mesh(reader, out, volume, dict(config, extra_surface_seconds=-1.0))
+        done = render_mesh(reader, out, volume, dict(config, extra_surface_seconds=30.0))
+        assert done["status"] == "COMPLETE"
+        assert [e["seconds"] for e in done["time_extensions"]] == [30.0]
+        assert done["original_deadline_met"] is False
+        # What was published before the pause is kept, and the level ends as an unpaused one.
+        after = products(out)
+        assert {name: after[name] for name in kept} == kept
+        assert after == products(tmp_path / "whole")
+        for key in ("coverage_fraction", "mapped_area", "source_faces", "target_met"):
+            assert done[key] == whole[key]
+        # A finished level is verified, not redone; the flag adds nothing more to it.
+        assert render_mesh(reader, out, volume, dict(config, extra_surface_seconds=30.0)) == done
+        assert (
+            json.loads((out / "LEVEL.json").read_text())["time_extensions"]
+            == (done["time_extensions"])
+        )
+
+
 def test_optional_tiff_cancel_keeps_published_image_and_hides_incomplete_segment(tmp_path):
     from winding_field.native_render import render
     from winding_field.native_store import Paused
