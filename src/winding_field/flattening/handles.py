@@ -317,7 +317,11 @@ def cut_handles(vertices, faces, check=None, *, radius_edges=RADIUS_EDGES, seed=
     )
     genus = None
     while genus is None or genus > 0:
-        surface = _Surface(v, f, 4 * last_radius)
+        # The search without a radius also opens the long rims: a strap between two wraps
+        # can be a few faces wide with every vertex on the outline, and the loop that cuts
+        # it runs from the outline to the outline. The test for a separating loop is exact
+        # there, so on a piece without handles it still finds nothing.
+        surface = _Surface(v, f, 4 * last_radius if np.isfinite(radius) else np.inf)
         if genus is None:
             report["genus"] = int(surface.genus)
         genus = int(surface.genus)
