@@ -50,6 +50,23 @@ The chosen tier is written to `STATUS.json` (`memory`, `checkpoint_policy`). Exp
 `--field-cache-bytes`/`--observation-cache-bytes` win; bounded fields, convergence runs
 and field advice keep per-block checkpoints. The field is bit-identical in every tier.
 
+`--field-observation-disk auto|off` (default `auto`) adds a disk tier under the RAM
+cache: every observation crop the solve samples is also written to
+`RUN/field-observations/` (one `.npz` per crop with its SHA-256), and a crop that is not
+in RAM is read from there instead of being sampled again. So observations stay in RAM
+when they fit, part in RAM and part on disk when they do not, and on disk only when RAM
+holds none; a resume, a `--field-sweeps` extension or a crashed sweep reads them back
+instead of rebuilding them (PHerc0175A at 34.56 um: about 187 GB, about an hour of
+sweep 1). Writes stop for the process when they would leave less free disk than the
+reserve plus two field copies (16 bytes per node) plus 1 GiB; the receipt's
+`observation_disk_stats` says what happened. The store is keyed by the field identity,
+chunk, halo, field stage epoch and numerical core (`KEY.json`); a store with another key
+is emptied, a damaged crop is dropped and sampled again, and deleting the directory is
+always safe. With `--field-cpu-workers` and block-sampled pairs the pool still builds each
+crop's rows, so it samples the crop too; with global pairs (two-level Schwarz) it skips
+the crops on disk. `off` keeps the RAM-only behaviour. The field is bit-identical either
+way (`tests/test_perf_equivalence.py`, `tests/test_observation_store.py`).
+
 **Experimental:** `--field-coarse-factor F` (two-level Schwarz coarse correction) and
 `--field-pair-scope global` (fibre pairs sampled over the whole grid). They change the
 field and its identity. With a coarse factor the pair scope defaults to `global`: with

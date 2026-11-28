@@ -932,6 +932,42 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
     def source_receipt():
         return {"maps": meta["tiles_sha256"]}
 
+    from .observation_store import MODES as DISK_MODES, ObservationStore, key_document
+
+    disk_mode = config.get("field_observation_disk", "auto")
+    if disk_mode not in DISK_MODES:
+        raise ValueError("field_observation_disk must be " + " or ".join(DISK_MODES))
+    observation_disk = dict(store=None)
+
+    def observation_store():
+        """The on-disk observation cache, opened at the first box (the identity is final)."""
+        if disk_mode == "off":
+            return None
+        if observation_disk["store"] is None:
+            # Leave room for two field generations and the run's reserve.
+            floor = options["reserve_bytes"] + 16 * math.prod(shape) + (1 << 30)
+            observation_disk["store"] = ObservationStore(
+                run, key_document(identity, chunk, options["halo"]), floor_bytes=floor
+            )
+        return observation_disk["store"]
+
+    def stored_box(key):
+        """Whether ``load`` reads this solve box from the disk store instead of computing it."""
+        store = observation_store() if key in solve_boxes else None
+        return store is not None and not rows_from_pool(key) and store.has(key)
+
+    def disk_stats():
+        store = observation_disk["store"]
+        return dict(mode=disk_mode) if store is None else dict(store.stats, mode=disk_mode)
+
+    def rows_from_pool(key):
+        """Whether a box's constraint rows still need the CPU pool (block pairs, not cached)."""
+        return (
+            cpu_inputs is not None
+            and options["constraints"] is constraints
+            and key not in static_rows
+        )
+
     # prior-gradient orientation: node counts, each solved observation box once (halos
     # included); the CPU pool keeps its own (CPUFieldInputs.stats["orientation"]).
     orientation_stats = {}
@@ -980,7 +1016,10 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
         return observation_workers["pool"].get(
             lo,
             hi,
-            retained=lambda key: observation_state["retain"] and key in observations,
+            retained=lambda key: (
+                (observation_state["retain"] and key in observations)
+                or (observation_store() is not None and observation_store().has(key))
+            ),
         )
 
     def load(lo, hi):
@@ -990,21 +1029,43 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
         if cached is not None and (cpu_inputs is None or key in static_rows):
             observation_stats["hits"] += 1
             return (*cached, source_receipt())
-        observation_stats["misses"] += 1
-        if cpu_inputs is not None:
+        store = observation_store() if key in solve_boxes else None
+        counted = orientation_prior is not None and key not in orientation_boxes
+        queued = (
+            cpu_inputs is not None
+            and cpu_inputs.pending
+            and cpu_inputs.pending[0][:2] == (tuple(map(int, lo)), tuple(map(int, hi)))
+        )
+        # The CPU pool skips the boxes on disk (stored_box); it computes every other box.
+        present = not queued and stored_box(key)
+        stored = store.get(key) if present else None
+        computed = stored is None
+        if stored is not None:
+            *arrays, counts = stored
+            values = (*arrays, source_receipt())
+            if observation_workers["pool"] is not None:
+                observation_workers["pool"].futures.pop(key, None)
+        elif cpu_inputs is not None and not present:
             values = cpu_inputs.load(lo, hi)
+            counts = cpu_inputs.last_orientation
+            # The CPU pool counts the boxes it computes itself (cpu_inputs.stats).
+            counted = False
         else:
-            counted = orientation_prior is not None and key not in orientation_boxes
-            orientation_boxes.add(key)
-            pooled = observation_pool(lo, hi)
+            counts = {}
+            pooled = None if cpu_inputs is not None else observation_pool(lo, hi)
             if pooled is None:
-                values = compute_observations(lo, hi, orientation_stats if counted else None)
+                values = compute_observations(lo, hi, counts if orientation_prior else None)
             else:
                 values, counts = pooled
                 values = (*values, source_receipt())
-                if counted:
-                    for name, count in counts.items():
-                        orientation_stats[name] = orientation_stats.get(name, 0) + count
+        if counted:
+            for name, count in counts.items():
+                orientation_stats[name] = orientation_stats.get(name, 0) + count
+        orientation_boxes.add(key)
+        if computed:
+            observation_stats["misses"] += 1
+            if store is not None:
+                store.put(key, *values[:3], counts)
         if observation_state["retain"] and cached is None and key in solve_boxes:
             arrays = tuple(values[:3])
             charge = 4096 + sum(a.nbytes for a in arrays)
@@ -1262,6 +1323,7 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
                 max_bytes=config["field_cpu_buffer_bytes"],
                 cache=static_rows,
                 observations=observations,
+                skip=stored_box,
                 stop=preparation_stopped,
             )
         if bounded:
@@ -1326,6 +1388,7 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
                 solver=result,
                 constraint_cache_stats=cache_stats,
                 observation_cache_stats=observation_stats,
+                observation_disk_stats=disk_stats(),
             )
         receipt = dict(
             status="FIELD_READY",
@@ -1339,6 +1402,7 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             fibre_constraint_rows=row_count,
             constraint_cache_stats=cache_stats,
             observation_cache_stats=observation_stats,
+            observation_disk_stats=disk_stats(),
             numerical_status=(
                 "local solves converged; sweep budget exhausted"
                 if result["local_solves_converged"]
@@ -1467,6 +1531,7 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             solver=status,
             constraint_cache_stats=cache_stats,
             observation_cache_stats=observation_stats,
+            observation_disk_stats=disk_stats(),
         )
     finally:
         if cpu_inputs is not None:
