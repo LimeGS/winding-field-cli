@@ -846,6 +846,18 @@ def main(argv=None):
     # 2.0: mesh-derived float32 XYZ TIFFs and mask are always written alongside CT renders.
     p.set_defaults(export_tifxyz=True)
     p.add_argument(
+        "--surface-time-limit",
+        type=float,
+        help="default route only: render-ct's cumulative active seconds per level (default: "
+        "render-ct's, 12 h); part of the export identity",
+    )
+    p.add_argument(
+        "--extra-surface-seconds",
+        type=float,
+        help="default route only: with --resume, add this many seconds to each level that "
+        "paused at TIME_LIMIT and continue it (render-ct --extra-surface-seconds)",
+    )
+    p.add_argument(
         "--stages",
         choices=("all", "uv", "ct"),
         default="all",
@@ -1228,6 +1240,17 @@ def main(argv=None):
                 args.flattening_solver = args.flattening_solver or default_solver()
                 args.scope = args.scope or DEFAULT_SCOPE
                 from .flattening.matrix_pipeline import export_existing
+            from .flattening import native_export as _native
+
+            if (
+                export_existing is not _native.export_existing
+                and not args.run
+                and (args.surface_time_limit is not None or args.extra_surface_seconds is not None)
+            ):
+                raise ValueError(
+                    "--surface-time-limit/--extra-surface-seconds belong to the default "
+                    "render-ct route; omit --flattening-solver/--scope/--flattening-method"
+                )
             from .export_settings import field_request, flattening_request
             from .cli_settings import field_overrides
 

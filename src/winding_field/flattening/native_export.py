@@ -123,6 +123,13 @@ def _render_argv(args, request, mesh, output, pitch):
         argv += ["--cache-gib", repr(float(request["cache_gib"]))]
     if request.get("workers") is not None:
         argv += ["--flatten-workers", str(int(request["workers"]))]
+    if args.surface_time_limit is not None:
+        argv += ["--surface-time-limit", repr(float(args.surface_time_limit))]
+    extra = args.extra_surface_seconds
+    # Only a level that started and has not finished gets the extension: a finished level
+    # is verified as it is, and a new one starts with the plain limit.
+    if extra and output.is_dir() and not (output / "LEVEL.json").is_file():
+        argv += ["--extra-surface-seconds", repr(float(extra))]
     return argv + ["--output", str(output)]
 
 
@@ -144,6 +151,15 @@ def export_existing(args):
     from ..surface_mesh import MeshReader
     from ..workflow import implementation_sha
 
+    for name in ("surface_time_limit", "extra_surface_seconds"):
+        value = getattr(args, name, None)
+        setattr(args, name, value)
+        if value is not None and not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"--{name.replace('_', '-')} must be a finite, non-negative number")
+    if args.surface_time_limit is not None and not args.surface_time_limit > 0:
+        raise ValueError("--surface-time-limit must be positive")
+    if args.extra_surface_seconds and not args.resume:
+        raise ValueError("--extra-surface-seconds continues a paused export; add --resume")
     if getattr(args, "stages", "all") != "all":
         raise ValueError(
             "--stages uv|ct belongs to the experimental matrix lane; pass "
@@ -182,6 +198,12 @@ def export_existing(args):
         ct_level=args.level or 0,
         ct_voxel_um=args.voxel_um,
         settings={k: v for k, v in request.items() if k not in ("cache_dir", "workers")},
+        # Opt-in key: absent at render-ct's default, so earlier exports keep their identity.
+        **(
+            {}
+            if args.surface_time_limit is None
+            else {"surface_time_limit_s": float(args.surface_time_limit)}
+        ),
         implementation_sha256=implementation_sha(),
     )
     out.mkdir(parents=True, exist_ok=bool(args.resume))
