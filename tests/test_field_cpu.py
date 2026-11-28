@@ -113,7 +113,14 @@ def test_parallel_preparation_preserves_serial_field_and_commit_order(tmp_path, 
     for workers in (0, 2):
         run = prepared_run(tmp_path / str(workers), shape=(6, 6, 32), variable=True)
         # Without the RAM tiers' observation cache every box is prepared by the pool.
-        config = dict(sweeps=3, field_chunk=8, constraint_cache_bytes=1 << 20, field_memory="disk")
+        # RAM-only observations: the commit and load order below counts every resampling.
+        config = dict(
+            sweeps=3,
+            field_chunk=8,
+            constraint_cache_bytes=1 << 20,
+            field_memory="disk",
+            field_observation_disk="off",
+        )
         if workers:
             config.update(field_cpu_workers=workers, field_cpu_buffer_bytes=16 << 20)
         commits.clear()
@@ -656,6 +663,8 @@ def test_pool_lookahead_skips_retained_box_after_uncached_boxes(tmp_path, monkey
             observation_cache_bytes=2 * (4096 + 360 * 17),
             field_cpu_workers=2,
             field_cpu_buffer_bytes=16 << 20,
+            # The RAM cache alone; the disk tier would serve the boxes it does not retain.
+            field_observation_disk="off",
         ),
     )
     digests = []

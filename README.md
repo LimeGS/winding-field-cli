@@ -307,7 +307,7 @@ wf resume "$RUN" --field-sweeps 9 --set field_memory=field \
 `--set KEY=VALUE` (repeatable; VALUE is JSON or a plain string) accepts only execution
 settings, listed in `winding_field/execution.py`: field memory tier and caches, the field
 CPU pool, colour-batch local workers, status policy, disk reserve, the CT cache and
-(once prepare and fibres are done) import workers. The field knobs are pinned byte for
+the observation disk tier and (once prepare and fibres are done) import workers. The field knobs are pinned byte for
 byte (`tests/test_perf_equivalence.py`, `tests/test_execution.py`); the others never reach
 the numbers. Every
 change is recorded in `RUN.json["execution_changes"]`. A setting that defines the
@@ -604,6 +604,7 @@ Use `--lasagna-cos-downsample`, `--lasagna-grad-mag-downsample`,
 | `--preconditioner jacobi\|amg` | Field PCG preconditioner: Jacobi (default) or algebraic multigrid, far fewer iterations on large blocks; Jacobi runs keep their identity |
 | `--field-kernel eager\|fused` | Field PCG kernels: eager PyTorch (default) or fused Triton GPU kernels (CUDA only, ~2x faster Jacobi solves on a GTX 1660, same stopping rules); eager runs keep their identity |
 | `--field-memory auto\|disk\|field\|all` | Host RAM use of the field solve: measured at start (default), every block on disk, whole field in RAM with one checkpoint per sweep, or field plus all observations in RAM; same field in every tier ([memory tiers](docs/SOLVER-PERFORMANCE.md#host-memory-tiers-and-multi-block-solves)) |
+| `--field-observation-disk auto\|off` | Observations also on disk (default auto): RAM first, then RAM and disk, then disk; a resume or extension reads them instead of sampling again; same field either way ([disk tier](docs/SOLVER-PERFORMANCE.md#host-memory-tiers-and-multi-block-solves)) |
 | `--field-coarse-factor F`, `--field-pair-scope global` | Experimental: two-level Schwarz coarse correction / fibre pairs over the whole grid (the default scope with a coarse factor); both change the field; whole scrolls use the [tile workflow](docs/SCROLL.md) |
 | `--field-colours 8`, `--field-local-workers N`, `--field-local-devices D,...` | Experimental, with a coarse factor: colour-batched sweeps whose local solves run N at once (on one or several GPUs); the colouring changes the field, the worker count does not ([details](docs/SOLVER-PERFORMANCE.md)) |
 | `--level-workers 1` | Native W levels computed in parallel processes; each needs its own memory; outputs equal a serial run |
