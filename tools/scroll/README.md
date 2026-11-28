@@ -102,6 +102,7 @@ November 2026. Checklist, in order, each item from a measured failure below:
 | `mirror_s3_prefix.py`, `fetch_ranged.py`, `fetch_lasagna_ledger.py` | Input downloads |
 | `afv_filter.py` | Copy an AFV keeping fibres longer than a length (geometry unchanged) |
 | `field_status.py` | Live status of a field solve |
+| `flatten-175a/` | PHerc0175A: extract and flatten the main sheet of all 98 levels on rented CPU hosts (see its README) |
 | `compare_fields.py` | Distance of fields from a reference field on common observed nodes |
 | `tile_vs_coarse.py` | A tile's difference from the coarse, split above and below 0.5 mm |
 | `seam_gate.py` | Fail when too many seam nodes differ by more than half a winding |
