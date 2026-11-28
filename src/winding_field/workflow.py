@@ -696,6 +696,7 @@ def run(
     field_sweeps=None,
     offline=False,
     device=None,
+    execution=None,
 ):
     validate_config(config)
     from .input_settings import check_recipe_sources
@@ -705,6 +706,8 @@ def run(
         raise ValueError("offline transport override requires a resumed run")
     if device is not None and (type(device) is not str or not device or not resume):
         raise ValueError("device override requires a resumed run and a device name")
+    if execution and (not isinstance(execution, dict) or not resume):
+        raise ValueError("execution settings change only on a resumed run (resume --set)")
     if field_sweeps is not None and (
         type(field_sweeps) is not int or field_sweeps < 1 or not resume
     ):
@@ -755,6 +758,19 @@ def run(
                 raise ValueError("run configuration changed; use a new output")
             if config.get("reuse_from") and not state.get("reuse"):
                 raise ValueError("reuse admission incomplete; use a new output")
+            if execution:
+                from . import execution as settings
+
+                pending = [name for name, _ in path if name not in state["stages"]]
+                before = config
+                config = settings.apply(state, config, execution, pending)
+                if config is not before:
+                    atomic_json(root / "RUN.json", state)
+                    for key, change in state["execution_changes"][-1]["changes"].items():
+                        print(
+                            f"[resume] {key} {change['from']!r} -> {change['to']!r}",
+                            file=sys.stderr,
+                        )
             if device is not None and device != config.get("device"):
                 config = _move_device(root, state, config, device)
             if state.get("implementation_sha256") != implementation_sha():
