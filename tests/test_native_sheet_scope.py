@@ -423,9 +423,11 @@ def test_render_ct_time_limit_defaults_to_twelve_hours_and_takes_an_extension(
     assert [c["surface_time_limit_s"] for c in seen] == [43200.0, 600.0]
     assert [c["extra_surface_seconds"] for c in seen] == [0.0, 90.0]
     # The extension is not a setting: the output's identity stays the one it was made with.
-    settings = native_pipeline._settings(seen[1])
+    # Checked with LSCM settings: SLIM ones exist only where Flatboi does (Linux x86_64).
+    plain = dict(seen[1], flattening_method="default", flattening_scope=None)
+    settings = native_pipeline._settings(plain)
     assert "extra_surface_seconds" not in settings
-    assert settings == native_pipeline._settings(dict(seen[1], extra_surface_seconds=0.0))
+    assert settings == native_pipeline._settings(dict(plain, extra_surface_seconds=0.0))
 
 
 def test_render_ct_main_sheet_only_is_an_opt_in_setting_of_the_sheet_scope(tmp_path, monkeypatch):
@@ -446,17 +448,26 @@ def test_render_ct_main_sheet_only_is_an_opt_in_setting_of_the_sheet_scope(tmp_p
             "--output", args.output, "--main-sheet-only"]  # fmt: skip
     scroll.render_ct(scroll._parser().parse_args(only))
     assert "main_sheet_only" not in seen[0] and seen[1]["main_sheet_only"] is True
-    # Recorded only when enabled, so every other output keeps its identity.
-    sheet = {"flattening_method": "slim", "flattening_scope": "sheet"}
-    settings = native_pipeline._settings(sheet)
-    assert native_pipeline._settings(dict(sheet, main_sheet_only=False)) == settings
-    assert native_pipeline._settings(dict(sheet, main_sheet_only=True)) == dict(
-        settings, main_sheet_only=True
-    )
+    # Outside the sheet scope it is refused, and off it leaves the settings as they were.
+    assert native_pipeline._settings({"main_sheet_only": False}) == native_pipeline._settings({})
     with pytest.raises(ValueError, match="requires flattening_scope sheet"):
         native_pipeline._settings({"main_sheet_only": True})
     with pytest.raises(ValueError, match="must be a boolean"):
-        native_pipeline._settings(dict(sheet, main_sheet_only=1))
+        native_pipeline._settings({"main_sheet_only": 1})
+
+
+def test_main_sheet_only_is_recorded_in_the_sheet_settings_only_when_enabled(
+    flatboi_app,  # noqa: F811
+):
+    from winding_field.native_pipeline import _settings
+
+    # Recorded only when enabled, so every other output keeps its identity.
+    sheet = {"flattening_method": "slim", "flattening_scope": "sheet"}
+    settings = _settings(sheet)
+    assert _settings(dict(sheet, main_sheet_only=False)) == settings
+    assert _settings(dict(sheet, main_sheet_only=True)) == dict(settings, main_sheet_only=True)
+    with pytest.raises(ValueError, match="must be a boolean"):
+        _settings(dict(sheet, main_sheet_only=1))
 
 
 def test_render_ct_main_sheet_only_renders_the_largest_piece_and_reports_the_rest(
