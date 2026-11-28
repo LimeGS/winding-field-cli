@@ -25,6 +25,13 @@ def export_run(args):
     from . import native_export
 
     native = args.flattening_method is None and native_export.available()
+    if not native and (
+        getattr(args, "surface_time_limit", None) is not None
+        or getattr(args, "extra_surface_seconds", None) is not None
+    ):
+        raise ValueError(
+            "--surface-time-limit/--extra-surface-seconds belong to the default render-ct route"
+        )
     if args.flattening_method not in (None, "original"):
         raise ValueError(
             "--run takes the default native sheet route or --flattening-method original"

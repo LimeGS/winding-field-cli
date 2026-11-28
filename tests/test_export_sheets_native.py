@@ -1,6 +1,7 @@
 """export-sheets defaults to the scroll render-ct sheet route; other lanes stay selectable."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -210,3 +211,37 @@ def test_then_flatten_chains_the_default_route(tmp_path, monkeypatch, flatboi_ap
     assert "--flattening-solver" not in step["command"]
     receipt = json.loads((flat / "SHEETS.json").read_text())
     assert receipt["route"] == "native-sheet" and len(receipt["levels"]) == 2
+
+
+def test_time_limit_and_extension_reach_render_ct(tmp_path, monkeypatch, capsys):
+    from test_native_geometry import plane_bundle
+    from winding_field import scroll
+    from winding_field.cli import main
+    from winding_field.flattening import native_export
+
+    monkeypatch.setattr(native_export, "available", lambda: True)
+    seen = []
+
+    def render(args):
+        seen.append((args.surface_time_limit, args.extra_surface_seconds))
+        if args.extra_surface_seconds:
+            return {"status": "COMPLETE", "coverage_fraction": 1.0}
+        Path(args.output).mkdir(parents=True, exist_ok=True)
+        return {"status": "PAUSED", "reason": "TIME_LIMIT"}
+
+    monkeypatch.setattr(scroll, "render_ct", render)
+    mesh = plane_bundle(tmp_path)
+    out = tmp_path / "out"
+    argv = ["export-sheets", "--mesh-bundle", str(mesh), "--source", "unused",
+            "--output", str(out), "--surface-time-limit", "60"]  # fmt: skip
+    assert main(argv) == 4
+    assert "TIME_LIMIT" in capsys.readouterr().err
+    assert json.loads((out / "EXPORT.json").read_text())["surface_time_limit_s"] == 60.0
+    assert main([*argv, "--extra-surface-seconds", "30"]) == 1  # needs --resume
+    assert main([*argv, "--resume", "--extra-surface-seconds", "30"]) == 0
+    assert seen == [(60.0, 0.0), (60.0, 30.0)]
+    assert json.loads((out / "SHEETS.json").read_text())["status"] == "SHEETS_READY"
+    # The flags belong to the default route only.
+    lane = ["--flattening-solver", "lscm", "--output", str(tmp_path / "m")]
+    assert main([*argv[:-4], *lane, "--surface-time-limit", "60"]) == 1
+    assert "default render-ct route" in capsys.readouterr().err

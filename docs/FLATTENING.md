@@ -45,6 +45,9 @@ output-frame flags equal to the mesh frame (TIFXYZ is written in the CT voxel
 frame). Other settings and `--stages uv|ct` belong to the experimental lanes and
 are refused with the flag to use. Exit code 4 with a WARNING on stderr, as for
 `render-ct`, when a level paused or fell short of its coverage target.
+`--surface-time-limit` (render-ct's per-level limit, 12 h by default; part of the
+identity) and, with `--resume`, `--extra-surface-seconds N` continue a level that
+paused at `TIME_LIMIT`; levels that finished or never started are not extended.
 
 ## Experimental lanes
 
