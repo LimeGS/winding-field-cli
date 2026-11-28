@@ -333,6 +333,15 @@ the remaining repeated decodes (25.0 s against 33.8 s on the first 1,612 tiles).
   command** with `--extra-surface-seconds N`, which adds N seconds to that output's limit
   and records it (`LEVEL.json` → `time_extensions`), like `resume
   --extra-surface-seconds` for a run. What was published before the pause is kept.
+- **Only the main sheet.** `--main-sheet-only` (sheet scope) flattens and renders the
+  piece with the largest area and nothing else. On PHerc0175A that piece is 97–99% of a
+  level and the other ~8,000 pieces took more than half of the level's time. The other
+  pieces, and the faces the main piece gives up (handles), stay unflattened: the mesh is
+  unchanged and `LEVEL.json` → `sheet_flatten.skipped` counts them (`pieces`, `faces`,
+  `area`). `coverage_fraction` stays the fraction of the whole level; the target and
+  `COMPLETE` are measured on the main piece (`selected_area`,
+  `selected_coverage_fraction`). The key is part of the output's identity
+  (`main_sheet_only`), recorded only when set.
 - **A short render is an error.** When the result is `PAUSED` (time limit or STOP) or
   flattens less than `--coverage-target` of the mesh area, `render-ct` prints the JSON
   result and `scroll: WARNING ...` on stderr and exits 4. A paused level has no

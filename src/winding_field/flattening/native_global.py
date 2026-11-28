@@ -22,6 +22,7 @@ dropped silently.
 """
 
 import json
+import math
 import tempfile
 import time
 
@@ -758,12 +759,18 @@ def _prepare_task(task):
     return _prepare(vertices, faces, True, _unchecked)
 
 
-def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=False, workers=1):
+def flatten_sheet(
+    reader, store, chart_faces=1024, *, app_run=None, offline=False, workers=1, main_only=False
+):
     """Flatten every edge-connected piece of a single-level mesh as one map.
 
     Idempotent: a completed store returns its saved receipt. Interrupted work restarts
     from the pieces that were not committed. ``workers`` > 1 cuts and seeds pieces in
     that many processes; the results, and so the outputs, are the same as with one.
+
+    ``main_only`` flattens the piece with the largest area and nothing else: the other
+    pieces, and the faces the main piece gives up (handles, folds), stay unflattened and
+    are counted in the receipt's ``skipped``.
     """
     from .flatboi import resolve_app_run, smoke_test, solve_batch
     from .patches import check_flatboi
@@ -821,7 +828,19 @@ def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=Fals
         piece.pop("error", None)
         piece.update(_prepare(piece["vertices"], piece["faces"], minimal, store.check, unroll))
 
-    progress = dict(pieces=len(groups), finished=len(done), prepared=0, prepare_seconds=0.0)
+    main, skipped = None, None
+    if main_only:
+        # Largest area; the first of equals, in the fixed order of the pieces.
+        sizes = [float(areas[group].sum() / 2) for group in groups]
+        main = int(np.argmax(sizes))
+        skipped = dict(
+            pieces=len(groups) - 1,
+            faces=int(len(faces) - len(groups[main])),
+            area=float(math.fsum(sizes) - sizes[main]),
+        )
+    progress = dict(
+        pieces=1 if main_only else len(groups), finished=len(done), prepared=0, prepare_seconds=0.0
+    )
     shown = [0.0]
 
     def report(force=False):
@@ -833,7 +852,7 @@ def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=Fals
             with store.db:
                 store.set("sheet_progress", progress)
 
-    for group in groups:
+    for index, group in enumerate(groups):
         store.check()
         component = int(rows[group[0], 0])
         group = np.sort(group)
@@ -848,7 +867,8 @@ def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=Fals
         piece["cut_base"] = cut_base
         # A cut adds at most two copies per split edge; reserve the worst case per piece.
         cut_base += 8 * len(used) + 16
-        if component in done:
+        # Skipped pieces still reserve their ids: the main piece's are those of a full run.
+        if component in done or (main_only and index != main):
             continue
         prepared.append(piece)
     report(True)
@@ -915,6 +935,15 @@ def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=Fals
             quality,
         )
         aside = 0 if rows is None else set_aside(piece, rows)
+        extra = {}
+        if main_only and aside:
+            # Recorded with the piece, so a resumed run counts the same skipped area.
+            rest = np.setdiff1d(np.arange(len(piece["faces"])), rows)
+            tri = piece["vertices"][piece["faces"][rest]]
+            extra["aside_area"] = float(
+                np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()
+                / 2
+            )
         finish(
             "pieces",
             piece["component"],
@@ -922,6 +951,7 @@ def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=Fals
                 component=piece["component"],
                 faces=int(len(cut["faces"])),
                 aside_faces=int(aside),
+                **extra,
                 handles=piece.get("handles"),
                 seam_vertex_copies=int(piece["topology"]["seam_duplicates"]),
                 holes=int(piece["topology"].get("holes", 0)),
@@ -937,8 +967,8 @@ def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=Fals
     def set_aside(piece, rows):
         """Flatten the faces a piece gave up as charts of their own components."""
         rest = np.setdiff1d(np.arange(len(piece["faces"])), rows)
-        if not len(rest):
-            return 0
+        if not len(rest) or main_only:
+            return len(rest)
         faces = piece["faces"][rest].astype(np.int64, copy=False)
         _, _, groups, _ = _manifold_pieces(faces)
         items = []
@@ -1092,6 +1122,13 @@ def flatten_sheet(reader, store, chart_faces=1024, *, app_run=None, offline=Fals
             except ValueError as error:
                 chart_route(piece, str(error))
     receipt["seconds"] = time.monotonic() - started
+    if main_only:
+        aside = [piece for piece in receipt["pieces"] if piece.get("aside_faces")]
+        receipt["skipped"] = dict(
+            pieces=skipped["pieces"],
+            faces=skipped["faces"] + sum(piece["aside_faces"] for piece in aside),
+            area=skipped["area"] + sum(piece["aside_area"] for piece in aside),
+        )
     with store.db:
         # Mapped charts already agree on shared vertices: nothing to weld or cut.
         store.db.execute(

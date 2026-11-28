@@ -259,6 +259,18 @@ def test_a_sheet_with_handles_is_flattened_whole_and_the_tunnels_apart(tmp_path,
     assert piece["component"] in components and len(components) > 1
     sheet_faces = sum(c[3] for c in charts if c[1] == piece["component"])
     assert sheet_faces == piece["faces"]
+    # Main only: the same sheet, and the tunnels are counted instead of flattened.
+    alone, main_charts, _, _ = run(tmp_path, root, "main", main_only=True)
+    (main,) = alone["pieces"]
+    assert main_charts == [c for c in charts if c[1] == piece["component"]]
+    assert main.pop("aside_area") == pytest.approx(
+        sum(c[2] for c in charts if c[1] != piece["component"])
+    )
+    assert main == piece
+    assert alone["skipped"] == dict(
+        pieces=0, faces=piece["aside_faces"], area=alone["skipped"]["area"]
+    )
+    assert alone["skipped"]["area"] > 0
 
 
 def test_a_folded_first_seed_is_replaced_by_the_capped_mean_value_map(monkeypatch):
