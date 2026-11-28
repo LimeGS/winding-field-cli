@@ -1538,6 +1538,12 @@ def prefetch_ct(volume, keys, workers):
         return sum(pool.map(fetch, keys))
 
 
+# Default time limit of one render-ct level, in active seconds (12 h). A whole-sheet solve
+# of a 32 M-face PHerc0175A level, its small pieces and their publication took just over
+# 4 h on one core; the 30 min default of `run` pauses such a level before it is flattened.
+RENDER_TIME_LIMIT_S = 43200.0
+
+
 def render_ct(args):
     import shutil
 
@@ -1561,6 +1567,8 @@ def render_ct(args):
         coverage_target=args.coverage_target,
         # Not part of the identity: workers change speed, not the result.
         flatten_workers=args.flatten_workers,
+        # Not part of the identity either: recorded in the output it extends.
+        extra_surface_seconds=args.extra_surface_seconds,
         # 2.0: TIFXYZ and per-pixel XYZ are always written.
         export_tifxyz=True,
         render_keep_xyz=True,
@@ -1953,10 +1961,25 @@ def _parser():
         default=None,
         choices=("charts", "sheet"),
         help="sheet: one global LSCM+SLIM map per connected piece, no welded seams (default "
-        "with --flattening-method slim; raise --surface-time-limit for multi-million-face "
-        "meshes); charts: weld ~1,000-face charts (default with --flattening-method default)",
+        "with --flattening-method slim); charts: weld ~1,000-face charts (default with "
+        "--flattening-method default)",
     )
-    p.add_argument("--surface-time-limit", type=float, default=1800.0)
+    p.add_argument(
+        "--surface-time-limit",
+        type=float,
+        default=RENDER_TIME_LIMIT_S,
+        help="cumulative active seconds for the level (default: 43200, 12 h). Part of the "
+        "output identity: continue a paused output with the same value and "
+        "--extra-surface-seconds",
+    )
+    p.add_argument(
+        "--extra-surface-seconds",
+        type=float,
+        default=0.0,
+        help="add this many seconds to the time limit of an output that paused at "
+        "TIME_LIMIT and continue it; repeat the same command with this flag (each use "
+        "adds, and is recorded in the output)",
+    )
     p.add_argument(
         "--flatten-workers",
         type=int,
@@ -2051,7 +2074,16 @@ def main(argv=None):
 def render_short(result):
     """Why a render-ct result falls short of its coverage target, or None when it does not."""
     if result.get("status") == "PAUSED":
-        return f"render paused ({result.get('reason')}) before it finished; nothing was rendered"
+        reason = result.get("reason")
+        text = (
+            f"render paused ({reason}) before the level finished: no LEVEL.json; "
+            "components already published are kept"
+        )
+        if reason == "TIME_LIMIT":
+            limit = result.get("time_limit_s")
+            used = "" if limit is None else f" (time limit {float(limit):.0f} s)"
+            text += f"{used}. Repeat the same command with --extra-surface-seconds N to continue"
+        return text
     if result.get("target_met") is False:
         coverage = 100 * float(result.get("coverage_fraction", 0.0))
         target = 100 * float(result.get("coverage_target", 1.0))
