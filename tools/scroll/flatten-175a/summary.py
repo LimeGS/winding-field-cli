@@ -6,6 +6,7 @@ LEVEL.json, what was skipped, TIFXYZ shape and scale, minutes (extract, flatten)
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -39,9 +40,8 @@ def level(d):
 
 
 def main(out, as_json=False):
-    rows = [
-        level(d) for d in sorted(Path(out).glob("W*"), key=lambda d: int(d.name[1:])) if d.is_dir()
-    ]
+    levels = [d for d in Path(out).iterdir() if d.is_dir() and re.fullmatch(r"W-?\d+", d.name)]
+    rows = [level(d) for d in sorted(levels, key=lambda d: int(d.name[1:]))]
     if as_json:
         print(json.dumps(rows, indent=1))
         return
