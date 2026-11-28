@@ -21,8 +21,10 @@ KNOBS = dict(
     threads=2,
     # Whole field in RAM with one background checkpoint per sweep (off: "disk").
     field_memory="field",
+    # Observations written to and read back from disk (field-observations/).
+    field_observation_disk="auto",
 )
-OFF = dict({k: 0 for k in KNOBS}, threads=1, field_memory="disk")
+OFF = dict({k: 0 for k in KNOBS}, threads=1, field_memory="disk", field_observation_disk="off")
 
 
 def _solve(root, config):
