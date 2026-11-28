@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import time
 
+from .execution import EXECUTION
 from .util import file_sha
 
 STAGES = {"prepare": "PREPARED.json", "fibres": "FIBRES.json"}
@@ -30,7 +31,9 @@ def _directories(root, bounded=False):
     return (("coarse",) if bounded else ("maps", "lasagna")) + (_import_directory(root), "fibres")
 
 
-VARIABLE = {
+# Keys a reuse may change: the field problem (the field is solved anew) and every execution
+# setting (execution.py), since the reused stages are complete and verified by their hashes.
+VARIABLE = set(EXECUTION) | {
     "output",
     "disk_estimate_fraction",
     "reuse_from",
