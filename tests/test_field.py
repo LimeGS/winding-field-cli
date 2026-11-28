@@ -611,6 +611,8 @@ def test_observation_cache_preserves_checkpoint_bytes_and_skips_reloads(
                 field_chunk=8,
                 constraint_cache_bytes=1 << 20,
                 observation_cache_bytes=observation_budget,
+                # The RAM cache alone: the disk tier would serve the reloads counted here.
+                field_observation_disk="off",
             ),
         )
         with field.open_field(run) as source:
