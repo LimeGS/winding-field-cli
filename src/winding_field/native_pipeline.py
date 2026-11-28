@@ -282,11 +282,33 @@ def _geometry_and_render(
     )
 
 
+def _extended(store, extra_seconds):
+    """Seconds added so far to a mesh render's time limit, after adding ``extra_seconds``.
+
+    The limit itself is part of the output's identity, so a paused output cannot be
+    continued with a larger one. Like ``resume --extra-surface-seconds`` for a run, each
+    extension is appended to a record (journal state ``time_extensions``) instead.
+    """
+    extensions = store.get("time_extensions", [])
+    if extra_seconds:
+        extensions.append(dict(seconds=float(extra_seconds), at_epoch=time.time()))
+        with store.db:
+            store.set("time_extensions", extensions)
+    return extensions
+
+
 def render_mesh(reader, output, volume, config, stop=None):
-    """Reuse a real immutable indexed mesh; timing is explicitly mesh-to-render."""
+    """Reuse a real immutable indexed mesh; timing is explicitly mesh-to-render.
+
+    ``config["extra_surface_seconds"]`` adds that much to the time limit of an output
+    paused at ``TIME_LIMIT`` and is recorded there; it is not part of the identity.
+    """
     from .workflow import implementation_sha
 
     settings = _settings(config)
+    extra = config.get("extra_surface_seconds", 0.0)
+    if type(extra) not in (int, float) or not math.isfinite(extra) or extra < 0:
+        raise ValueError("extra surface seconds must be nonnegative finite")
     levels = reader.manifest["levels"]
     if len(levels) != 1:
         raise ValueError("precomputed native rendering requires a single-level bundle")
@@ -307,6 +329,8 @@ def render_mesh(reader, output, volume, config, stop=None):
     with Journal(
         output, identity, stop, settings["surface_time_limit_s"], config.get("reserve_bytes", 0)
     ) as store:
+        extensions = _extended(store, extra)
+        store.seconds += sum(e["seconds"] for e in extensions)
         try:
             result = _geometry_and_render(
                 reader,
@@ -319,11 +343,19 @@ def render_mesh(reader, output, volume, config, stop=None):
                 flatten_workers=config.get("flatten_workers", 1),
             )
             result["timing_scope"] = "existing-mesh-to-render"
+            if extensions:
+                # Recorded only when used, so receipts of unextended renders are unchanged.
+                result["time_extensions"] = extensions
             atomic_json(store.path("LEVEL.json"), result)
             store.register("LEVEL.json")
             return result
         except Paused as error:
-            return dict(status="PAUSED", reason=str(error), elapsed_s=store.elapsed)
+            return dict(
+                status="PAUSED",
+                reason=str(error),
+                elapsed_s=store.elapsed,
+                time_limit_s=store.seconds,
+            )
 
 
 def work(run, config, until="render", stop=None, token=None, started_epoch=None, only=None):
