@@ -41,7 +41,7 @@ def seeded_solve(monkeypatch):
     )
 
 
-def run(tmp_path, root, name, interrupt_after=None, workers=1):
+def run(tmp_path, root, name, interrupt_after=None, workers=1, main_only=False):
     from winding_field.flattening import native_global
     from winding_field.native_store import Journal, Paused
     from winding_field.surface_mesh import MeshReader
@@ -59,10 +59,12 @@ def run(tmp_path, root, name, interrupt_after=None, workers=1):
 
             store.set = set_and_stop
             with pytest.raises(Paused):
-                native_global.flatten_sheet(reader, store, 64, workers=workers)
+                native_global.flatten_sheet(reader, store, 64, workers=workers, main_only=main_only)
             store.set = real
             return None
-        receipt = native_global.flatten_sheet(reader, store, 64, workers=workers)
+        receipt = native_global.flatten_sheet(
+            reader, store, 64, workers=workers, main_only=main_only
+        )
         charts = store.db.execute(
             "SELECT name,component,area,faces,status,minx,maxx,miny,maxy FROM charts ORDER BY name"
         ).fetchall()
@@ -87,6 +89,40 @@ def test_every_piece_gets_one_row_and_the_receipt_lists_them_in_order(tmp_path, 
     components = [piece["component"] for piece in receipt["pieces"]]
     assert components == sorted(components)
     assert {c[1] for c in charts} == set(components)
+
+
+def uneven_pieces(sizes=(5, 5, 9, 5, 4)):
+    """Separate square pieces; the largest is neither the first nor the last."""
+    vertices, faces, used = [], [], 0
+    for index, size in enumerate(sizes):
+        s, h = np.meshgrid(np.arange(size) * 1.0, np.arange(size) * 1.0)
+        offset = np.array([index * 14 + 5, 5, 5])
+        vertices.append(
+            np.column_stack([s.ravel(), 0.3 * np.sin(s + h).ravel(), h.ravel()]) + offset
+        )
+        faces.append(grid_faces(size, size) + used)
+        used += size * size
+    return np.concatenate(vertices), np.concatenate(faces)
+
+
+def test_main_only_flattens_the_largest_piece_and_counts_the_rest(tmp_path, seeded_solve):
+    root = bundle(tmp_path, *uneven_pieces())
+    full, full_charts, _, _ = run(tmp_path, root, "full")
+    whole = run(tmp_path, root, "main", main_only=True)
+    receipt, charts, _, rows = whole
+    largest = max(full["pieces"], key=lambda piece: piece["faces"])
+    assert largest["faces"] == 2 * 8 * 8 and "skipped" not in full
+    # The main piece is flattened exactly as in a full run: same record, same charts.
+    assert receipt["pieces"] == [largest] and receipt["fallback"] == [] and rows == 1
+    assert charts == [chart for chart in full_charts if chart[1] == largest["component"]]
+    others = [chart for chart in full_charts if chart[1] != largest["component"]]
+    assert receipt["skipped"]["pieces"] == 4
+    assert receipt["skipped"]["faces"] == sum(chart[3] for chart in others) == 2 * (3 * 16 + 9)
+    assert receipt["skipped"]["area"] == pytest.approx(sum(chart[2] for chart in others))
+    # A finished store returns its receipt; an interrupted one resumes to the same.
+    assert run(tmp_path, root, "main", main_only=True) == whole
+    run(tmp_path, root, "resumed", interrupt_after=0, main_only=True)
+    assert run(tmp_path, root, "resumed", main_only=True) == whole
 
 
 def test_resume_after_an_interruption_matches_an_uninterrupted_run(tmp_path, seeded_solve):

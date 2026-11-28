@@ -1577,6 +1577,9 @@ def render_ct(args):
     if args.no_ct_texture:
         # Opt-in key: absent by default so existing render identities are unchanged.
         config["ct_texture"] = False
+    if args.main_sheet_only:
+        # Opt-in key, like ct_texture.
+        config["main_sheet_only"] = True
     if args.keep_layers and (args.no_ct_texture or not args.thickness_um):
         raise ValueError("--keep-layers needs CT texture and --thickness-um above 0")
     if args.thickness_um and not args.no_ct_texture:
@@ -1987,6 +1990,13 @@ def _parser():
         help="with --flattening-scope sheet: cut and seed pieces in N processes "
         "(same result as 1; use 1 when running many levels at once)",
     )
+    p.add_argument(
+        "--main-sheet-only",
+        action="store_true",
+        help="with --flattening-scope sheet: flatten and render only the piece with the "
+        "largest area; the other pieces (and the faces the main piece gives up) are left "
+        "unflattened and counted in LEVEL.json (sheet_flatten.skipped). The mesh is unchanged",
+    )
     p.add_argument("--coverage-target", type=float, default=1.0)
     p.add_argument(
         "--no-ct-texture",
@@ -2085,10 +2095,14 @@ def render_short(result):
             text += f"{used}. Repeat the same command with --extra-surface-seconds N to continue"
         return text
     if result.get("target_met") is False:
-        coverage = 100 * float(result.get("coverage_fraction", 0.0))
+        # With --main-sheet-only the target is measured on the main piece alone.
+        main = "selected_coverage_fraction" in result
+        key = "selected_coverage_fraction" if main else "coverage_fraction"
+        coverage = 100 * float(result.get(key, 0.0))
         target = 100 * float(result.get("coverage_target", 1.0))
         return (
-            f"only {coverage:.1f}% of the mesh area was flattened (target {target:.1f}%) after "
+            f"only {coverage:.1f}% of the {'main sheet' if main else 'mesh'} area was flattened "
+            f"(target {target:.1f}%) after "
             f"{float(result.get('elapsed_s', 0.0)):.0f} s; raise --surface-time-limit or use "
             "--flattening-scope sheet"
         )
