@@ -253,10 +253,15 @@ def validate_block(block, spec, lo, hi, *, build_rows):
 class CPUFieldInputs:
     timeout_seconds = 300.0
 
-    def __init__(self, spec, *, workers, max_bytes, cache=None, observations=None, stop=None):
+    def __init__(
+        self, spec, *, workers, max_bytes, cache=None, observations=None, skip=None, stop=None
+    ):
         self.cache = {} if cache is None else cache
         # Boxes whose observations and rows the parent retains are never resubmitted.
         self.observations = {} if observations is None else observations
+        # Boxes the caller reads elsewhere (its disk store) are not submitted either.
+        self.skip = skip if skip is not None else lambda key: False
+        self.last_orientation = {}
         self.stop = stop
         self.pending = deque()
         self.active = None
@@ -321,7 +326,7 @@ class CPUFieldInputs:
             lo, hi = self.boxes[self.next_index]
             key = (*lo, *hi)
             build = key not in self.cache
-            if not build and key in self.observations:
+            if (not build and key in self.observations) or self.skip(key):
                 self.next_index += 1
                 self.stats["skipped"] += 1
                 continue
@@ -365,6 +370,7 @@ class CPUFieldInputs:
         self.stats["completed"] += 1
         # prior-gradient orientation counts, each box once (as the in-process path).
         orientation = block.worker_info.pop("orientation", None)
+        self.last_orientation = dict(orientation or {})
         if orientation is not None and bounds not in self.orientation_boxes:
             self.orientation_boxes.add(bounds)
             total = self.stats.setdefault("orientation", {})
