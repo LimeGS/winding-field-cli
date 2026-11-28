@@ -126,10 +126,15 @@ root, want_bytes, want_files = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv
 files = [p for p in root.rglob("*") if p.is_file() and ".cache" not in p.parts and p.name != ".writer.lock"]
 size = sum(p.stat().st_size for p in files)
 chunks = json.loads((root / "field" / "CHECKPOINT.json").read_bytes())["chunks"]
-stored = sum(1 for p in files if p.suffix == ".npz")
-print(f"field: {len(files)} files, {size} bytes, {stored} chunk files, {len(chunks)} chunks in CHECKPOINT.json")
-if stored != len(chunks):
-    sys.exit(f"chunk files ({stored}) != chunks in CHECKPOINT.json ({len(chunks)}): incomplete download")
+bad = [
+    label
+    for label, chunk in chunks.items()
+    if not (root / "field" / chunk["path"]).is_file()
+    or (root / "field" / chunk["path"]).stat().st_size != chunk["bytes"]
+]
+print(f"field: {len(files)} files, {size} bytes, {len(chunks)} chunks in CHECKPOINT.json, {len(bad)} missing or short")
+if bad:
+    sys.exit(f"incomplete download: chunks {bad[:5]} are missing or have the wrong size")
 if (len(files), size) != (want_files, want_bytes):
     print(f"WARNING: expected {want_files} files and {want_bytes} bytes (the Hetzner download); check before trusting this copy")
 PY
