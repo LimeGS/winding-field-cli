@@ -211,6 +211,76 @@ def test_a_distorted_holed_map_is_solved_unrolled_and_then_as_a_disk(
     assert summary["coverage_fraction"] == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_a_disk_map_made_because_the_holes_failed_is_gated_and_names_the_error(
+    tmp_path,
+    monkeypatch,
+    flatboi_app,  # noqa: F811
+    collapsed,
+):
+    # 175A W -81: the hole-keeping cut raised, the piece was cut to a disk through its
+    # 13,000 holes without a word, and the collapsed map was accepted as the main sheet.
+    from winding_field.flattening import native_global
+
+    vertices, faces = curved_sheet()
+    vertices, faces = punch(vertices, faces, [20 * 60 + 28], 3.5)
+
+    def refuse(*args, **kwargs):
+        raise ValueError("refused for the test")
+
+    stats = native_global._stats
+
+    def collapsed_stats(*args):
+        result = stats(*args)
+        result["edge_stretch"].update(p01=0.002, p99=18.1)
+        return result
+
+    monkeypatch.setattr(native_global, "_keep_holes", refuse)
+    if collapsed:
+        monkeypatch.setattr(native_global, "_stats", collapsed_stats)
+    receipt, _, summary, _, _, _, _ = flatten(tmp_path, bundle(tmp_path, vertices, faces))
+    if collapsed:
+        assert receipt["pieces"] == [] and len(receipt["fallback"]) == 1
+        reason = receipt["fallback"][0]["reason"]
+        assert reason.startswith("whole-sheet map is distorted as a disk (edge stretch p01 0.002")
+        assert reason.endswith("; holes not kept: refused for the test")
+    else:
+        # A sound disk map is still taken, and the receipt says why the hole was cut.
+        piece = receipt["pieces"][0]
+        assert receipt["fallback"] == [] and piece["holes_error"] == "refused for the test"
+        assert piece["holes"] == 0 and piece["seam_vertex_copies"] > 0
+    assert summary["mapped_faces"] == len(faces)
+
+
+def test_a_piece_whose_handles_were_not_cut_goes_to_charts_not_to_a_disk(
+    tmp_path,
+    monkeypatch,
+    flatboi_app,  # noqa: F811
+):
+    # 175A W -81 again: the handle search cut none of its 118 handles, the cut that keeps
+    # the holes then failed, and the disk cut through the handles collapsed the map.
+    from winding_field.flattening import handles, native_global
+
+    vertices, faces = curved_sheet()
+    vertices, faces = punch(vertices, faces, [20 * 60 + 28], 3.5)
+
+    def none_cut(v, f, check=None, **kwargs):
+        report = dict(genus=2, loops=0, loop_length=[], seam_length=0.0, rounds=[], genus_left=2)
+        return np.zeros(len(f), bool), report
+
+    def broken(*args, **kwargs):
+        raise ValueError("refused for the test")
+
+    monkeypatch.setattr(handles, "handle_collars", none_cut)
+    monkeypatch.setattr(native_global, "_minimal_cut", broken)
+    receipt, _, summary, _, _, _, _ = flatten(tmp_path, bundle(tmp_path, vertices, faces))
+    assert receipt["pieces"] == [] and len(receipt["fallback"]) == 1
+    assert receipt["fallback"][0]["reason"] == (
+        "no whole-sheet seed: 2 of 2 handles were not cut (refused for the test)"
+    )
+    assert summary["mapped_faces"] == len(faces)
+
+
 def test_closed_winding_with_a_hole_is_cut_once_and_keeps_the_hole(tmp_path, flatboi_app):  # noqa: F811
     vertices, faces = cylinder()
     vertices, faces = punch(vertices, faces, [10 * 48 + 7], 3.0)
