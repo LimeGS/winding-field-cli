@@ -239,3 +239,22 @@ def test_ray_through_two_bands_keeps_both_runs(tmp_path):
     split = counts[inverse.ravel()] == 2
     assert split.any()  # one seed, one ray per band
     assert set(first[split].tolist()) >= {1, 6}
+
+
+def test_step_um_resolves_sheets_closer_than_half_a_node(tmp_path):
+    z, y, x = np.indices(SHAPE).astype(float)
+    cx, cy = centre_um()
+    values = np.hypot(x * SPACING - cx, y * SPACING - cy) / 4.0 + 0.3  # 4 um sheets
+    opts = dict(edge_trim=0, max_ray_um=120, max_crossings=64)
+    _, coarse = run(tmp_path, values, name="half", **opts)
+    _, fine = run(tmp_path, values, name="fine", step_um=1.0, **opts)
+    skips = lambda name: (  # noqa: E731
+        np.load(tmp_path / name / "confidence" / "cut_reason.npy") == sc.CUT["skip"]
+    ).sum()
+    assert skips("half") > 0 and skips("fine") < skips("half")
+    assert fine["crossing_t"].size > coarse["crossing_t"].size
+    offsets = fine["crossing_offsets"]
+    for a, b in zip(offsets[:-1], offsets[1:]):
+        assert np.all(np.diff(fine["crossing_level"][a:b]) == 1)
+    settings = sc.load(tmp_path / "half")["manifest"]["source_attributes"]["settings"]
+    assert "step_um" not in settings

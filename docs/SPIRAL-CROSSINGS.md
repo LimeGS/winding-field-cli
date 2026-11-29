@@ -24,8 +24,10 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
    (default 60), inside the field's support and at least `--edge-margin` nodes from its
    edge (default 2).
 2. Each ray is a straight line through its seed along the field gradient (toward W + 1),
-   sampled every half field node with trilinear interpolation; a sample needs all eight
-   neighbouring nodes supported. Full length `--max-ray-um` (default 4000 µm).
+   sampled every half field node (or every `--step-um` µm) with trilinear interpolation; a
+   sample needs all eight neighbouring nodes supported. On coarse fields, where sheets are
+   closer than half a node (PHercParis4 at 307.2 µm), a finer `--step-um` keeps rays that
+   would otherwise be cut as `skip`. Full length `--max-ray-um` (default 4000 µm).
 3. A crossing is where `W = value / sheet_step` passes an integer `k` (linear interpolation
    between samples); its `crossing_level` is `k`.
 4. Walking out from the seed, the ray ends at the first unsupported sample (`support`), a W

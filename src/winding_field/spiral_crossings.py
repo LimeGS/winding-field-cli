@@ -213,7 +213,9 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
     if not len(seeds):
         return [], 0
     direction_um = grad / norm[:, None]  # XYZ unit vectors toward W + 1
-    h = 0.5 * float(frame.spacing_um.min())
+    # half a field node by default; --step-um samples finer on coarse fields, where two
+    # sheets can fall inside one half-node step (cut as `skip`)
+    h = float(settings.get("step_um") or 0.5 * float(frame.spacing_um.min()))
     half = int(math.ceil(0.5 * settings["max_ray_um"] / h))
     steps = np.arange(-half, half + 1) * h  # micrometres along the ray
     centre = half
@@ -479,6 +481,12 @@ def _source_identity(source: dict) -> dict:
 def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **options):
     """Write the crossing store to ``output``; resumable through ``output.partial``."""
     settings = dict(DEFAULTS)
+    step_um = options.pop("step_um", None)
+    if step_um is not None:
+        if not float(step_um) > 0:
+            raise ValueError("--step-um must be positive")
+        # only stored when set, so earlier partial outputs still resume
+        settings["step_um"] = float(step_um)
     unknown = set(options) - set(settings)
     if unknown:
         raise ValueError(f"unknown options: {sorted(unknown)}")
