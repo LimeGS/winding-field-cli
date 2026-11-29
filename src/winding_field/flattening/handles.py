@@ -22,7 +22,8 @@ pass through a hole for free but never just run around one:
 3. A ball cannot see a cut beyond its radius, so two loops may cut off the part between
    them: loops that only join two parts are given up until one part is left. The cuts
    are applied and checked (one piece, genus lower by the number of loops), and the
-   search repeats, with a doubled radius when a round found nothing.
+   search repeats, with a doubled radius when a round found nothing and at the end with
+   no radius at all, for the handles that are wider than any ball.
 """
 
 import numpy as np
@@ -298,8 +299,8 @@ def cut_handles(vertices, faces, check=None, *, radius_edges=RADIUS_EDGES, seed=
 
     Returns ``(vertices, faces, parent, report)``: the cut piece, the input vertex of
     each of its vertices, and what was cut (``loop_vertices``: the input vertices of each
-    loop). Faces keep their order. Handles with no loop inside the last radius are left
-    to the caller (``report["genus_left"]``).
+    loop; ``loop_long``: True for the loops found only without a radius). Faces keep their
+    order. Handles with no loop at all are left to the caller (``report["genus_left"]``).
     """
     import igl
 
@@ -311,10 +312,16 @@ def cut_handles(vertices, faces, check=None, *, radius_edges=RADIUS_EDGES, seed=
     edge = np.linalg.norm(v[f[:, 1]] - v[f[:, 0]], axis=1)
     radius = radius_edges * float(np.median(edge))
     last_radius = radius * 2**DOUBLINGS
-    report = dict(genus=0, loops=0, loop_length=[], loop_vertices=[], seam_length=0.0, rounds=[])
+    report = dict(
+        genus=0, loops=0, loop_length=[], loop_vertices=[], loop_long=[], seam_length=0.0, rounds=[]
+    )
     genus = None
     while genus is None or genus > 0:
-        surface = _Surface(v, f, 4 * last_radius)
+        # The search without a radius also opens the long rims: a strap between two wraps
+        # can be a few faces wide with every vertex on the outline, and the loop that cuts
+        # it runs from the outline to the outline. The test for a separating loop is exact
+        # there, so on a piece without handles it still finds nothing.
+        surface = _Surface(v, f, 4 * last_radius if np.isfinite(radius) else np.inf)
         if genus is None:
             report["genus"] = int(surface.genus)
         genus = int(surface.genus)
@@ -372,9 +379,12 @@ def cut_handles(vertices, faces, check=None, *, radius_edges=RADIUS_EDGES, seed=
                 kept.append((size, loop, where))
         entry["loops"] = len(kept)
         if not kept:
-            if radius >= last_radius:
+            if not np.isfinite(radius):
                 break
-            radius *= 2
+            # After the last doubling one search has no radius: where two wraps touch along
+            # a wide band the handle has no loop inside any ball (PHerc0175A W -81: 3 of its
+            # 118 handles), and its shortest loop is still the cut that keeps the piece whole.
+            radius = radius * 2 if radius < last_radius else np.inf
             continue
         cut = np.unique(np.concatenate([loop for _, loop, _ in kept]))
         cv, cf, cut_parent = igl.cut_mesh(v, f, _cut_flags(f, list(surface.edges[cut]), len(v)))
@@ -396,6 +406,7 @@ def cut_handles(vertices, faces, check=None, *, radius_edges=RADIUS_EDGES, seed=
         report["loops"] += len(kept)
         report["loop_length"] += [size for size, _, _ in kept]
         report["loop_vertices"] += [where for _, _, where in kept]
+        report["loop_long"] += [not np.isfinite(radius)] * len(kept)
         report["seam_length"] += float(surface.length[cut].sum())
     report["genus_left"] = int(report["genus"] - report["loops"])
     return v, f, parent, report
@@ -416,9 +427,13 @@ def handle_collars(vertices, faces, check=None, *, collar=COLLAR, radius_edges=R
     _, _, _, report = cut_handles(vertices, f, check, radius_edges=radius_edges)
     aside = np.zeros(len(f), bool)
     loops = report.pop("loop_vertices")
+    long = np.asarray(report.pop("loop_long"), bool)
     if not loops:
         return aside, report
-    reach = collar * np.asarray(report["loop_length"])
+    report["long_loops"] = int(long.sum())
+    # A loop found without a radius is no tunnel with funnels around its mouths: it crosses
+    # a contact between wraps, and only the faces at the loop itself leave the piece.
+    reach = np.where(long, 0.0, collar * np.asarray(report["loop_length"]))
     n = len(vertices)
     tail, head = f.ravel(), np.roll(f, -1, axis=1).ravel()
     key = np.unique(np.minimum(tail, head) * n + np.maximum(tail, head))
