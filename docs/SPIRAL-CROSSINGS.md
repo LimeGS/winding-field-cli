@@ -31,10 +31,7 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
 4. Walking out from the seed, the ray ends at the first unsupported sample (`support`), a W
    decrease above `--retreat-tolerance` (`retreat`, default 0.05), two integers in one step
    (`skip`), or a gap between crossings outside `1 ± --gap-tolerance` of the ray's median
-   gap (`gap`, default 0.25). `--gap-mode local` compares each gap with the previous one
-   instead (`max(r, 1/r) - 1 <= --gap-tolerance`), so sheet spacing that drifts along a
-   ray (PHercParis4: 86–347 µm locally) is kept while a skipped or doubled sheet is still
-   cut; the default `median` mode and its stores are unchanged. Then `--edge-trim` crossings are dropped at each end
+   gap (`gap`, default 0.25). Then `--edge-trim` crossings are dropped at each end
    (default 2). With `--w-range`, only the longest run of crossings whose level lies in a
    band (inclusive) is kept; bands select crossings after the trim and never act as
    support, so a band edge is not trimmed like a field edge. Rays with fewer than

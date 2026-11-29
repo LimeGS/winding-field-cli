@@ -40,8 +40,6 @@ CUT = {
     "max_crossings": 5,
 }
 
-GAP_MODES = ("median", "local")
-
 DEFAULTS = dict(
     seed_spacing=60.0,
     max_ray_um=4000.0,
@@ -319,13 +317,7 @@ def _finish_ray(frame, settings, seed, seed_um, direction, steps, wv, t_um, k, l
     gaps = np.diff(t_um)
     med = float(np.median(gaps))
     confidence = float(
-        np.clip(
-            1
-            - np.max(_gap_deviation(gaps, settings.get("gap_mode", "median")))
-            / settings["gap_tolerance"],
-            0,
-            1,
-        )
+        np.clip(1 - np.max(np.abs(gaps / med - 1)) / settings["gap_tolerance"], 0, 1)
     )
     t0 = float(t_um[0])
     origin_um = seed_um + t0 * direction
@@ -343,48 +335,15 @@ def _finish_ray(frame, settings, seed, seed_um, direction, steps, wv, t_um, k, l
     )
 
 
-def _gap_deviation(gaps, mode):
-    """Per-gap deviation used by the gap filter and the confidence.
-
-    ``median``: |gap / ray median - 1|. ``local``: max(r, 1/r) - 1 for the ratio r to the
-    previous gap (the first gap uses the next), so spacing that drifts slowly along a ray
-    passes while a skipped or doubled sheet (r near 2 or 1/2) still fails.
-    """
-    if mode == "local":
-        if len(gaps) < 2:
-            return np.zeros(len(gaps))
-        ratio = gaps[1:] / gaps[:-1]
-        step = np.maximum(ratio, 1 / ratio) - 1
-        return np.r_[step[0], step]
-    return np.abs(gaps / float(np.median(gaps)) - 1)
-
-
 def _trusted_run(t_um, k, settings):
-    """The run of crossings around the seed whose gaps pass the gap filter."""
+    """The run of crossings around the seed whose gaps stay near the ray's median."""
     gaps = np.diff(t_um)
     if not len(gaps):
         return None
-    mode = settings.get("gap_mode", "median")
-    tol = float(settings["gap_tolerance"])
-    if mode == "local":
-        if not float(np.min(gaps)) > 0:
-            return None
-        # pair j links gaps j and j + 1; a run keeps every consecutive pair within tolerance
-        ratio = gaps[1:] / gaps[:-1]
-        pair = (np.maximum(ratio, 1 / ratio) - 1) <= tol
-        centre = int(np.argmin(np.abs(0.5 * (t_um[:-1] + t_um[1:]))))
-        a = centre
-        while a > 0 and pair[a - 1]:
-            a -= 1
-        b = centre
-        while b < len(pair) and pair[b]:
-            b += 1
-        lo_reason = CUT["gap"] if a > 0 else None
-        hi_reason = CUT["gap"] if b + 1 < len(gaps) else None
-        return a, b + 2, lo_reason, hi_reason
-    if not float(np.median(gaps)) > 0:
+    med = float(np.median(gaps))
+    if not med > 0:
         return None
-    good = _gap_deviation(gaps, mode) <= tol
+    good = np.abs(gaps / med - 1) <= float(settings["gap_tolerance"])
     # gap nearest the seed (t = 0)
     centre = int(np.argmin(np.abs(0.5 * (t_um[:-1] + t_um[1:]))))
     if not good[centre]:
@@ -520,12 +479,6 @@ def _source_identity(source: dict) -> dict:
 def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **options):
     """Write the crossing store to ``output``; resumable through ``output.partial``."""
     settings = dict(DEFAULTS)
-    gap_mode = options.pop("gap_mode", None) or "median"
-    if gap_mode not in GAP_MODES:
-        raise ValueError(f"--gap-mode must be one of {GAP_MODES}")
-    if gap_mode != "median":
-        # only stored when not the default, so earlier partial outputs still resume
-        settings["gap_mode"] = gap_mode
     unknown = set(options) - set(settings)
     if unknown:
         raise ValueError(f"unknown options: {sorted(unknown)}")
