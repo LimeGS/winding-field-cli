@@ -417,6 +417,14 @@ def main(argv=None):
             "block's observations in RAM. Explicit --field-cache-bytes/--observation-cache-bytes win",
         )
         p.add_argument(
+            "--field-observation-disk",
+            choices=("auto", "off"),
+            default=argparse.SUPPRESS,
+            help="keep the field's observations on disk too (default auto): RAM first, then RAM "
+            "and disk, then disk, while the disk keeps two field copies and the reserve free; a "
+            "resume or a later sweep reads them instead of sampling again. off: RAM only",
+        )
+        p.add_argument(
             "--field-cpu-workers",
             type=int,
             default=0,
