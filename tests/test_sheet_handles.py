@@ -518,8 +518,13 @@ def test_the_ends_of_a_wrap_get_a_seam_and_its_holes_stay(monkeypatch):
     assert rows is None and abs(initialization["angle_degrees"] - 360) < 1
     stretch = sheet._stats(cut["vertices"], cut["faces"].astype(np.int64), uv)["edge_stretch"]
     assert stretch["p01"] > 0.95 and stretch["p99"] < 1.05
-    # Kept closed, the wrap is a ring: no seam, and one end counts as a hole.
+    # An end too short for LONG_RIM still goes once around the axis: it gets its seam
+    # (175A W -124, W -126, where the inner end of a wrap is short).
     monkeypatch.setattr(sheet, "LONG_RIM", 2.0)
+    _, short = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
+    assert short["holes"] == 6 and 0 < short["seam_duplicates"] < 70
+    # Kept closed, the wrap is a ring: no seam, and one end counts as a hole.
+    monkeypatch.setattr(sheet, "_axis_fit", lambda world, faces: None)
     _, ring = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
     assert ring["holes"] == 7 and ring["seam_duplicates"] == 0
 
