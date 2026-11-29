@@ -276,50 +276,63 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
         trim = int(settings["edge_trim"])
         if trim:
             t_um, k = t_um[trim:-trim], k[trim:-trim]
-        if settings.get("w_range") and len(k):
+        lo_cut = lo_reason if lo_reason2 is None else lo_reason2
+        hi_cut = hi_reason if hi_reason2 is None else hi_reason2
+        pieces = [(0, len(k))]
+        if settings.get("w_range"):
             # bands select crossings after the trim, so a band edge is not a support edge;
-            # keep the longest in-band run (a ray may leave and re-enter a band set)
+            # a ray that leaves and re-enters the band set gives one ray per in-band run
             inside = _in_bands(k, settings["w_range"]).astype(np.int8)
             edges = np.flatnonzero(np.diff(np.r_[0, inside, 0]))
-            if not len(edges):
-                continue
-            run = int(np.argmax(edges[1::2] - edges[::2]))
-            a, b = int(edges[2 * run]), int(edges[2 * run + 1])
-            if a > 0:
-                lo_reason2 = CUT["length"]
-            if b < len(k):
-                hi_reason2 = CUT["length"]
-            t_um, k = t_um[a:b], k[a:b]
-        if len(k) < int(settings["min_crossings"]):
-            continue
-        maxc = int(settings["max_crossings"])
-        if len(k) > maxc:
-            mid = int(np.argmin(np.abs(t_um)))
-            a = max(0, min(len(k) - maxc, mid - maxc // 2))
-            t_um, k = t_um[a : a + maxc], k[a : a + maxc]
-            lo_reason2 = hi_reason2 = CUT["max_crossings"]
-        gaps = np.diff(t_um)
-        med = float(np.median(gaps))
-        confidence = float(
-            np.clip(1 - np.max(np.abs(gaps / med - 1)) / settings["gap_tolerance"], 0, 1)
-        )
-        t0 = float(t_um[0])
-        origin_um = seed_um[i] + t0 * direction_um[i]
-        out.append(
-            dict(
-                seed=seeds[i],
-                origin_fit=frame.um_to_fit(origin_um),
-                step_fit=direction_um[i][::-1].copy(),
-                t_fit=(t_um - t0) / frame.fit_voxel_um,
-                level=k,
-                seed_winding=int(np.round(np.interp(0.0, steps, wv[i]))),
-                confidence=confidence,
-                cut=lo_reason if lo_reason2 is None else lo_reason2,
-                cut_hi=hi_reason if hi_reason2 is None else hi_reason2,
-                median_gap_um=med,
+            pieces = list(zip(edges[::2].tolist(), edges[1::2].tolist()))
+        for a, b in pieces:
+            piece = _finish_ray(
+                frame,
+                settings,
+                seeds[i],
+                seed_um[i],
+                direction_um[i],
+                steps,
+                wv[i],
+                t_um[a:b],
+                k[a:b],
+                lo_cut if a == 0 else CUT["length"],
+                hi_cut if b == len(k) else CUT["length"],
             )
-        )
+            if piece is not None:
+                out.append(piece)
     return out, int(keep.sum())
+
+
+def _finish_ray(frame, settings, seed, seed_um, direction, steps, wv, t_um, k, lo_cut, hi_cut):
+    """One store ray from a run of crossings, or None when it is too short."""
+    if len(k) < int(settings["min_crossings"]):
+        return None
+    maxc = int(settings["max_crossings"])
+    if len(k) > maxc:
+        mid = int(np.argmin(np.abs(t_um)))
+        a = max(0, min(len(k) - maxc, mid - maxc // 2))
+        t_um, k = t_um[a : a + maxc], k[a : a + maxc]
+        lo_cut = hi_cut = CUT["max_crossings"]
+    gaps = np.diff(t_um)
+    med = float(np.median(gaps))
+    confidence = float(
+        np.clip(1 - np.max(np.abs(gaps / med - 1)) / settings["gap_tolerance"], 0, 1)
+    )
+    t0 = float(t_um[0])
+    origin_um = seed_um + t0 * direction
+    return dict(
+        seed=seed,
+        origin_fit=frame.um_to_fit(origin_um),
+        step_fit=direction[::-1].copy(),
+        t_fit=(t_um - t0) / frame.fit_voxel_um,
+        level=k,
+        seed_winding=int(np.round(np.interp(0.0, steps, wv))),
+        confidence=confidence,
+        cut=lo_cut,
+        cut_hi=hi_cut,
+        median_gap_um=med,
+    )
 
 
 def _trusted_run(t_um, k, settings):

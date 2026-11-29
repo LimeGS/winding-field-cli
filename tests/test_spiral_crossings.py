@@ -228,3 +228,14 @@ def test_w_band_edges_are_not_trimmed_as_support(tmp_path):
     assert np.all((levels >= 3) & (levels <= 7))
     offsets = store["crossing_offsets"]
     assert len(offsets) - 1 > 20  # before the fix: no ray (5 in-band crossings - 2 * 2 < 3)
+
+
+def test_ray_through_two_bands_keeps_both_runs(tmp_path):
+    _, store = run(tmp_path, cylinders(), name="two", edge_trim=0, w_range=[[1.0, 3.0], [6.0, 8.0]])
+    seeds = np.load(tmp_path / "two" / "confidence" / "seed_node_zyx.npy")
+    offsets = store["crossing_offsets"]
+    first = store["crossing_level"][offsets[:-1]]
+    _, inverse, counts = np.unique(seeds, axis=0, return_inverse=True, return_counts=True)
+    split = counts[inverse.ravel()] == 2
+    assert split.any()  # one seed, one ray per band
+    assert set(first[split].tolist()) >= {1, 6}
