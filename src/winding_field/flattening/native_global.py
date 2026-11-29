@@ -172,6 +172,16 @@ def _minimal_cut(vertices, faces, check, all_holes=False):
             ]
         )
         ends = [k for k in np.flatnonzero(length >= LONG_RIM * length.max()).tolist() if k != outer]
+        # A rim that goes once around the scroll axis is the end of a wrap however short:
+        # near the umbilicus (175A W -124, W -126) the inner end of a wrap is far shorter
+        # than its outline, was kept as a hole, and the piece mapped as a ring.
+        fitted = _axis_fit(vertices, f)
+        if fitted is not None:
+            angle_about = fitted[3]
+            for k, loop in enumerate(loops):
+                step = _turn(angle_about[np.roll(loop, -1)] - angle_about[loop])
+                if k != outer and k not in ends and abs(step.sum()) > np.pi:
+                    ends.append(k)
     holes = [
         k
         for k in range(len(loops))
@@ -326,24 +336,18 @@ def _without_folds(cut, uv, signed, initialization):
     return uv, initialization, np.flatnonzero(~folded)
 
 
-def _unrolled_seed(cut):
-    """Unroll a piece that bends around one axis, as a wrap of a scroll does; None otherwise.
+def _turn(value):
+    return (value + np.pi) % (2 * np.pi) - np.pi
+
+
+def _axis_fit(world, faces):
+    """The axis a piece bends around: ``(axis, along, radius, angle)`` per vertex, or None.
 
     The axis is the direction the face normals avoid, and it stands at the centre of the
-    circle that fits the piece's cross-section. Around it every vertex has a radius and an
-    angle, followed from vertex to vertex so that it may pass a full turn. The map is the
-    arc length of the piece's median cross-section against the position along the axis.
-    Unlike LSCM it cannot drift (on a rough sheet the conformal scale wanders by orders of
-    magnitude), and SLIM settles from it in tens of steps. It folds on more faces than LSCM
-    does, though, so it is the second choice: for a piece on which LSCM folds too much, and
-    for one whose LSCM-seeded solve ends too stretched.
-
-    Returns ``(uv, initialization, rows)`` like ``_planar_seed`` with ``drop``. None for a
-    piece that closes around the axis (its angle has no single value), for one with no
-    such axis, and when the map folds on more than ``SEED_DROP`` of the area.
+    circle that fits the piece's cross-section (Kasa).
     """
-    world = cut["vertices"].astype(np.float64, copy=False)
-    faces = cut["faces"].astype(np.int64, copy=False)
+    world = world.astype(np.float64, copy=False)
+    faces = faces.astype(np.int64, copy=False)
     normal = np.cross(
         world[faces[:, 1]] - world[faces[:, 0]], world[faces[:, 2]] - world[faces[:, 0]]
     )
@@ -373,6 +377,31 @@ def _unrolled_seed(cut):
     angle = np.arctan2(arm[:, 1], arm[:, 0])
     if not (np.isfinite(radius).all() and np.isfinite(angle).all()):
         return None
+    return axis, along, radius, angle
+
+
+def _unrolled_seed(cut):
+    """Unroll a piece that bends around one axis, as a wrap of a scroll does; None otherwise.
+
+    The axis is the direction the face normals avoid, and it stands at the centre of the
+    circle that fits the piece's cross-section. Around it every vertex has a radius and an
+    angle, followed from vertex to vertex so that it may pass a full turn. The map is the
+    arc length of the piece's median cross-section against the position along the axis.
+    Unlike LSCM it cannot drift (on a rough sheet the conformal scale wanders by orders of
+    magnitude), and SLIM settles from it in tens of steps. It folds on more faces than LSCM
+    does, though, so it is the second choice: for a piece on which LSCM folds too much, and
+    for one whose LSCM-seeded solve ends too stretched.
+
+    Returns ``(uv, initialization, rows)`` like ``_planar_seed`` with ``drop``. None for a
+    piece that closes around the axis (its angle has no single value), for one with no
+    such axis, and when the map folds on more than ``SEED_DROP`` of the area.
+    """
+    world = cut["vertices"].astype(np.float64, copy=False)
+    faces = cut["faces"].astype(np.int64, copy=False)
+    fitted = _axis_fit(world, faces)
+    if fitted is None:
+        return None
+    axis, along, radius, angle = fitted
 
     def turn(value):
         return (value + np.pi) % (2 * np.pi) - np.pi
