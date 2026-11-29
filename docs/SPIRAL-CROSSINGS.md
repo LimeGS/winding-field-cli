@@ -22,7 +22,9 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
 
 1. Seeds lie on a lattice anchored at field node 0, every `--seed-spacing` fit voxels
    (default 60), inside the field's support and at least `--edge-margin` nodes from its
-   edge (default 2).
+   edge (default 2). The lattice snaps to whole field nodes; with `--subnode-seeds` it uses
+   fractional nodes (gradient by trilinear central differences one node apart), so a coarse
+   field can be seeded finer than its nodes.
 2. Each ray is a straight line through its seed along the field gradient (toward W + 1),
    sampled every half field node (or every `--step-um` µm) with trilinear interpolation; a
    sample needs all eight neighbouring nodes supported. On coarse fields, where sheets are
@@ -39,6 +41,10 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
    support, so a band edge is not trimmed like a field edge. Rays with fewer than
    `--min-crossings` (default 3) are dropped, and at most `--max-crossings` (default 32)
    around the seed are kept.
+5. With `--min-gap-um G` (off by default), a ray whose median crossing gap is below `G` µm
+   is dropped: its crossings are closer than any sheet pitch the scroll has, so the field
+   counts more levels than there are sheets. On PHercParis4 CT shows this in tight coarse-field
+   rays (gap ~90 µm vs ~180 µm pitch), and their adjacent errors are almost all +1.
 
 `seed_winding` is `round(W)` at the seed. The spiral uses level differences only and
 orients rays that run toward the umbilicus itself.

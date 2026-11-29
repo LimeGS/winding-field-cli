@@ -184,6 +184,38 @@ def _first_true(mask, axis_len):
     return np.where(any_, mask.argmax(axis=1), axis_len)
 
 
+def _subnode_gradient(frame, w, valid, trusted, local):
+    """Support and gradient (XYZ, per micrometre) at fractional crop nodes, for seeds between
+    nodes: trusted at all 8 corners, then trilinear central differences one node apart."""
+    _, keep = _trilinear(trusted.astype(np.float32), trusted, local)
+    grad = np.zeros((len(local), 3))
+    for axis in range(3):
+        step = np.zeros(3)
+        step[axis] = 1.0
+        w_hi, ok_hi = _trilinear(w, valid, local + step)
+        w_lo, ok_lo = _trilinear(w, valid, local - step)
+        keep &= ok_hi & ok_lo
+        grad[:, 2 - axis] = np.where(keep, w_hi - w_lo, 0.0) / (2 * frame.spacing_um[2 - axis])
+    return keep, grad
+
+
+def _node_gradient(frame, w, valid, trusted, local):
+    """Support and central-difference gradient (XYZ, per micrometre) at whole crop nodes;
+    needs both neighbours per axis."""
+    keep = trusted[tuple(local.T)]
+    grad = np.zeros((len(local), 3))
+    for axis in range(3):
+        step = np.zeros(3, np.int64)
+        step[axis] = 1
+        hi, lo = local + step, local - step
+        inside = np.all((lo >= 0) & (hi < np.asarray(w.shape)), axis=1)
+        keep &= inside
+        hi, lo = np.where(inside[:, None], hi, local), np.where(inside[:, None], lo, local)
+        keep &= valid[tuple(hi.T)] & valid[tuple(lo.T)]
+        grad[:, 2 - axis] = (w[tuple(hi.T)] - w[tuple(lo.T)]) / (2 * frame.spacing_um[2 - axis])
+    return keep, grad
+
+
 def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
     """Crossings of every ray seeded at ``seeds`` (global ZYX nodes) in one crop."""
     from scipy import ndimage
@@ -195,18 +227,8 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
     else:
         trusted = valid
     local = seeds - crop_lo
-    keep = trusted[tuple(local.T)]
-    # central-difference gradient in micrometres, needs both neighbours per axis
-    grad = np.zeros((len(local), 3))
-    for axis in range(3):
-        step = np.zeros(3, np.int64)
-        step[axis] = 1
-        hi, lo = local + step, local - step
-        inside = np.all((lo >= 0) & (hi < np.asarray(w.shape)), axis=1)
-        keep &= inside
-        hi, lo = np.where(inside[:, None], hi, local), np.where(inside[:, None], lo, local)
-        keep &= valid[tuple(hi.T)] & valid[tuple(lo.T)]
-        grad[:, 2 - axis] = (w[tuple(hi.T)] - w[tuple(lo.T)]) / (2 * frame.spacing_um[2 - axis])
+    gradient = _subnode_gradient if settings.get("subnode_seeds") else _node_gradient
+    keep, grad = gradient(frame, w, valid, trusted, local)
     norm = np.linalg.norm(grad, axis=1)
     keep &= np.isfinite(norm) & (norm > 0)
     seeds, local, grad, norm = seeds[keep], local[keep], grad[keep], norm[keep]
@@ -318,6 +340,10 @@ def _finish_ray(frame, settings, seed, seed_um, direction, steps, wv, t_um, k, l
         lo_cut = hi_cut = CUT["max_crossings"]
     gaps = np.diff(t_um)
     med = float(np.median(gaps))
+    if med < float(settings.get("min_gap_um") or 0.0):
+        # crossings closer than a plausible sheet pitch: the field counts more levels than there
+        # are sheets (PHercParis4 coarse field: two crossings per CT sheet in tight rays)
+        return None
     confidence = float(
         np.clip(1 - np.max(np.abs(gaps / med - 1)) / settings["gap_tolerance"], 0, 1)
     )
@@ -369,6 +395,10 @@ def _seed_lattice(frame, settings):
     seed_um = float(settings["seed_spacing"]) * frame.fit_voxel_um
     axes = []
     for axis, n in enumerate(frame.shape_zyx):
+        if settings.get("subnode_seeds"):
+            # fractional nodes, so seeds can be closer than one field node (coarse fields)
+            axes.append(np.arange(0, n - 1, seed_um / frame.spacing_um[2 - axis]))
+            continue
         stride = max(1, int(round(seed_um / frame.spacing_um[2 - axis])))
         axes.append(np.arange(0, n, stride, dtype=np.int64))
     z = axes[0]
@@ -425,11 +455,11 @@ def _process_block(job):
     values, valid = _cached_field(source).read(lo.tolist(), hi.tolist())
     valid = valid & np.isfinite(values)
     # --w-range selects crossings after trimming (_rays_in_block), never the support
-    seeds = seeds[valid[tuple((seeds - lo).T)]]
+    seeds = seeds[valid[tuple(np.floor(seeds - lo).astype(np.int64).T)]]
     rays, seeded = (
         ([], 0) if not len(seeds) else _rays_in_block(frame, values, valid, lo, seeds, settings)
     )
-    arrays = _pack(rays)
+    arrays = _pack(rays, np.float32 if settings.get("subnode_seeds") else np.int64)
     arrays["seeded"] = np.asarray(seeded, np.int64)
     tmp = part_path.with_suffix(".tmp.npz")
     with tmp.open("wb") as stream:
@@ -438,7 +468,7 @@ def _process_block(job):
     return part_path.name
 
 
-def _pack(rays):
+def _pack(rays, seed_dtype=np.int64):
     n = len(rays)
     lengths = np.asarray([len(r["level"]) for r in rays], np.int64)
     return dict(
@@ -452,7 +482,7 @@ def _pack(rays):
             np.int16
         ),
         seed_winding=np.asarray([r["seed_winding"] for r in rays], np.int16),
-        seed_node_zyx=np.asarray([r["seed"] for r in rays], np.int64).reshape(n, 3),
+        seed_node_zyx=np.asarray([r["seed"] for r in rays], seed_dtype).reshape(n, 3),
         ray_confidence=np.asarray([r["confidence"] for r in rays], np.float32),
         cut_reason=np.asarray([[r["cut"], r["cut_hi"]] for r in rays], np.uint8).reshape(n, 2),
         median_gap_um=np.asarray([r["median_gap_um"] for r in rays], np.float32),
@@ -487,6 +517,15 @@ def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **opt
             raise ValueError("--step-um must be positive")
         # only stored when set, so earlier partial outputs still resume
         settings["step_um"] = float(step_um)
+    if options.pop("subnode_seeds", None):
+        # only stored when set, like step_um
+        settings["subnode_seeds"] = True
+    min_gap_um = options.pop("min_gap_um", None)
+    if min_gap_um is not None:
+        if not float(min_gap_um) > 0:
+            raise ValueError("--min-gap-um must be positive")
+        # only stored when set, like step_um
+        settings["min_gap_um"] = float(min_gap_um)
     unknown = set(options) - set(settings)
     if unknown:
         raise ValueError(f"unknown options: {sorted(unknown)}")
@@ -569,7 +608,9 @@ def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **opt
     sidecar = dict(
         ray_confidence=cat("ray_confidence", (0,), np.float32),
         cut_reason=cat("cut_reason", (0, 2), np.uint8),
-        seed_node_zyx=cat("seed_node_zyx", (0, 3), np.int64),
+        seed_node_zyx=cat(
+            "seed_node_zyx", (0, 3), np.float32 if settings.get("subnode_seeds") else np.int64
+        ),
         median_gap_um=cat("median_gap_um", (0,), np.float32),
     )
     staging = partial / "store"

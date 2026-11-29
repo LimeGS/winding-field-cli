@@ -258,3 +258,38 @@ def test_step_um_resolves_sheets_closer_than_half_a_node(tmp_path):
         assert np.all(np.diff(fine["crossing_level"][a:b]) == 1)
     settings = sc.load(tmp_path / "half")["manifest"]["source_attributes"]["settings"]
     assert "step_um" not in settings
+
+
+def test_min_gap_um_drops_rays_with_crossings_closer_than_a_sheet(tmp_path):
+    _, base = run(tmp_path, cylinders(), name="base")
+    _, same = run(tmp_path, cylinders(), name="low", min_gap_um=0.5 * SHEET)
+    _, none = run(tmp_path, cylinders(), name="high", min_gap_um=1.5 * SHEET)
+    assert base["crossing_t"].size > 0
+    assert np.array_equal(base["crossing_t"], same["crossing_t"])  # 50 um sheets pass 25 um
+    assert none["crossing_t"].size == 0  # and all fail 75 um
+
+    def settings(name):
+        return sc.load(tmp_path / name)["manifest"]["source_attributes"]["settings"]
+
+    assert "min_gap_um" not in settings("base") and settings("low")["min_gap_um"] == 25.0
+    with pytest.raises(ValueError):
+        run(tmp_path, cylinders(), name="bad", min_gap_um=0)
+
+
+def test_subnode_seeds_seed_between_nodes_with_the_same_sheets(tmp_path):
+    _, base = run(tmp_path, cylinders(), name="node")
+    _, sub = run(tmp_path, cylinders(), name="sub", seed_spacing=1, subnode_seeds=True)
+    # seed spacing 1 fit voxel = 5 um < 10 um nodes: more rays, from fractional seeds
+    assert len(sub["ray_origin_zyx"]) > 4 * len(base["ray_origin_zyx"])
+    seeds = np.load(tmp_path / "sub" / "confidence" / "seed_node_zyx.npy")
+    assert seeds.dtype == np.float32 and np.any(seeds % 1 != 0)
+    points_fit, _ = crossing_points(sub)
+    um = points_fit[:, ::-1] * 5.0
+    cx, cy = centre_um()
+    radius = np.hypot(um[:, 0] - cx, um[:, 1] - cy)
+    assert np.max(np.abs(radius - (sub["crossing_level"] - 0.3) * SHEET)) < 1.0
+    offsets = sub["crossing_offsets"]
+    for a, b in zip(offsets[:-1], offsets[1:]):
+        assert np.all(np.diff(sub["crossing_level"][a:b]) == 1)
+    settings = sc.load(tmp_path / "node")["manifest"]["source_attributes"]["settings"]
+    assert "subnode_seeds" not in settings
