@@ -548,3 +548,48 @@ def test_a_sheet_without_handles_gives_the_same_charts_as_before(tmp_path, seede
     (piece,) = receipt["pieces"]
     assert piece["aside_faces"] == 0 and piece["handles"] is None and piece["holes"] == 6
     assert {c[1] for c in charts} == {piece["component"]}
+
+
+def _ring_around(vertices, faces):
+    """The loop of edges around the interior vertex farthest from every rim, and its fan."""
+    import igl
+
+    rim = np.unique(np.concatenate(igl.boundary_loop_all(faces)))
+    far = np.linalg.norm(vertices[:, None] - vertices[rim][None], axis=2).min(1)
+    centre = int(np.argmax(far))
+    fan = np.flatnonzero((faces == centre).any(1))
+    nxt = {}
+    for face in faces[fan]:
+        c = int(np.flatnonzero(face == centre)[0])
+        nxt[int(face[(c + 1) % 3])] = int(face[(c + 2) % 3])
+    start = next(iter(nxt))
+    loop = [start]
+    while nxt[loop[-1]] != start:
+        loop.append(nxt[loop[-1]])
+    return np.array(loop + [start]), fan
+
+
+def test_a_seam_that_closes_around_a_small_region_sets_it_aside(monkeypatch):
+    # 175A W -109, W -117: the cut left an island of 0.22% / 0.14% of the area and the
+    # whole level fell to charts.
+    from winding_field import tifxyz_guide
+    from winding_field.flattening import native_global as sheet
+
+    vertices, faces = closed_wrap(arches=0)
+    loop, fan = _ring_around(vertices, faces)
+    real = tifxyz_guide._cut_flags
+    monkeypatch.setattr(
+        tifxyz_guide, "_cut_flags", lambda f, paths, nv: real(f, [*paths, loop], nv)
+    )
+    cut, topology = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
+    # The region it gave up leaves one more hole.
+    assert topology["cut_dropped_faces"] == len(fan) and topology["holes"] == 7
+    assert np.array_equal(cut["rows"], np.setdiff1d(np.arange(len(faces)), fan))
+    # Each kept face is the same source face, over the same source vertices.
+    assert np.array_equal(cut["parent"][cut["faces"]], faces[cut["rows"]])
+    uv, initialization, rows = sheet._unrolled_seed(cut)
+    assert rows is None and abs(initialization["angle_degrees"] - 360) < 1
+    # A larger part cut off is not a small slip of the seam: the cut is refused.
+    monkeypatch.setattr(sheet, "CUT_DROP", 1e-6)
+    with pytest.raises(ValueError, match="splits the piece"):
+        sheet._minimal_cut(vertices, faces, sheet._unchecked, True)

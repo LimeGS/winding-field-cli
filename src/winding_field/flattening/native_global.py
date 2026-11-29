@@ -49,6 +49,9 @@ PIECE_ROW = "sheet_piece/"
 GROUP_FACES = 4_000_000
 # A whole-sheet seed may fold on this share of a piece's area; those faces leave the piece.
 SEED_DROP = 0.05
+# A minimal cut may close a seam around a small region; parts up to this share of the area
+# leave the piece and are flattened apart (175A W -109, W -117: 0.22% and 0.14%).
+CUT_DROP = 0.01
 # Seed faces below this share of the median area scale count as folded.
 SEED_FLOOR = 1e-9
 # A piece flattened as a disk after its holes failed must stay inside these edge stretches.
@@ -222,14 +225,31 @@ def _minimal_cut(vertices, faces, check, all_holes=False):
     else:
         v, cf, parent = vertices, f, np.arange(len(vertices))
     cf = cf.astype(np.int32 if len(v) <= np.iinfo(np.int32).max else np.int64, copy=False)
+    rows = None
+    _, _, groups, _ = _manifold_pieces(cf.astype(np.int64, copy=False))
+    if len(groups) > 1:
+        # A seam that leaves a rim and comes back to it cuts off what it encloses.
+        main = max(groups, key=lambda group: areas[group].sum())
+        if areas[main].sum() < (1 - CUT_DROP) * areas.sum():
+            raise ValueError("minimal cut splits the piece")
+        v, cf, up, rows = _part(v, cf, np.arange(len(cf)))
+        parent = parent[up]
+        areas = areas[rows]
+        cf = cf.astype(np.int32 if len(v) <= np.iinfo(np.int32).max else np.int64, copy=False)
     topology = _topology_report(v, cf, areas, check)
     kept = len(igl.boundary_loop_all(cf.astype(np.int64))) - 1
     if kept < 1 or topology["euler_characteristic"] != 1 - kept:
         raise ValueError("minimal cut is not a planar domain")
     boundary = igl.boundary_loop(cf.astype(np.int64)).astype(np.int64)
-    return dict(vertices=v, faces=cf, parent=parent.astype(np.int64), boundary=boundary), dict(
+    cut = dict(vertices=v, faces=cf, parent=parent.astype(np.int64), boundary=boundary)
+    topology = dict(
         original=original, cut=topology, seam_duplicates=len(v) - len(vertices), holes=kept
     )
+    if rows is not None:
+        # The face rows of the piece that stay; the caller sets the others aside.
+        cut["rows"] = rows
+        topology["cut_dropped_faces"] = int(len(f) - len(rows))
+    return cut, topology
 
 
 def _rim_seams(vertices, faces, loops, outer, ends):
@@ -818,6 +838,9 @@ def _keep_holes(vertices, faces, check, unroll=False):
         # The removed faces opened the piece to its outline: no hole is left to keep.
         made = cut_component(world, f, check)
     cut, topology = made
+    kept_rows = cut.pop("rows", None)
+    if kept_rows is not None:
+        rows = kept_rows if rows is None else rows[kept_rows]
     seeded = None if unroll else _planar_seed(cut, drop=True)
     if seeded is None:
         seeded = _unrolled_seed(cut)
@@ -831,6 +854,7 @@ def _keep_holes(vertices, faces, check, unroll=False):
     uv, initialization, keep = seeded
     if keep is not None:
         # The faces that stay are still a planar domain, and the same map is valid on them.
+        seeded_faces = len(cut["faces"])
         part_world, part_faces, part_up, keep = _part(cut["vertices"], cut["faces"], keep)
         cut = dict(
             vertices=part_world,
@@ -840,7 +864,7 @@ def _keep_holes(vertices, faces, check, unroll=False):
         )
         uv = uv[part_up]
         rows = keep if rows is None else rows[keep]
-        topology = dict(topology, seed_dropped_faces=int(len(f) - len(keep)))
+        topology = dict(topology, seed_dropped_faces=int(seeded_faces - len(keep)))
     if up is not None:
         cut["parent"] = up[cut["parent"]]
     if handles:
