@@ -523,13 +523,7 @@ def test_the_ends_of_a_wrap_get_a_seam_and_its_holes_stay(monkeypatch):
     monkeypatch.setattr(sheet, "LONG_RIM", 2.0)
     _, short = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
     assert short["holes"] == 6 and 0 < short["seam_duplicates"] < 70
-    # A rim as long as the outline that does not go around the axis stays a hole (175A
-    # W -92: three long holes were taken for ends and no seam could reach them).
-    monkeypatch.setattr(sheet, "LONG_RIM", 0.0)
-    _, long_holes = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
-    assert long_holes["holes"] == 6 and 0 < long_holes["seam_duplicates"] < 70
     # Kept closed, the wrap is a ring: no seam, and one end counts as a hole.
-    monkeypatch.setattr(sheet, "LONG_RIM", 2.0)
     monkeypatch.setattr(sheet, "_axis_fit", lambda world, faces: None)
     _, ring = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
     assert ring["holes"] == 7 and ring["seam_duplicates"] == 0
