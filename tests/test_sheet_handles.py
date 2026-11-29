@@ -344,6 +344,23 @@ def flat_domain(vertices, faces):
     )
 
 
+def test_a_patch_near_the_axis_does_not_stop_the_unroll():
+    # 175A W -100, W -106: one small patch close to the fitted axis, where the angle has no
+    # meaning, failed the angle check and the whole level went to charts.
+    from winding_field.flattening import native_global as sheet
+
+    flat, faces = tunnel_sheet(arches=0, long=2.0)
+    vertices = rolled(flat)
+    patch = (flat[:, 0] >= flat[:, 0].max() - 3) & (np.abs(flat[:, 1] - flat[:, 1].mean()) < 4)
+    angle = np.random.default_rng(1).uniform(-np.pi, np.pi, patch.sum())
+    vertices[patch, 0], vertices[patch, 2] = 5 * np.cos(angle), 5 * np.sin(angle)
+    uv, initialization, rows = sheet._unrolled_seed(flat_domain(vertices, faces))
+    assert initialization["method"] == "unroll"
+    # Only faces at the patch leave the piece.
+    gone = np.setdiff1d(np.arange(len(faces)), rows)
+    assert 0 < len(gone) < 40 and patch[faces[gone]].any(1).all()
+
+
 def test_a_wrap_is_unrolled_around_its_axis_without_drift():
     from winding_field.flattening import native_global as sheet
 

@@ -56,6 +56,9 @@ DISK_STRETCH = (0.25, 4.0)
 # After handle removal, a rim at least this share of the longest one is an end of a wrap,
 # not a hole: a seam joins it to the outline, so the wrap unrolls instead of mapping as a ring.
 LONG_RIM = 0.25
+# Vertices nearer the unroll axis than this share of the median radius take their angle
+# from their neighbours instead of setting it.
+AXIS_NEAR = 0.5
 # Angle step of the cross-section profile a piece is unrolled along.
 UNROLL_STEP = np.radians(0.5)
 
@@ -374,23 +377,44 @@ def _unrolled_seed(cut):
     def turn(value):
         return (value + np.pi) % (2 * np.pi) - np.pi
 
-    # Follow the angle along a spanning tree; pointer jumping sums the steps to the root.
+    # Near the axis the angle means nothing: 175A W -100 and W -106 each had one small patch
+    # there (25 and 305 vertices) that failed the check below, though the rest unrolls. The
+    # angle is followed and checked away from the axis; the patch takes it from its
+    # neighbours, and its faces, folded or squeezed, leave the piece as any fold does.
     edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
     count = len(world)
-    graph = coo_matrix(
-        (np.ones(len(edges), np.int8), (edges[:, 0], edges[:, 1])), shape=(count,) * 2
-    )
-    order, up = breadth_first_order(graph.tocsr(), int(edges[0, 0]), directed=False)
-    if len(order) != count:
+    far = radius >= AXIS_NEAR * np.median(radius)
+    reach = edges[far[edges[:, 0]] & far[edges[:, 1]]]
+    if not len(reach):
         return None
-    up[order[0]] = order[0]
+    # Follow the angle along a spanning tree; pointer jumping sums the steps to the root.
+    graph = coo_matrix(
+        (np.ones(len(reach), np.int8), (reach[:, 0], reach[:, 1])), shape=(count,) * 2
+    )
+    order, up = breadth_first_order(graph.tocsr(), int(reach[0, 0]), directed=False)
+    if len(order) != int(far.sum()):
+        return None
+    root = order[0]
+    up[~far] = root
+    up[root] = root
     theta = turn(angle - angle[up])
-    while (up != order[0]).any():
+    theta[~far] = 0.0
+    while (up != root).any():
         theta += theta[up]
         up = up[up]
-    step = turn(angle[edges[:, 1]] - angle[edges[:, 0]])
-    if (np.abs(theta[edges[:, 1]] - theta[edges[:, 0]] - step) > np.pi).any():
+    step = turn(angle[reach[:, 1]] - angle[reach[:, 0]])
+    if (np.abs(theta[reach[:, 1]] - theta[reach[:, 0]] - step) > np.pi).any():
         return None
+    known = far.copy()
+    while not known.all():
+        # One ring at a time from the vertices that have an angle.
+        edge = edges[known[edges[:, 0]] & ~known[edges[:, 1]]]
+        if not len(edge):
+            return None
+        _, first = np.unique(edge[:, 1], return_index=True)
+        edge = edge[first]
+        theta[edge[:, 1]] = theta[edge[:, 0]] + turn(angle[edge[:, 1]] - angle[edge[:, 0]])
+        known[edge[:, 1]] = True
     low, extent = float(theta.min()), float(np.ptp(theta))
     if not extent > 0:
         return None
