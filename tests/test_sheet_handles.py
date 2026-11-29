@@ -361,6 +361,26 @@ def test_a_patch_near_the_axis_does_not_stop_the_unroll():
     assert 0 < len(gone) < 40 and patch[faces[gone]].any(1).all()
 
 
+def test_far_vertices_cut_off_by_a_patch_near_the_axis_follow_their_neighbours():
+    # 175A W -89, W -91: the patch near the axis cut a few far vertices off from the rest.
+    from winding_field.flattening import native_global as sheet
+
+    flat, faces = tunnel_sheet(n=100, arches=0, long=2.0)
+    vertices = rolled(flat)
+    top = flat[:, 0].max()
+    # A thin wall of vertices pulled in towards the axis around a corner of the sheet.
+    patch = (flat[:, 0] == top - 6) & (flat[:, 1] <= 8)
+    patch |= (flat[:, 0] >= top - 6) & (flat[:, 1] == 8)
+    corner = (flat[:, 0] > top - 6) & (flat[:, 1] < 8)
+    vertices[patch, 0] *= 0.4
+    vertices[patch, 2] *= 0.4
+    uv, initialization, rows = sheet._unrolled_seed(flat_domain(vertices, faces))
+    assert initialization["method"] == "unroll"
+    # Only faces at the wall leave the piece; the corner behind it stays.
+    gone = [] if rows is None else np.setdiff1d(np.arange(len(faces)), rows)
+    assert len(gone) < 0.05 * len(faces) and not corner[faces[gone]].all(1).any()
+
+
 def test_a_wrap_is_unrolled_around_its_axis_without_drift():
     from winding_field.flattening import native_global as sheet
 
