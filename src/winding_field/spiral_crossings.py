@@ -1,0 +1,618 @@
+"""Relative-winding ray crossings of a saved field, for villa's spiral fit.
+
+The output is a ``winding_inference_crossings`` v1 store, the compact format that
+``spiral-fitting/winding_supervision.py`` (ScrollPrize/villa) reads with
+``dense_spacing_mode = winding_model``; see docs/SPIRAL-CROSSINGS.md. Each ray is a
+straight line through a seed node along the field gradient; its crossings are the
+points where the normalized field ``W = value / sheet_step`` passes an integer, so two
+crossings ``k`` apart on one ray state "these points are ``k`` windings apart". Only
+the trusted middle of each ray is kept: a ray ends at the first unsupported sample, at
+a retreat of W, at a skipped integer, or at a gap between crossings that departs from
+the ray's median gap. Nothing here asserts absolute winding numbers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+ARTIFACT_TYPE = "winding_inference_crossings"
+FORMAT_VERSION = 1
+PRODUCER = "winding-field-cli export-spiral-crossings"
+SCHEMA = "winding-field-spiral-crossings-request-v1"
+VILLA_READER = "ScrollPrize/villa spiral-fitting/winding_supervision.py @ fef8429"
+
+# Why a ray ended on the side that limited it (``cut_reason`` sidecar values).
+CUT = {
+    "length": 0,
+    "support": 1,
+    "retreat": 2,
+    "skip": 3,
+    "gap": 4,
+    "max_crossings": 5,
+}
+
+DEFAULTS = dict(
+    seed_spacing=60.0,
+    max_ray_um=4000.0,
+    max_crossings=32,
+    edge_trim=2,
+    min_crossings=3,
+    gap_tolerance=0.25,
+    retreat_tolerance=0.05,
+    edge_margin=2,
+    block_nodes=48,
+    fit_origin_um=(0.0, 0.0, 0.0),
+    z_range=None,
+    w_range=None,
+)
+
+
+def _digest(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _file_sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def manifest_fingerprint(manifest: dict) -> str:
+    """The reader's identity rule: canonical digest without timing/scheduling fields."""
+    view = json.loads(json.dumps(manifest))
+    for key in ("fingerprint", "elapsed_seconds", "export_workers", "rays_per_task"):
+        view.pop(key, None)
+    for shard in view.get("shards", []):
+        shard.pop("elapsed_seconds", None)
+    return _digest(view)
+
+
+# --------------------------------------------------------------------------- source
+
+
+def _open(source: dict):
+    from .surface_sources import FieldSource
+
+    if "run" in source:
+        from .field import open_field
+
+        return open_field(source["run"])
+    return FieldSource(source["field"], source["geometry"], cache_bytes=256 << 20)
+
+
+def _geometry(source: dict) -> dict:
+    if "run" in source:
+        meta = json.loads((Path(source["run"]) / "FIELD.json").read_bytes())
+        return meta["geometry"]
+    return source["geometry"]
+
+
+class _Frame:
+    """Field nodes <-> micrometres <-> spiral fit voxels (ZYX)."""
+
+    def __init__(self, geometry: dict, fit_voxel_um: float, fit_origin_um):
+        self.voxel_um = float(geometry["voxel_um"])
+        self.origin_um = np.asarray(geometry["origin_xyz"], float) * self.voxel_um
+        self.spacing_um = np.asarray(geometry["spacing_xyz"], float) * self.voxel_um
+        self.shape_zyx = tuple(int(n) for n in geometry["shape_zyx"])
+        self.sheet_step = float(geometry["sheet_step"])
+        if not self.sheet_step:
+            raise ValueError("sheet_step must be nonzero")
+        self.fit_voxel_um = float(fit_voxel_um)
+        if not self.fit_voxel_um > 0:
+            raise ValueError("--fit-voxel-um must be positive")
+        self.fit_origin_um = np.asarray(fit_origin_um, float)
+
+    def node_to_um(self, node_zyx):
+        return self.origin_um + np.asarray(node_zyx, float)[..., ::-1] * self.spacing_um
+
+    def um_to_node(self, um_xyz):
+        return ((np.asarray(um_xyz, float) - self.origin_um) / self.spacing_um)[..., ::-1]
+
+    def um_to_fit(self, um_xyz):
+        return ((np.asarray(um_xyz, float) - self.fit_origin_um) / self.fit_voxel_um)[..., ::-1]
+
+    def fit_to_um(self, fit_zyx):
+        return np.asarray(fit_zyx, float)[..., ::-1] * self.fit_voxel_um + self.fit_origin_um
+
+
+# --------------------------------------------------------------------------- sampling
+
+
+def _trilinear(values, valid, nodes):
+    """W and support at fractional ZYX crop nodes; a sample needs all 8 corners."""
+    shape = np.asarray(values.shape)
+    base = np.floor(nodes).astype(np.int64)
+    inside = np.all((base >= 0) & (base + 1 < shape), axis=-1)
+    base = np.where(inside[..., None], base, 0)
+    frac = nodes - base
+    out = np.zeros(nodes.shape[:-1])
+    ok = inside.copy()
+    for dz in (0, 1):
+        wz = frac[..., 0] if dz else 1 - frac[..., 0]
+        for dy in (0, 1):
+            wy = frac[..., 1] if dy else 1 - frac[..., 1]
+            for dx in (0, 1):
+                wx = frac[..., 2] if dx else 1 - frac[..., 2]
+                z, y, x = base[..., 0] + dz, base[..., 1] + dy, base[..., 2] + dx
+                out += wz * wy * wx * values[z, y, x]
+                ok &= valid[z, y, x]
+    return out, ok
+
+
+def _first_true(mask, axis_len):
+    """Index of the first True per row, ``axis_len`` when none."""
+    any_ = mask.any(axis=1)
+    return np.where(any_, mask.argmax(axis=1), axis_len)
+
+
+def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
+    """Crossings of every ray seeded at ``seeds`` (global ZYX nodes) in one crop."""
+    from scipy import ndimage
+
+    w = values / frame.sheet_step
+    margin = int(settings["edge_margin"])
+    if margin > 0:
+        trusted = ndimage.binary_erosion(valid, iterations=margin, border_value=0)
+    else:
+        trusted = valid
+    local = seeds - crop_lo
+    keep = trusted[tuple(local.T)]
+    # central-difference gradient in micrometres, needs both neighbours per axis
+    grad = np.zeros((len(local), 3))
+    for axis in range(3):
+        step = np.zeros(3, np.int64)
+        step[axis] = 1
+        hi, lo = local + step, local - step
+        inside = np.all((lo >= 0) & (hi < np.asarray(w.shape)), axis=1)
+        keep &= inside
+        hi, lo = np.where(inside[:, None], hi, local), np.where(inside[:, None], lo, local)
+        keep &= valid[tuple(hi.T)] & valid[tuple(lo.T)]
+        grad[:, 2 - axis] = (w[tuple(hi.T)] - w[tuple(lo.T)]) / (2 * frame.spacing_um[2 - axis])
+    norm = np.linalg.norm(grad, axis=1)
+    keep &= np.isfinite(norm) & (norm > 0)
+    seeds, local, grad, norm = seeds[keep], local[keep], grad[keep], norm[keep]
+    if not len(seeds):
+        return [], 0
+    direction_um = grad / norm[:, None]  # XYZ unit vectors toward W + 1
+    h = 0.5 * float(frame.spacing_um.min())
+    half = int(math.ceil(0.5 * settings["max_ray_um"] / h))
+    steps = np.arange(-half, half + 1) * h  # micrometres along the ray
+    centre = half
+    seed_um = frame.node_to_um(seeds)
+    points_um = seed_um[:, None, :] + steps[None, :, None] * direction_um[:, None, :]
+    nodes = frame.um_to_node(points_um) - crop_lo
+    wv, ok = _trilinear(w, valid, nodes)
+    n_t = len(steps)
+    tol = float(settings["retreat_tolerance"])
+    level = np.floor(wv)
+    dw = np.diff(wv, axis=1)
+    dl = np.diff(level, axis=1)
+    bad_step = (dw < -tol) | (dl < 0) | (dl > 1)
+    reason_step = np.where(dl > 1, CUT["skip"], CUT["retreat"])
+    bad_point = ~ok
+    # walk outward from the centre on both sides
+    results = []
+    for i in range(len(seeds)):
+        if not ok[i, centre]:
+            continue
+        # forward: steps centre..n_t-2 connect point j -> j+1
+        f_bad_pt = bad_point[i, centre + 1 :]
+        f_bad_st = bad_step[i, centre:]
+        f_pt = _first_true(f_bad_pt[None], len(f_bad_pt))[0]
+        f_st = _first_true(f_bad_st[None], len(f_bad_st))[0]
+        if f_pt <= f_st and f_pt < len(f_bad_pt):
+            hi_idx, hi_reason = centre + f_pt, CUT["support"]
+        elif f_st < len(f_bad_st):
+            hi_idx, hi_reason = centre + f_st, int(reason_step[i, centre + f_st])
+        else:
+            hi_idx, hi_reason = n_t - 1, CUT["length"]
+        b_bad_pt = bad_point[i, :centre][::-1]
+        b_bad_st = bad_step[i, :centre][::-1]
+        b_pt = _first_true(b_bad_pt[None], len(b_bad_pt))[0]
+        b_st = _first_true(b_bad_st[None], len(b_bad_st))[0]
+        if b_pt <= b_st and b_pt < len(b_bad_pt):
+            lo_idx, lo_reason = centre - b_pt, CUT["support"]
+        elif b_st < len(b_bad_st):
+            lo_idx, lo_reason = centre - b_st, int(reason_step[i, centre - 1 - b_st])
+        else:
+            lo_idx, lo_reason = 0, CUT["length"]
+        seg_w = wv[i, lo_idx : hi_idx + 1]
+        seg_l = level[i, lo_idx : hi_idx + 1]
+        jumps = np.flatnonzero(np.diff(seg_l) == 1)
+        if len(jumps) < 2:
+            continue
+        k = seg_l[jumps + 1]
+        w0, w1 = seg_w[jumps], seg_w[jumps + 1]
+        frac = (k - w0) / (w1 - w0)
+        t_um = steps[lo_idx + jumps] + frac * h
+        crossings = t_um, k.astype(np.int64)
+        results.append((i, crossings, lo_reason, hi_reason))
+    out = []
+    for i, (t_um, k), lo_reason, hi_reason in results:
+        kept = _trusted_run(t_um, k, settings)
+        if kept is None:
+            continue
+        a, b, lo_reason2, hi_reason2 = kept
+        t_um, k = t_um[a:b], k[a:b]
+        trim = int(settings["edge_trim"])
+        if trim:
+            t_um, k = t_um[trim:-trim], k[trim:-trim]
+        if len(k) < int(settings["min_crossings"]):
+            continue
+        maxc = int(settings["max_crossings"])
+        if len(k) > maxc:
+            mid = int(np.argmin(np.abs(t_um)))
+            a = max(0, min(len(k) - maxc, mid - maxc // 2))
+            t_um, k = t_um[a : a + maxc], k[a : a + maxc]
+            lo_reason2 = hi_reason2 = CUT["max_crossings"]
+        gaps = np.diff(t_um)
+        med = float(np.median(gaps))
+        confidence = float(
+            np.clip(1 - np.max(np.abs(gaps / med - 1)) / settings["gap_tolerance"], 0, 1)
+        )
+        t0 = float(t_um[0])
+        origin_um = seed_um[i] + t0 * direction_um[i]
+        out.append(
+            dict(
+                seed=seeds[i],
+                origin_fit=frame.um_to_fit(origin_um),
+                step_fit=direction_um[i][::-1].copy(),
+                t_fit=(t_um - t0) / frame.fit_voxel_um,
+                level=k,
+                seed_winding=int(np.round(np.interp(0.0, steps, wv[i]))),
+                confidence=confidence,
+                cut=lo_reason if lo_reason2 is None else lo_reason2,
+                cut_hi=hi_reason if hi_reason2 is None else hi_reason2,
+                median_gap_um=med,
+            )
+        )
+    return out, int(keep.sum())
+
+
+def _trusted_run(t_um, k, settings):
+    """The run of crossings around the seed whose gaps stay near the ray's median."""
+    gaps = np.diff(t_um)
+    if not len(gaps):
+        return None
+    med = float(np.median(gaps))
+    if not med > 0:
+        return None
+    good = np.abs(gaps / med - 1) <= float(settings["gap_tolerance"])
+    # gap nearest the seed (t = 0)
+    centre = int(np.argmin(np.abs(0.5 * (t_um[:-1] + t_um[1:]))))
+    if not good[centre]:
+        return None
+    a = centre
+    while a > 0 and good[a - 1]:
+        a -= 1
+    b = centre
+    while b + 1 < len(good) and good[b + 1]:
+        b += 1
+    lo_reason = CUT["gap"] if a > 0 else None
+    hi_reason = CUT["gap"] if b + 1 < len(good) else None
+    return a, b + 2, lo_reason, hi_reason
+
+
+# --------------------------------------------------------------------------- blocks
+
+
+def _seed_lattice(frame, settings):
+    """Global seed nodes per axis: a lattice anchored at node 0, ``seed_spacing`` fit voxels."""
+    seed_um = float(settings["seed_spacing"]) * frame.fit_voxel_um
+    axes = []
+    for axis, n in enumerate(frame.shape_zyx):
+        stride = max(1, int(round(seed_um / frame.spacing_um[2 - axis])))
+        axes.append(np.arange(0, n, stride, dtype=np.int64))
+    z = axes[0]
+    if settings.get("z_range"):
+        z0, z1 = settings["z_range"]
+        # z_range is in fit voxels (half-open), like fit_spiral's z window
+        z_um = frame.origin_um[2] + z * frame.spacing_um[2]
+        z_fit = (z_um - frame.fit_origin_um[2]) / frame.fit_voxel_um
+        z = z[(z_fit >= z0) & (z_fit < z1)]
+    axes[0] = z
+    return axes
+
+
+def plan_blocks(frame, settings):
+    """Deterministic list of (block index, seed nodes) in Z, Y, X block order."""
+    axes = _seed_lattice(frame, settings)
+    size = int(settings["block_nodes"])
+    blocks = []
+    edges = [np.arange(0, n, size) for n in frame.shape_zyx]
+    for bz in edges[0]:
+        zs = axes[0][(axes[0] >= bz) & (axes[0] < bz + size)]
+        if not len(zs):
+            continue
+        for by in edges[1]:
+            ys = axes[1][(axes[1] >= by) & (axes[1] < by + size)]
+            if not len(ys):
+                continue
+            for bx in edges[2]:
+                xs = axes[2][(axes[2] >= bx) & (axes[2] < bx + size)]
+                if not len(xs):
+                    continue
+                blocks.append(((int(bz), int(by), int(bx)), (zs, ys, xs)))
+    return blocks
+
+
+def _halo_nodes(frame, settings):
+    return int(math.ceil(0.5 * settings["max_ray_um"] / frame.spacing_um.min())) + 2
+
+
+def _process_block(job):
+    source, frame_args, settings, corner, seed_axes, part_path = job
+    part_path = Path(part_path)
+    if part_path.exists():
+        return part_path.name
+    frame = _Frame(*frame_args)
+    size = int(settings["block_nodes"])
+    halo = _halo_nodes(frame, settings)
+    shape = np.asarray(frame.shape_zyx)
+    corner = np.asarray(corner)
+    lo = np.maximum(corner - halo, 0)
+    hi = np.minimum(corner + size + halo, shape)
+    zs, ys, xs = (np.asarray(a) for a in seed_axes)
+    seeds = np.stack(np.meshgrid(zs, ys, xs, indexing="ij"), -1).reshape(-1, 3)
+    with _open(source) as field:
+        values, valid = field.read(lo.tolist(), hi.tolist())
+    valid = valid & np.isfinite(values)
+    if settings.get("w_range"):
+        w = values / frame.sheet_step
+        band = np.zeros(valid.shape, bool)
+        for w0, w1 in settings["w_range"]:
+            band |= (w >= w0) & (w <= w1)
+        valid = valid & band
+    seeds = seeds[valid[tuple((seeds - lo).T)]]
+    rays, seeded = (
+        ([], 0) if not len(seeds) else _rays_in_block(frame, values, valid, lo, seeds, settings)
+    )
+    arrays = _pack(rays)
+    arrays["seeded"] = np.asarray(seeded, np.int64)
+    tmp = part_path.with_suffix(".tmp.npz")
+    with tmp.open("wb") as stream:
+        np.savez(stream, **arrays)
+    os.replace(tmp, part_path)
+    return part_path.name
+
+
+def _pack(rays):
+    n = len(rays)
+    lengths = np.asarray([len(r["level"]) for r in rays], np.int64)
+    return dict(
+        ray_origin_zyx=np.asarray([r["origin_fit"] for r in rays], np.float32).reshape(n, 3),
+        ray_step_zyx=np.asarray([r["step_fit"] for r in rays], np.float32).reshape(n, 3),
+        crossing_offsets=np.r_[0, np.cumsum(lengths)].astype(np.int64),
+        crossing_t=(np.concatenate([r["t_fit"] for r in rays]) if n else np.empty(0)).astype(
+            np.float32
+        ),
+        crossing_level=(np.concatenate([r["level"] for r in rays]) if n else np.empty(0)).astype(
+            np.int16
+        ),
+        seed_winding=np.asarray([r["seed_winding"] for r in rays], np.int16),
+        seed_node_zyx=np.asarray([r["seed"] for r in rays], np.int64).reshape(n, 3),
+        ray_confidence=np.asarray([r["confidence"] for r in rays], np.float32),
+        cut_reason=np.asarray([[r["cut"], r["cut_hi"]] for r in rays], np.uint8).reshape(n, 2),
+        median_gap_um=np.asarray([r["median_gap_um"] for r in rays], np.float32),
+    )
+
+
+def _save(directory: Path, name: str, value: np.ndarray) -> dict:
+    path = directory / f"{name}.npy"
+    np.save(path, np.ascontiguousarray(value), allow_pickle=False)
+    return dict(
+        file=path.name,
+        shape=list(value.shape),
+        dtype=np.dtype(value.dtype).str,
+        bytes=path.stat().st_size,
+        sha256=_file_sha(path),
+    )
+
+
+def _source_identity(source: dict) -> dict:
+    if "run" in source:
+        run = Path(source["run"])
+        return dict(run=str(run), field_json_sha256=_file_sha(run / "FIELD.json"))
+    return dict(field=source["field"])
+
+
+def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **options):
+    """Write the crossing store to ``output``; resumable through ``output.partial``."""
+    settings = dict(DEFAULTS)
+    unknown = set(options) - set(settings)
+    if unknown:
+        raise ValueError(f"unknown options: {sorted(unknown)}")
+    settings.update({k: v for k, v in options.items() if v is not None})
+    settings["fit_origin_um"] = [float(v) for v in settings["fit_origin_um"]]
+    if settings["w_range"] is not None:
+        ranges = np.asarray(settings["w_range"], float).reshape(-1, 2)
+        if not np.all(ranges[:, 0] < ranges[:, 1]):
+            raise ValueError("--w-range needs W0 < W1")
+        settings["w_range"] = ranges.tolist()
+    for key in ("edge_trim", "max_crossings", "min_crossings", "block_nodes", "edge_margin"):
+        settings[key] = int(settings[key])
+    if settings["min_crossings"] < 2:
+        raise ValueError("--min-crossings must be at least 2")
+    output = Path(output)
+    if output.exists():
+        raise FileExistsError(f"output exists: {output}")
+    geometry = _geometry(source)
+    frame_args = (geometry, float(fit_voxel_um), settings["fit_origin_um"])
+    frame = _Frame(*frame_args)
+    request = dict(
+        schema=SCHEMA,
+        source=_source_identity(source),
+        geometry=geometry,
+        fit_voxel_um=float(fit_voxel_um),
+        settings=settings,
+    )
+    partial = output.with_name(output.name + ".partial")
+    parts = partial / "parts"
+    parts.mkdir(parents=True, exist_ok=True)
+    request_path = partial / "REQUEST.json"
+    if request_path.exists():
+        if json.loads(request_path.read_text()) != json.loads(json.dumps(request)):
+            raise ValueError(
+                f"{partial} belongs to a different request; remove it or change --output"
+            )
+    else:
+        request_path.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
+    blocks = plan_blocks(frame, settings)
+    jobs = [
+        (source, frame_args, settings, corner, axes, str(parts / f"{i:06d}.npz"))
+        for i, (corner, axes) in enumerate(blocks)
+    ]
+    if workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_process_block, jobs, chunksize=1))
+    else:
+        for job in jobs:
+            _process_block(job)
+    merged: dict[str, list] = {}
+    seeded = 0
+    base = 0
+    offsets = [np.zeros(1, np.int64)]
+    for _, _, _, _, _, path in jobs:
+        with np.load(path) as part:
+            seeded += int(part["seeded"])
+            for key in part.files:
+                if key in ("seeded", "crossing_offsets"):
+                    continue
+                merged.setdefault(key, []).append(part[key])
+            local = part["crossing_offsets"]
+            offsets.append(local[1:] + base)
+            base += int(local[-1])
+
+    def cat(key, shape, dtype):
+        items = merged.get(key, [])
+        return np.concatenate(items).astype(dtype) if items else np.empty(shape, dtype)
+
+    store = dict(
+        ray_origin_zyx=cat("ray_origin_zyx", (0, 3), np.float32),
+        ray_step_zyx=cat("ray_step_zyx", (0, 3), np.float32),
+        crossing_offsets=np.concatenate(offsets).astype(np.int64),
+        crossing_t=cat("crossing_t", (0,), np.float32),
+        crossing_level=cat("crossing_level", (0,), np.int16),
+        seed_winding=cat("seed_winding", (0,), np.int16),
+    )
+    sidecar = dict(
+        ray_confidence=cat("ray_confidence", (0,), np.float32),
+        cut_reason=cat("cut_reason", (0, 2), np.uint8),
+        seed_node_zyx=cat("seed_node_zyx", (0, 3), np.int64),
+        median_gap_um=cat("median_gap_um", (0,), np.float32),
+    )
+    staging = partial / "store"
+    if staging.exists():
+        shutil.rmtree(staging)
+    (staging / "shard_0").mkdir(parents=True)
+    (staging / "confidence").mkdir()
+    arrays = {k: _save(staging / "shard_0", k, v) for k, v in store.items()}
+    side = {k: _save(staging / "confidence", k, v) for k, v in sidecar.items()}
+    lengths = np.diff(store["crossing_offsets"])
+    from . import __version__ as cli_version
+
+    manifest = dict(
+        artifact_type=ARTIFACT_TYPE,
+        format_version=FORMAT_VERSION,
+        coordinate_order="zyx",
+        coordinate_units="spiral fit-volume voxels",
+        export_mode="winding-field",
+        producer=dict(name=PRODUCER, version=cli_version, reader=VILLA_READER),
+        source_cache=None,
+        source_attributes=dict(
+            request_sha256=_digest(request),
+            source=request["source"],
+            geometry=geometry,
+            fit_voxel_um=float(fit_voxel_um),
+            settings=settings,
+        ),
+        num_rays=int(len(store["ray_origin_zyx"])),
+        num_crossings=int(len(store["crossing_t"])),
+        crossings_per_ray=dict(
+            min=int(lengths.min()) if len(lengths) else 0,
+            max=int(lengths.max()) if len(lengths) else 0,
+        ),
+        shards=[dict(name="shard_0", arrays=arrays)],
+    )
+    manifest["fingerprint"] = manifest_fingerprint(manifest)
+    (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    cuts = sidecar["cut_reason"]
+    names = {v: k for k, v in CUT.items()}
+    report = dict(
+        schema="winding-field-spiral-crossings-report-v1",
+        fingerprint=manifest["fingerprint"],
+        seeds_considered=seeded,
+        rays=manifest["num_rays"],
+        crossings=manifest["num_crossings"],
+        crossings_per_ray_median=float(np.median(lengths)) if len(lengths) else 0.0,
+        median_gap_um=float(np.median(sidecar["median_gap_um"])) if len(lengths) else None,
+        cut_reasons={
+            names[int(v)]: int(c) for v, c in zip(*np.unique(cuts.ravel(), return_counts=True))
+        }
+        if len(cuts)
+        else {},
+        ray_confidence_quantiles=(
+            dict(
+                zip(
+                    ("p05", "p50", "p95"),
+                    map(float, np.quantile(sidecar["ray_confidence"], [0.05, 0.5, 0.95])),
+                )
+            )
+            if len(lengths)
+            else {}
+        ),
+        confidence=side,
+    )
+    (staging / "REPORT.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    os.replace(staging, output)
+    shutil.rmtree(partial)
+    return dict(
+        output=str(output),
+        **{k: report[k] for k in ("fingerprint", "rays", "crossings", "seeds_considered")},
+    )
+
+
+def load(path) -> dict:
+    """Read and check a store like villa's reader does (no torch); for tests and audits."""
+    root = Path(path)
+    manifest = json.loads((root / "manifest.json").read_text())
+    if manifest.get("artifact_type") != ARTIFACT_TYPE:
+        raise ValueError("not a winding-inference crossing store")
+    if int(manifest.get("format_version", -1)) != FORMAT_VERSION:
+        raise ValueError("unsupported format version")
+    if manifest.get("coordinate_order") != "zyx":
+        raise ValueError("coordinates must use zyx order")
+    if manifest.get("fingerprint") != manifest_fingerprint(manifest):
+        raise ValueError("manifest fingerprint mismatch")
+    out: dict[str, list] = {}
+    for shard in manifest["shards"]:
+        for key, desc in shard["arrays"].items():
+            file = root / shard["name"] / desc["file"]
+            if _file_sha(file) != desc["sha256"]:
+                raise ValueError(f"checksum mismatch: {file}")
+            value = np.load(file, allow_pickle=False)
+            if list(value.shape) != desc["shape"] or value.dtype.str != desc["dtype"]:
+                raise ValueError(f"shape/dtype mismatch: {file}")
+            out.setdefault(key, []).append(value)
+    arrays = {k: v[0] for k, v in out.items()}
+    offsets = arrays["crossing_offsets"]
+    if len(offsets) != len(arrays["ray_origin_zyx"]) + 1 or offsets[-1] != len(
+        arrays["crossing_t"]
+    ):
+        raise ValueError("ray/offset counts disagree")
+    if len(arrays["seed_winding"]) != len(arrays["ray_origin_zyx"]):
+        raise ValueError("seed/ray counts disagree")
+    return dict(manifest=manifest, **arrays)
