@@ -412,6 +412,52 @@ def test_a_stretched_solve_is_run_again_from_the_unrolled_map(tmp_path, relaxed_
     assert sum(c[3] for c in charts) == len(faces)
 
 
+@pytest.mark.parametrize("failure", ["native", "folded"])
+def test_a_failed_lscm_solve_is_run_again_from_the_unrolled_map(
+    tmp_path, relaxed_solve, monkeypatch, failure
+):
+    # 175A W -106, -117, -126: a drifted LSCM seed made PaStiX stop on a negative diagonal
+    # (or SLIM end folded) and the piece went to charts; the unrolled map is a second start.
+    from winding_field.flattening import flatboi
+
+    solve, calls = flatboi.solve_batch, []
+
+    def failing(items, app_run, **kw):
+        calls.append(len(items))
+        if len(calls) == 1:
+            if failure == "native":
+                raise RuntimeError("Flatboi reported a negative diagonal term")
+            return [seed * [-1.0, 1.0] for _, _, seed in items], dict(steps=30, converged=False)
+        return solve(items, app_run, **kw)
+
+    monkeypatch.setattr(flatboi, "solve_batch", failing)
+    flat, faces = tunnel_sheet(long=2.0)
+    root = bundle(tmp_path, rolled(flat), faces)
+    receipt, charts, _, _ = run(tmp_path, root, "out")
+    # The first solve fails, the second starts from the unrolled map (then the aside charts).
+    assert calls[:2] == [1, 1] and receipt["fallback"] == []
+    (piece,) = receipt["pieces"]
+    assert piece["initialization"] == "unroll"
+    assert sum(c[3] for c in charts) == len(faces)
+
+
+def test_a_failed_solve_that_does_not_unroll_goes_to_charts(tmp_path, relaxed_solve, monkeypatch):
+    from winding_field.flattening import flatboi
+    from winding_field.flattening import native_global as sheet
+
+    def failing(items, app_run, **kw):
+        raise RuntimeError("Flatboi reported a negative diagonal term")
+
+    monkeypatch.setattr(flatboi, "solve_batch", failing)
+    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut: None)
+    flat, faces = tunnel_sheet(long=2.0)
+    root = bundle(tmp_path, rolled(flat), faces)
+    receipt, _, _, _ = run(tmp_path, root, "out")
+    assert receipt["pieces"] == []
+    (fallback,) = receipt["fallback"]
+    assert "negative diagonal" in fallback["reason"]
+
+
 def test_a_rolled_sheet_with_handles_is_flattened_whole(tmp_path, relaxed_solve):
     flat, faces = tunnel_sheet(long=2.0)
     root = bundle(tmp_path, rolled(flat), faces)
