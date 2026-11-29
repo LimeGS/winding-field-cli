@@ -693,3 +693,34 @@ def test_the_last_unroll_may_fold_on_more_of_the_piece(monkeypatch):
     assert drops[0] == sheet.SEED_DROP and drops[-1] == sheet.UNROLL_DROP
     cut, _ = made
     assert len(rows) == len(cut["faces"])
+
+
+def test_the_longest_loop_is_the_outline_when_no_seam_reaches_the_one_that_turns_most(
+    monkeypatch,
+):
+    # 175A W -92: a 22 mm rim turned more than the 366 mm outline and was taken for it;
+    # no seam could join the real outline to it and the level fell to charts.
+    from winding_field.flattening import native_global as sheet
+
+    assert sheet._outlines(np.array([0.0, 1.0, -6.0]), np.array([9.0, 1.0, 2.0]), True) == [1, 0]
+    assert sheet._outlines(np.array([0.0, 1.0, -6.0]), np.array([9.0, 1.0, 2.0]), False) == [1]
+    assert sheet._outlines(np.array([1.0, 0.0]), np.array([9.0, 1.0]), True) == [0]
+    vertices, faces = closed_wrap(arches=0)
+    real = sheet._rim_seams
+    outers = []
+
+    def seams(world, f, rims, outer, ends):
+        outers.append(outer)
+        if outer == 2:
+            raise ValueError("no seam joins the end of a wrap to the outline")
+        return real(world, f, rims, outer, ends)
+
+    # Loop 2 is a small hole; loops 0 and 1 are the ends of the wrap.
+    monkeypatch.setattr(sheet, "_outlines", lambda turning, length, all_holes: [2, 0])
+    monkeypatch.setattr(sheet, "_rim_seams", seams)
+    _, topology = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
+    assert outers == [2, 0] and topology["holes"] == 6 and topology["seam_duplicates"] > 0
+    # When no outline works either, the error is raised as before.
+    monkeypatch.setattr(sheet, "_outlines", lambda turning, length, all_holes: [2])
+    with pytest.raises(ValueError, match="no seam joins"):
+        sheet._minimal_cut(vertices, faces, sheet._unchecked, True)

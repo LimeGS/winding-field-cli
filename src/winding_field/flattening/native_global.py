@@ -174,51 +174,70 @@ def _minimal_cut(vertices, faces, check, all_holes=False, pierce=False):
         cosine = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
         np.add.at(angle, f[:, i], np.arccos(np.clip(cosine, -1.0, 1.0)))
     turning = np.array([float((np.pi - angle[loop]).sum()) for loop in loops])
-    outer = int(np.argmax(turning))
-    ends = []
-    if all_holes:
-        length = np.array(
-            [
-                np.linalg.norm(vertices[loop] - vertices[np.roll(loop, -1)], axis=1).sum()
-                for loop in loops
+    length = np.array(
+        [
+            np.linalg.norm(vertices[loop] - vertices[np.roll(loop, -1)], axis=1).sum()
+            for loop in loops
+        ]
+    )
+    fitted = _axis_fit(vertices, f) if all_holes else None
+
+    def classify(outer):
+        ends = []
+        if all_holes:
+            ends = [
+                k for k in np.flatnonzero(length >= LONG_RIM * length.max()).tolist() if k != outer
             ]
-        )
-        ends = [k for k in np.flatnonzero(length >= LONG_RIM * length.max()).tolist() if k != outer]
-        # A rim that goes once around the scroll axis is the end of a wrap however short:
-        # near the umbilicus (175A W -124, W -126) the inner end of a wrap is far shorter
-        # than its outline, was kept as a hole, and the piece mapped as a ring.
-        fitted = _axis_fit(vertices, f)
-        if fitted is not None:
-            angle_about = fitted[3]
-            for k, loop in enumerate(loops):
-                step = _turn(angle_about[np.roll(loop, -1)] - angle_about[loop])
-                if k != outer and k not in ends and abs(step.sum()) > np.pi:
-                    ends.append(k)
-    holes = [
-        k
-        for k in range(len(loops))
-        if k != outer and k not in ends and (all_holes or turning[k] < -np.pi)
-    ]
-    if not holes:
+            # A rim that goes once around the scroll axis is the end of a wrap however short:
+            # near the umbilicus (175A W -124, W -126) the inner end of a wrap is far shorter
+            # than its outline, was kept as a hole, and the piece mapped as a ring.
+            if fitted is not None:
+                angle_about = fitted[3]
+                for k, loop in enumerate(loops):
+                    step = _turn(angle_about[np.roll(loop, -1)] - angle_about[loop])
+                    if k != outer and k not in ends and abs(step.sum()) > np.pi:
+                        ends.append(k)
+        holes = [
+            k
+            for k in range(len(loops))
+            if k != outer and k not in ends and (all_holes or turning[k] < -np.pi)
+        ]
+        if not holes:
+            return None
+        # Cap each hole with a fan around one extra vertex; the fan reverses the rim edges.
+        loop_of = np.full(len(vertices), -1, np.int64)
+        for index, k in enumerate(holes):
+            loop_of[loops[k]] = len(vertices) + index
+        tail, head = f.ravel(), np.roll(f, -1, axis=1).ravel()
+        key = np.minimum(tail, head) * len(vertices) + np.maximum(tail, head)
+        _, inverse, counts = np.unique(key, return_inverse=True, return_counts=True)
+        rim = (counts[inverse] == 1).reshape(-1, 3)
+        capped_rim = rim.ravel() & (loop_of[tail] >= 0)
+        caps = np.column_stack([head[capped_rim], tail[capped_rim], loop_of[tail[capped_rim]]])
+        capped = np.concatenate([f, caps])
+        if original["euler_characteristic"] + len(holes) == 1:
+            paths = []
+        elif ends and original["euler_characteristic"] + len(holes) == 1 - len(ends):
+            # A wrap without handles: one seam per end, nothing else is cut.
+            paths = _rim_seams(vertices, f, loops, outer, ends)
+        else:
+            paths = igl.cut_to_disk(capped)
+        return holes, rim, capped, paths
+
+    # The outline turns the most. On a rough sheet a small rim can turn more (175A W -92:
+    # a 22 mm rim against the 366 mm outline), and no seam then joins the real outline to
+    # it; the longest loop is the outline next.
+    outers = _outlines(turning, length, all_holes)
+    for attempt, outer in enumerate(outers):
+        try:
+            classified = classify(outer)
+            break
+        except ValueError:
+            if attempt + 1 == len(outers):
+                raise
+    if classified is None:
         return None
-    # Cap each hole with a fan around one extra vertex; the fan reverses the rim edges.
-    loop_of = np.full(len(vertices), -1, np.int64)
-    for index, k in enumerate(holes):
-        loop_of[loops[k]] = len(vertices) + index
-    tail, head = f.ravel(), np.roll(f, -1, axis=1).ravel()
-    key = np.minimum(tail, head) * len(vertices) + np.maximum(tail, head)
-    _, inverse, counts = np.unique(key, return_inverse=True, return_counts=True)
-    rim = (counts[inverse] == 1).reshape(-1, 3)
-    capped_rim = rim.ravel() & (loop_of[tail] >= 0)
-    caps = np.column_stack([head[capped_rim], tail[capped_rim], loop_of[tail[capped_rim]]])
-    capped = np.concatenate([f, caps])
-    if original["euler_characteristic"] + len(holes) == 1:
-        paths = []
-    elif ends and original["euler_characteristic"] + len(holes) == 1 - len(ends):
-        # A wrap without handles: one seam per end, nothing else is cut.
-        paths = _rim_seams(vertices, f, loops, outer, ends)
-    else:
-        paths = igl.cut_to_disk(capped)
+    holes, rim, capped, paths = classified
     if pierce:
         points = _pierce_points(vertices, f)
         if points is None:
@@ -264,6 +283,15 @@ def _minimal_cut(vertices, faces, check, all_holes=False, pierce=False):
         cut["rows"] = rows
         topology["cut_dropped_faces"] = int(len(f) - len(rows))
     return cut, topology
+
+
+def _outlines(turning, length, all_holes):
+    """The loops to try as the outline of a piece, in order: the one that turns most, then
+    (with ``all_holes``) the longest."""
+    outers = [int(np.argmax(turning))]
+    if all_holes and int(np.argmax(length)) != outers[0]:
+        outers.append(int(np.argmax(length)))
+    return outers
 
 
 def _pierce_points(vertices, faces):
