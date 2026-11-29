@@ -595,14 +595,16 @@ def test_a_seam_that_closes_around_a_small_region_sets_it_aside(monkeypatch):
         sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
 
 
-def _grid_with_a_hole(n=24):
+def _grid_with_a_hole(n=24, removed=None):
     import itertools
+
+    removed = removed or (lambda i, j: 4 <= i < 7 and 4 <= j < 7)
 
     xs, ys = np.meshgrid(np.arange(n + 1.0), np.arange(n + 1.0), indexing="ij")
     vertices = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
     faces = []
     for i, j in itertools.product(range(n), range(n)):
-        if 4 <= i < 7 and 4 <= j < 7:
+        if removed(i, j):
             continue
         a, b = i * (n + 1) + j, (i + 1) * (n + 1) + j
         c, d = b + 1, a + 1
@@ -724,3 +726,34 @@ def test_the_longest_loop_is_the_outline_when_no_seam_reaches_the_one_that_turns
     monkeypatch.setattr(sheet, "_outlines", lambda turning, length, all_holes: [2])
     with pytest.raises(ValueError, match="no seam joins"):
         sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
+
+
+def test_a_point_shut_in_by_holes_is_joined_through_them(monkeypatch):
+    # 175A W -126: the axis passes through the sheet twice, each time where holes shut
+    # the point in, and no seam through interior vertices reached the outline.
+    from winding_field.flattening import native_global as sheet
+
+    def removed(i, j):
+        ring = 8 <= i < 16 and 8 <= j < 16 and not (10 <= i < 14 and 10 <= j < 14)
+        bridge = (i == 11 and j in (8, 9, 14, 15)) or (j == 11 and i in (8, 9, 14, 15))
+        return ring and not bridge
+
+    vertices, faces = _grid_with_a_hole(removed=removed)
+    centre = np.array([12.3, 12.6])
+
+    def about(world, f):
+        arm = world[:, :2] - centre
+        return (
+            np.array([0, 0, 1.0]),
+            world[:, 2],
+            np.hypot(*arm.T),
+            np.arctan2(arm[:, 1], arm[:, 0]),
+        )
+
+    monkeypatch.setattr(sheet, "_axis_fit", about)
+    monkeypatch.setattr(sheet, "LONG_RIM", 2.0)
+    plain, _ = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
+    cut, topology = sheet._minimal_cut(vertices, faces, sheet._unchecked, True, pierce=True)
+    assert topology["seam_duplicates"] > 0
+    assert np.array_equal(cut["parent"][cut["faces"]], faces)
+    assert not followed(about, plain) and followed(about, cut)

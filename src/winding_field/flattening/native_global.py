@@ -324,12 +324,15 @@ def _pierce_points(vertices, faces):
 def _point_seams(vertices, faces, loops, outer, points, paths):
     """Shortest seams from each of ``points`` to the outline or to a seam already made.
 
-    A seam runs through interior vertices only; a point on a rim needs none.
+    A seam runs through interior vertices; a point on a rim needs none. A point that holes
+    shut in (175A W -126, next to the umbilicus) is joined through them instead: the seam
+    goes to a hole, on from anywhere around its rim, and the hole opens into the outline.
     """
     count = len(vertices)
-    on_rim = np.zeros(count, bool)
-    for loop in loops:
-        on_rim[loop] = True
+    rim_of = np.full(count, -1, np.int64)
+    for k, loop in enumerate(loops):
+        rim_of[loop] = k
+    on_rim = rim_of >= 0
     tail, head = faces.ravel(), np.roll(faces, -1, axis=1).ravel()
     key = np.unique(np.minimum(tail, head) * count + np.maximum(tail, head))
     a, b = key // count, key % count
@@ -341,23 +344,45 @@ def _point_seams(vertices, faces, loops, outer, points, paths):
     inner = ~(on_rim[a] & on_rim[b])
     a, b = a[inner], b[inner]
     weight = np.linalg.norm(vertices[a] - vertices[b], axis=1) + 1e-9
-    graph = coo_matrix((weight, (a, b)), shape=(count, count)).tocsr()
+    plain = coo_matrix((weight, (a, b)), shape=(count, count)).tocsr()
+    # One extra node per hole joins every vertex of its rim, so a path may pass through it.
+    holes = np.flatnonzero(on_rim & (rim_of != outer))
+    through = coo_matrix(
+        (
+            np.r_[weight, np.full(len(holes), 1e-9)],
+            (np.r_[a, holes], np.r_[b, count + rim_of[holes]]),
+        ),
+        shape=(count + len(loops),) * 2,
+    ).tocsr()
     seams = []
     for point in points.tolist():
         if on_rim[point] or reached[point]:
             continue
-        dist, before = dijkstra(graph, directed=False, indices=point, return_predecessors=True)
-        targets = np.flatnonzero(reached)
-        at = int(targets[np.argmin(dist[targets])])
-        if not np.isfinite(dist[at]):
+        for graph in (plain, through):
+            dist, before = dijkstra(graph, directed=False, indices=point, return_predecessors=True)
+            targets = np.flatnonzero(reached)
+            at = int(targets[np.argmin(dist[targets])])
+            if np.isfinite(dist[at]):
+                break
+        else:
             raise ValueError("no seam joins the axis to the outline")
-        path = [at]
+        nodes = [at]
         while at != point:
             at = int(before[at])
-            path.append(at)
-        path = np.asarray(path, np.int64)
-        seams.append(path)
-        reached[path] = True
+            nodes.append(at)
+        # A hole node splits the path: each part runs from rim to rim (or to the point).
+        part = []
+        for node in nodes:
+            if node >= count:
+                reached[loops[node - count]] = True
+                if len(part) > 1:
+                    seams.append(np.asarray(part, np.int64))
+                part = []
+            else:
+                part.append(node)
+        if len(part) > 1:
+            seams.append(np.asarray(part, np.int64))
+        reached[np.asarray(nodes, np.int64)[np.asarray(nodes) < count]] = True
     return seams
 
 
