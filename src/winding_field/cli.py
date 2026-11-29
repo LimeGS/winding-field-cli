@@ -822,6 +822,11 @@ def main(argv=None):
     p.add_argument("--gap-tolerance", type=float, help="allowed |gap / median gap - 1| (0.25)")
     p.add_argument("--retreat-tolerance", type=float, help="allowed W decrease along a ray (0.05)")
     p.add_argument(
+        "--step-um",
+        type=float,
+        help="ray sample step in micrometres (default half a field node; finer for coarse fields)",
+    )
+    p.add_argument(
         "--edge-margin", type=int, help="seed must be this many nodes inside support (2)"
     )
     p.add_argument("--block-nodes", type=int, help="seed block edge in field nodes (48)")
@@ -1279,6 +1284,7 @@ def main(argv=None):
                         "min_crossings",
                         "edge_trim",
                         "gap_tolerance",
+                        "step_um",
                         "retreat_tolerance",
                         "edge_margin",
                         "block_nodes",
