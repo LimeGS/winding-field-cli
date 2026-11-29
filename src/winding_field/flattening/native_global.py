@@ -52,6 +52,10 @@ SEED_DROP = 0.05
 # A minimal cut may close a seam around a small region; parts up to this share of the area
 # leave the piece and are flattened apart (175A W -109, W -117: 0.22% and 0.14%).
 CUT_DROP = 0.01
+# The last unrolled seed of a piece may fold on this share of its area: on a rough sheet
+# (175A W -102, W -103: 6.4% and 7.8%, in tens of thousands of specks) the folds are spread
+# out, leave the piece as tiny charts, and the rest still maps whole.
+UNROLL_DROP = 0.10
 # Seed faces below this share of the median area scale count as folded.
 SEED_FLOOR = 1e-9
 # A piece flattened as a disk after its holes failed must stay inside these edge stretches.
@@ -129,7 +133,7 @@ def _manifold_pieces(faces):
     return split, parent, sorted(groups, key=lambda g: int(g[0])), repair
 
 
-def _minimal_cut(vertices, faces, check, all_holes=False):
+def _minimal_cut(vertices, faces, check, all_holes=False, pierce=False):
     """Cut a piece only where it cannot lie flat; holes stay holes.
 
     ``cut_component`` joins every hole to the outer boundary, and each of those cuts can
@@ -142,6 +146,11 @@ def _minimal_cut(vertices, faces, check, all_holes=False):
     hole, except the long ones (``LONG_RIM``): those are the ends of a wrap, and a wrap
     kept closed maps as a ring with its far end squeezed into the middle. Each gets the
     shortest seam to the outline (``_rim_seams``).
+
+    With ``pierce``, each place where the scroll axis passes through the piece also gets
+    the shortest seam to the outline: around it the angle about the axis cannot be followed
+    (175A W -124, W -126, next to the umbilicus). None is then returned when the axis passes
+    through no face.
 
     Returns ``(cut, topology)`` like ``cut_component``, or None when there is no hole to
     keep. Raises ValueError when the result is not a planar domain.
@@ -210,6 +219,11 @@ def _minimal_cut(vertices, faces, check, all_holes=False):
         paths = _rim_seams(vertices, f, loops, outer, ends)
     else:
         paths = igl.cut_to_disk(capped)
+    if pierce:
+        points = _pierce_points(vertices, f)
+        if points is None:
+            return None
+        paths = list(paths) + _point_seams(vertices, f, loops, outer, points, paths)
     if check:
         check()
     # A path may follow a kept rim or cross a cap: only interior edges of real faces are cut.
@@ -250,6 +264,73 @@ def _minimal_cut(vertices, faces, check, all_holes=False):
         cut["rows"] = rows
         topology["cut_dropped_faces"] = int(len(f) - len(rows))
     return cut, topology
+
+
+def _pierce_points(vertices, faces):
+    """One vertex inside each patch of faces the scroll axis passes through, or None."""
+    fitted = _axis_fit(vertices, faces)
+    if fitted is None:
+        return None
+    _, _, radius, angle = fitted
+    arm = np.column_stack([radius * np.cos(angle), radius * np.sin(angle)])
+    tri = arm[faces]
+    side = np.stack([cross2(tri[:, (i + 1) % 3] - tri[:, i], -tri[:, i]) for i in range(3)], 1)
+    through = np.flatnonzero((side > 0).all(1) | (side < 0).all(1))
+    if not len(through):
+        return None
+    # Faces the axis passes through that share a vertex make one patch.
+    count = len(vertices)
+    corner = faces[through].ravel()
+    member = np.repeat(np.arange(len(through)), 3)
+    graph = coo_matrix(
+        (np.ones(len(corner), np.int8), (member, corner)), shape=(len(through), count)
+    ).tocsr()
+    _, patch = connected_components(graph @ graph.T, directed=False)
+    points = []
+    for label in np.unique(patch):
+        near = np.unique(faces[through[patch == label]])
+        points.append(int(near[np.argmin(radius[near])]))
+    return np.asarray(points, np.int64)
+
+
+def _point_seams(vertices, faces, loops, outer, points, paths):
+    """Shortest seams from each of ``points`` to the outline or to a seam already made.
+
+    A seam runs through interior vertices only; a point on a rim needs none.
+    """
+    count = len(vertices)
+    on_rim = np.zeros(count, bool)
+    for loop in loops:
+        on_rim[loop] = True
+    tail, head = faces.ravel(), np.roll(faces, -1, axis=1).ravel()
+    key = np.unique(np.minimum(tail, head) * count + np.maximum(tail, head))
+    a, b = key // count, key % count
+    reached = np.zeros(count, bool)
+    reached[loops[outer]] = True
+    for path in paths:
+        reached[np.asarray(path, np.int64)] = True
+    # A seam may end on the outline or a seam, never walk along a rim.
+    inner = ~(on_rim[a] & on_rim[b])
+    a, b = a[inner], b[inner]
+    weight = np.linalg.norm(vertices[a] - vertices[b], axis=1) + 1e-9
+    graph = coo_matrix((weight, (a, b)), shape=(count, count)).tocsr()
+    seams = []
+    for point in points.tolist():
+        if on_rim[point] or reached[point]:
+            continue
+        dist, before = dijkstra(graph, directed=False, indices=point, return_predecessors=True)
+        targets = np.flatnonzero(reached)
+        at = int(targets[np.argmin(dist[targets])])
+        if not np.isfinite(dist[at]):
+            raise ValueError("no seam joins the axis to the outline")
+        path = [at]
+        while at != point:
+            at = int(before[at])
+            path.append(at)
+        path = np.asarray(path, np.int64)
+        seams.append(path)
+        reached[path] = True
+    return seams
 
 
 def _rim_seams(vertices, faces, loops, outer, ends):
@@ -334,11 +415,11 @@ def _planar_seed(cut, drop=False):
     return _without_folds(cut, uv, signed, initialization)
 
 
-def _without_folds(cut, uv, signed, initialization):
+def _without_folds(cut, uv, signed, initialization, drop=SEED_DROP):
     """The face rows a seed is usable on: ``(uv, initialization, rows)``, or None.
 
     ``rows`` is None when no face is folded; None is returned when the folded faces hold
-    more than ``SEED_DROP`` of the area.
+    more than ``drop`` of the area.
     """
     faces = cut["faces"].astype(np.int64, copy=False)
     world = cut["vertices"]
@@ -350,7 +431,7 @@ def _without_folds(cut, uv, signed, initialization):
     folded = signed <= SEED_FLOOR * np.median(signed / np.maximum(area, 1e-300)) * area
     if not folded.any():
         return uv, initialization, None
-    if area[folded].sum() > SEED_DROP * area.sum():
+    if area[folded].sum() > drop * area.sum():
         return None
     initialization["folded_faces"] = int(folded.sum())
     return uv, initialization, np.flatnonzero(~folded)
@@ -400,7 +481,7 @@ def _axis_fit(world, faces):
     return axis, along, radius, angle
 
 
-def _unrolled_seed(cut):
+def _unrolled_seed(cut, drop=SEED_DROP):
     """Unroll a piece that bends around one axis, as a wrap of a scroll does; None otherwise.
 
     The axis is the direction the face normals avoid, and it stands at the centre of the
@@ -512,7 +593,7 @@ def _unrolled_seed(cut):
         angle_degrees=float(np.degrees(extent)),
         cross_section_length=float(arc[-1]),
     )
-    return _without_folds(cut, uv, signed, initialization)
+    return _without_folds(cut, uv, signed, initialization, drop)
 
 
 def _capped_seed(cut, check):
@@ -837,19 +918,40 @@ def _keep_holes(vertices, faces, check, unroll=False):
             return None, None, None, None
         # The removed faces opened the piece to its outline: no hole is left to keep.
         made = cut_component(world, f, check)
+    base = rows
+
+    def taken(option):
+        kept = option[0].pop("rows", None)
+        return option, (base if kept is None else kept if base is None else base[kept])
+
+    def last_unroll():
+        # The last tries, when nothing else gave a seed: a seam to where the axis passes
+        # through the piece (175A W -124, W -126), and an unroll that folds on more of it
+        # (175A W -102, W -103).
+        try:
+            again = _minimal_cut(world, f, check, base is not None, pierce=True)
+        except ValueError:
+            again = None
+        for option in ([taken(again)] if again is not None else []) + [(made, rows)]:
+            seed = _unrolled_seed(option[0][0], drop=UNROLL_DROP)
+            if seed is not None:
+                return option, seed
+        return (made, rows), None
+
+    made, rows = taken(made)
     cut, topology = made
-    kept_rows = cut.pop("rows", None)
-    if kept_rows is not None:
-        rows = kept_rows if rows is None else rows[kept_rows]
     seeded = None if unroll else _planar_seed(cut, drop=True)
     if seeded is None:
         seeded = _unrolled_seed(cut)
-    if seeded is None:
-        if unroll:
-            return made, None, rows, handles
+    if seeded is None and not unroll:
         try:
             seeded = (*_capped_seed(cut, check), None)
         except (ValueError, RuntimeError):
+            seeded = None
+    if seeded is None:
+        (made, rows), seeded = last_unroll()
+        cut, topology = made
+        if seeded is None:
             return made, None, rows, handles
     uv, initialization, keep = seeded
     if keep is not None:
