@@ -92,6 +92,32 @@ def _open(source: dict):
     return FieldSource(source["field"], source["geometry"], cache_bytes=256 << 20)
 
 
+_OPEN: dict = {}
+
+
+def _cached_field(source: dict):
+    """The field for ``source``, opened once per process and reused across blocks."""
+    key = json.dumps(source, sort_keys=True)
+    if key not in _OPEN:
+        _close_cached()
+        field = _open(source)
+        _OPEN[key] = (field, field.__enter__())
+    return _OPEN[key][1]
+
+
+def _close_cached():
+    while _OPEN:
+        _, (field, _) = _OPEN.popitem()
+        field.__exit__(None, None, None)
+
+
+def _in_bands(level, bands):
+    keep = np.zeros(len(level), bool)
+    for w0, w1 in bands:
+        keep |= (level >= w0) & (level <= w1)
+    return keep
+
+
 def _geometry(source: dict) -> dict:
     if "run" in source:
         meta = json.loads((Path(source["run"]) / "FIELD.json").read_bytes())
@@ -250,6 +276,20 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
         trim = int(settings["edge_trim"])
         if trim:
             t_um, k = t_um[trim:-trim], k[trim:-trim]
+        if settings.get("w_range") and len(k):
+            # bands select crossings after the trim, so a band edge is not a support edge;
+            # keep the longest in-band run (a ray may leave and re-enter a band set)
+            inside = _in_bands(k, settings["w_range"]).astype(np.int8)
+            edges = np.flatnonzero(np.diff(np.r_[0, inside, 0]))
+            if not len(edges):
+                continue
+            run = int(np.argmax(edges[1::2] - edges[::2]))
+            a, b = int(edges[2 * run]), int(edges[2 * run + 1])
+            if a > 0:
+                lo_reason2 = CUT["length"]
+            if b < len(k):
+                hi_reason2 = CUT["length"]
+            t_um, k = t_um[a:b], k[a:b]
         if len(k) < int(settings["min_crossings"]):
             continue
         maxc = int(settings["max_crossings"])
@@ -367,15 +407,9 @@ def _process_block(job):
     hi = np.minimum(corner + size + halo, shape)
     zs, ys, xs = (np.asarray(a) for a in seed_axes)
     seeds = np.stack(np.meshgrid(zs, ys, xs, indexing="ij"), -1).reshape(-1, 3)
-    with _open(source) as field:
-        values, valid = field.read(lo.tolist(), hi.tolist())
+    values, valid = _cached_field(source).read(lo.tolist(), hi.tolist())
     valid = valid & np.isfinite(values)
-    if settings.get("w_range"):
-        w = values / frame.sheet_step
-        band = np.zeros(valid.shape, bool)
-        for w0, w1 in settings["w_range"]:
-            band |= (w >= w0) & (w <= w1)
-        valid = valid & band
+    # --w-range selects crossings after trimming (_rays_in_block), never the support
     seeds = seeds[valid[tuple((seeds - lo).T)]]
     rays, seeded = (
         ([], 0) if not len(seeds) else _rays_in_block(frame, values, valid, lo, seeds, settings)
@@ -479,8 +513,11 @@ def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **opt
         with ProcessPoolExecutor(max_workers=workers) as pool:
             list(pool.map(_process_block, jobs, chunksize=1))
     else:
-        for job in jobs:
-            _process_block(job)
+        try:
+            for job in jobs:
+                _process_block(job)
+        finally:
+            _close_cached()
     merged: dict[str, list] = {}
     seeded = 0
     base = 0

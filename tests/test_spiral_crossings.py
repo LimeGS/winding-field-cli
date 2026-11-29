@@ -214,5 +214,17 @@ def test_w_bands_limit_crossings(tmp_path):
     )
     levels = store["crossing_level"]
     assert levels.size
-    assert np.all(((levels >= 2) & (levels <= 5)) | ((levels >= 7) & (levels <= 9)))
+    # a crossing at level k sits at W = k, so inclusive bands keep k = 6 in [1, 6]
+    assert np.all(((levels >= 1) & (levels <= 6)) | ((levels >= 7) & (levels <= 9)))
     assert (levels <= 5).any()
+
+
+def test_w_band_edges_are_not_trimmed_as_support(tmp_path):
+    # G1 on Paris4: a 6-W band with edge_trim 2 and min_crossings 3 kept no ray, because the
+    # band was applied as support and the trim then ate the in-band crossings
+    _, store = run(tmp_path, cylinders(), name="narrow", edge_trim=2, w_range=[[3.0, 7.0]])
+    levels = store["crossing_level"]
+    assert levels.size
+    assert np.all((levels >= 3) & (levels <= 7))
+    offsets = store["crossing_offsets"]
+    assert len(offsets) - 1 > 20  # before the fix: no ray (5 in-band crossings - 2 * 2 < 3)

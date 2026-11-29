@@ -76,10 +76,14 @@ def main():
     # read the field once per occupied 64^3 chunk of nodes
     with sc._open(source) as field:
         chunk = 64
-        keys = base[inside] // chunk
         idx = np.flatnonzero(inside)
-        for key in np.unique(keys, axis=0):
-            sel = idx[np.all(keys == key, axis=1)]
+        keys = base[idx] // chunk
+        # group points by chunk with one sort (a mask per chunk is quadratic)
+        order = np.lexsort(keys.T[::-1])
+        idx, keys = idx[order], keys[order]
+        starts = np.flatnonzero(np.r_[True, np.any(np.diff(keys, axis=0) != 0, axis=1)])
+        for s, e in zip(starts, np.r_[starts[1:], len(idx)]):
+            sel, key = idx[s:e], keys[s]
             lo = key * chunk
             hi = np.minimum(lo + chunk + 1, shape)
             values, valid = field.read(lo.tolist(), hi.tolist())
