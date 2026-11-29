@@ -387,24 +387,45 @@ def _unrolled_seed(cut):
     reach = edges[far[edges[:, 0]] & far[edges[:, 1]]]
     if not len(reach):
         return None
-    # Follow the angle along a spanning tree; pointer jumping sums the steps to the root.
     graph = coo_matrix(
         (np.ones(len(reach), np.int8), (reach[:, 0], reach[:, 1])), shape=(count,) * 2
-    )
-    order, up = breadth_first_order(graph.tocsr(), int(reach[0, 0]), directed=False)
-    if len(order) != int(far.sum()):
-        return None
-    root = order[0]
-    up[~far] = root
-    up[root] = root
+    ).tocsr()
+    # The patch may cut far vertices off from the rest (175A W -89, W -91): each far part
+    # follows its own angle along a spanning tree, and the smaller parts then take the turn
+    # that agrees with their nearest neighbours in the largest one.
+    _, part = connected_components(graph, directed=False)
+    sizes = np.bincount(part[far])
+    up = np.arange(count)
+    roots = np.zeros(count, bool)
+    for label in np.flatnonzero(sizes):
+        first = int(np.flatnonzero(far & (part == label))[0])
+        order, tree = breadth_first_order(graph, first, directed=False)
+        up[order[1:]] = tree[order[1:]]
+        roots[first] = True
+    roots |= ~far
+    # Pointer jumping sums the steps to each root.
     theta = turn(angle - angle[up])
-    theta[~far] = 0.0
-    while (up != root).any():
+    theta[roots] = 0.0
+    while not roots[up].all():
         theta += theta[up]
         up = up[up]
     step = turn(angle[reach[:, 1]] - angle[reach[:, 0]])
     if (np.abs(theta[reach[:, 1]] - theta[reach[:, 0]] - step) > np.pi).any():
         return None
+    main = far & (part == np.argmax(sizes))
+    if (far & ~main).any():
+        from scipy.spatial import cKDTree
+
+        anchor = np.flatnonzero(main)
+        tree = cKDTree(world[anchor])
+        for label in np.flatnonzero(sizes):
+            if label == part[anchor[0]]:
+                continue
+            members = np.flatnonzero(far & (part == label))
+            _, near = tree.query(world[members])
+            near = anchor[near]
+            wanted = theta[near] + turn(angle[members] - angle[near])
+            theta[members] += 2 * np.pi * np.round(np.median(wanted - theta[members]) / (2 * np.pi))
     known = far.copy()
     while not known.all():
         # One ring at a time from the vertices that have an angle.
