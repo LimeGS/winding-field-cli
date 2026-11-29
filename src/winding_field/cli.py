@@ -820,6 +820,11 @@ def main(argv=None):
     p.add_argument("--min-crossings", type=int, help="drop shorter rays (3)")
     p.add_argument("--edge-trim", type=int, help="crossings dropped at each ray end (2)")
     p.add_argument("--gap-tolerance", type=float, help="allowed |gap / median gap - 1| (0.25)")
+    p.add_argument(
+        "--gap-mode",
+        choices=("median", "local"),
+        help="gap filter against the ray median (default) or the previous gap",
+    )
     p.add_argument("--retreat-tolerance", type=float, help="allowed W decrease along a ray (0.05)")
     p.add_argument(
         "--edge-margin", type=int, help="seed must be this many nodes inside support (2)"
@@ -1279,6 +1284,7 @@ def main(argv=None):
                         "min_crossings",
                         "edge_trim",
                         "gap_tolerance",
+                        "gap_mode",
                         "retreat_tolerance",
                         "edge_margin",
                         "block_nodes",
