@@ -300,7 +300,7 @@ def test_a_folded_first_seed_is_replaced_by_the_capped_mean_value_map(monkeypatc
 
     vertices, faces = tunnel_sheet()
     monkeypatch.setattr(sheet, "_planar_seed", lambda cut, drop=False: None)
-    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut: None)
+    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut, drop=None: None)
     made = sheet._prepare(vertices, faces, True, sheet._unchecked)
     assert "error" not in made and made["minimal"]
     assert made["initialization"]["capped_holes"] == made["topology"]["holes"] >= 6
@@ -486,7 +486,7 @@ def test_a_failed_solve_that_does_not_unroll_goes_to_charts(tmp_path, relaxed_so
         raise RuntimeError("Flatboi reported a negative diagonal term")
 
     monkeypatch.setattr(flatboi, "solve_batch", failing)
-    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut: None)
+    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut, drop=None: None)
     flat, faces = tunnel_sheet(long=2.0)
     root = bundle(tmp_path, rolled(flat), faces)
     receipt, _, _, _ = run(tmp_path, root, "out")
@@ -593,3 +593,103 @@ def test_a_seam_that_closes_around_a_small_region_sets_it_aside(monkeypatch):
     monkeypatch.setattr(sheet, "CUT_DROP", 1e-6)
     with pytest.raises(ValueError, match="splits the piece"):
         sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
+
+
+def _grid_with_a_hole(n=24):
+    import itertools
+
+    xs, ys = np.meshgrid(np.arange(n + 1.0), np.arange(n + 1.0), indexing="ij")
+    vertices = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    faces = []
+    for i, j in itertools.product(range(n), range(n)):
+        if 4 <= i < 7 and 4 <= j < 7:
+            continue
+        a, b = i * (n + 1) + j, (i + 1) * (n + 1) + j
+        c, d = b + 1, a + 1
+        faces += [[a, b, c], [a, c, d]]
+    used, faces = np.unique(np.asarray(faces, np.int64), return_inverse=True)
+    return vertices[used], faces.reshape(-1, 3)
+
+
+def followed(about, cut):
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import breadth_first_order
+
+    from winding_field.flattening.native_global import _turn
+
+    world, f = cut["vertices"], cut["faces"].astype(np.int64)
+    _, _, radius, angle = about(world, f)
+    edges = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    edges = edges[(radius[edges] >= 2).all(1)]
+    graph = coo_matrix((np.ones(len(edges)), edges.T), shape=(len(world),) * 2).tocsr()
+    start = int(edges[0, 0])
+    order, tree = breadth_first_order(graph, start, directed=False)
+    theta = np.zeros(len(world))
+    for at in order[1:]:
+        theta[at] = theta[tree[at]] + _turn(angle[at] - angle[tree[at]])
+    edges = edges[np.isin(edges, order).all(1)]
+    step = _turn(angle[edges[:, 1]] - angle[edges[:, 0]])
+    return bool((np.abs(theta[edges[:, 1]] - theta[edges[:, 0]] - step) < np.pi).all())
+
+
+def test_a_seam_runs_from_where_the_axis_passes_through_the_piece(monkeypatch):
+    # 175A W -124, W -126: the axis passes through the sheet next to the umbilicus, and no
+    # rim or seam opened the loops around it, so the angle could not be followed.
+    import igl
+
+    from winding_field.flattening import native_global as sheet
+
+    vertices, faces = _grid_with_a_hole()
+    centre = np.array([12.3, 15.6])
+
+    def about(world, f):
+        arm = world[:, :2] - centre
+        return (
+            np.array([0, 0, 1.0]),
+            world[:, 2],
+            np.hypot(*arm.T),
+            np.arctan2(arm[:, 1], arm[:, 0]),
+        )
+
+    monkeypatch.setattr(sheet, "_axis_fit", about)
+    (point,) = sheet._pierce_points(vertices, faces)
+    assert np.linalg.norm(vertices[point, :2] - centre) < 1
+    plain, _ = sheet._minimal_cut(vertices, faces, sheet._unchecked, True)
+    cut, topology = sheet._minimal_cut(vertices, faces, sheet._unchecked, True, pierce=True)
+    assert len(plain["vertices"]) == len(vertices)
+    assert topology["seam_duplicates"] > 0 and topology["holes"] == 1
+    # The seam is a slit: the piece keeps its hole and its outline, nothing comes apart.
+    assert len(igl.boundary_loop_all(cut["faces"].astype(np.int64))) == 2
+    assert np.array_equal(cut["parent"][cut["faces"]], faces)
+    # Away from the axis, the angle followed along a spanning tree agrees on every edge
+    # once the slit is made, and not before.
+    assert not followed(about, plain) and followed(about, cut)
+    # Where the axis misses the piece, there is nothing to cut.
+    monkeypatch.setattr(sheet, "_axis_fit", lambda world, f: about(world + [40.0, 0, 0], f))
+    assert sheet._minimal_cut(vertices, faces, sheet._unchecked, True, pierce=True) is None
+
+
+def test_the_last_unroll_may_fold_on_more_of_the_piece(monkeypatch):
+    # 175A W -102, W -103: the unroll folded 6.4% / 7.8% of the area in specks, over
+    # SEED_DROP, and every other seed failed.
+    from winding_field.flattening import native_global as sheet
+
+    vertices, faces = closed_wrap()
+    real = sheet._unrolled_seed
+    drops = []
+
+    def unrolled(cut, drop=sheet.SEED_DROP):
+        drops.append(drop)
+        return real(cut) if drop == sheet.UNROLL_DROP else None
+
+    def capped(cut, check):
+        raise ValueError("capped seed failed")
+
+    monkeypatch.setattr(sheet, "_planar_seed", lambda cut, drop=False: None)
+    monkeypatch.setattr(sheet, "_unrolled_seed", unrolled)
+    monkeypatch.setattr(sheet, "_capped_seed", capped)
+    made, seeded, rows, _ = sheet._keep_holes(vertices, faces, sheet._unchecked)
+    assert seeded is not None and seeded[1]["method"] == "unroll"
+    assert drops[0] == sheet.SEED_DROP and drops[-1] == sheet.UNROLL_DROP
+    cut, _ = made
+    assert len(rows) == len(cut["faces"])
