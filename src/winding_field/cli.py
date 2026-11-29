@@ -827,6 +827,17 @@ def main(argv=None):
         help="ray sample step in micrometres (default half a field node; finer for coarse fields)",
     )
     p.add_argument(
+        "--subnode-seeds",
+        action="store_true",
+        default=None,
+        help="seed lattice at fractional nodes, so --seed-spacing can be finer than the field",
+    )
+    p.add_argument(
+        "--min-gap-um",
+        type=float,
+        help="drop rays whose median crossing gap is below this, micrometres (off)",
+    )
+    p.add_argument(
         "--edge-margin", type=int, help="seed must be this many nodes inside support (2)"
     )
     p.add_argument("--block-nodes", type=int, help="seed block edge in field nodes (48)")
@@ -1285,6 +1296,8 @@ def main(argv=None):
                         "edge_trim",
                         "gap_tolerance",
                         "step_um",
+                        "min_gap_um",
+                        "subnode_seeds",
                         "retreat_tolerance",
                         "edge_margin",
                         "block_nodes",
