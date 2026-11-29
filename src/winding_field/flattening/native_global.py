@@ -139,8 +139,7 @@ def _minimal_cut(vertices, faces, check, all_holes=False):
     for the topological cut only, so just wraps and handles are cut. With ``all_holes``
     the turning is not trusted: what is left of a removed tunnel turns like the end of a
     wrap, and so can a small hole in a rough sheet. Every loop but the outline is then a
-    hole, except the rims that go once around the scroll axis (the long ones, ``LONG_RIM``,
-    when no axis fits): those are the ends of a wrap, and a wrap
+    hole, except the long ones (``LONG_RIM``): those are the ends of a wrap, and a wrap
     kept closed maps as a ring with its far end squeezed into the middle. Each gets the
     shortest seam to the outline (``_rim_seams``).
 
@@ -175,22 +174,17 @@ def _minimal_cut(vertices, faces, check, all_holes=False):
                 for loop in loops
             ]
         )
-        # The ends of a wrap go once around the scroll axis, however long they are: near
-        # the umbilicus (175A W -124, W -126) the inner end is far shorter than the outline.
-        # A long rim that does not go around is a hole (175A W -92: three such rims, each
-        # given a seam to the outline that could not be found). Without an axis, length
-        # decides (``LONG_RIM``).
+        ends = [k for k in np.flatnonzero(length >= LONG_RIM * length.max()).tolist() if k != outer]
+        # A rim that goes once around the scroll axis is the end of a wrap however short:
+        # near the umbilicus (175A W -124, W -126) the inner end of a wrap is far shorter
+        # than its outline, was kept as a hole, and the piece mapped as a ring.
         fitted = _axis_fit(vertices, f)
         if fitted is not None:
             angle_about = fitted[3]
             for k, loop in enumerate(loops):
                 step = _turn(angle_about[np.roll(loop, -1)] - angle_about[loop])
-                if k != outer and abs(step.sum()) > np.pi:
+                if k != outer and k not in ends and abs(step.sum()) > np.pi:
                     ends.append(k)
-        else:
-            ends = [
-                k for k in np.flatnonzero(length >= LONG_RIM * length.max()).tolist() if k != outer
-            ]
     holes = [
         k
         for k in range(len(loops))
