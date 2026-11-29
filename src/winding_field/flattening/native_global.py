@@ -774,6 +774,19 @@ def _keep_holes(vertices, faces, check, unroll=False):
     return (cut, topology), (uv, initialization), rows, handles
 
 
+# The fields ``_prepare`` sets on a piece, kept when a retry of it fails.
+_PREPARED = (
+    "cut",
+    "seed",
+    "topology",
+    "initialization",
+    "minimal",
+    "rows",
+    "handles",
+    "holes_error",
+)
+
+
 def _prepare_task(task):
     vertices, faces = task
     return _prepare(vertices, faces, True, _unchecked)
@@ -1103,6 +1116,27 @@ def flatten_sheet(
             group, group_faces = [], 0
     if group:
         queue.append(group)
+
+    def unrolled_again(piece):
+        """Queue a second solve from the unrolled map for a failed LSCM-seeded piece.
+
+        175A W -106, -117, -126: the LSCM seed drifted (start residual ~100x a good one,
+        faces squeezed to nearly nothing in UV), and PaStiX stopped on a negative diagonal
+        or SLIM ended folded. That is a bad start, not a bad piece: the unrolled map cannot
+        drift. False when the seed was not LSCM, or the piece does not unroll (it is as it
+        was, and the caller sends it to charts).
+        """
+        if piece.get("error") or piece["initialization"].get("method") != "LSCM":
+            return False
+        saved = {key: piece[key] for key in _PREPARED if key in piece}
+        prepare(piece, True, True)
+        if "error" in piece:
+            piece.pop("error")
+            piece.update(saved)
+            return False
+        queue.append([piece])
+        return True
+
     while queue:
         group = queue.pop(0)
         store.check()
@@ -1120,7 +1154,7 @@ def flatten_sheet(
             if len(group) > 1:
                 mid = len(group) // 2
                 queue[:0] = [group[:mid], group[mid:]]
-            else:
+            elif not unrolled_again(group[0]):
                 chart_route(group[0], str(error))
             continue
         for piece, uv in zip(group, uvs):
@@ -1150,7 +1184,8 @@ def flatten_sheet(
                 else:
                     queue.append([piece])
             except ValueError as error:
-                chart_route(piece, str(error))
+                if not unrolled_again(piece):
+                    chart_route(piece, str(error))
     receipt["seconds"] = time.monotonic() - started
     if main_only:
         aside = [piece for piece in receipt["pieces"] if piece.get("aside_faces")]
