@@ -159,6 +159,8 @@ def validate_config(config):
         raise ValueError("field_pair_scope must be block or global")
     if config.get("field_memory", "auto") not in ("auto", "disk", "field", "all"):
         raise ValueError("field_memory must be auto, disk, field or all")
+    if config.get("field_observation_disk", "auto") not in ("auto", "off"):
+        raise ValueError("field_observation_disk must be auto or off")
     if config.get("preconditioner", "jacobi") not in ("jacobi", "amg"):
         raise ValueError("block workflows require preconditioner='jacobi' or 'amg'")
     if config.get("field_kernel", "eager") not in ("eager", "fused"):
