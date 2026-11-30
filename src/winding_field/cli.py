@@ -788,6 +788,72 @@ def main(argv=None):
     )
     p.add_argument("--output", required=True)
     p.add_argument("--resume", action="store_true")
+    p = sub.add_parser(
+        "export-spiral-crossings",
+        help="relative-winding ray crossings for villa's spiral fit (winding_model mode)",
+        description="Write a winding_inference_crossings v1 store from a saved field: straight "
+        "rays along the field gradient, one crossing where W = value / sheet_step passes each "
+        "integer, cut where support ends, W retreats or the crossing gap departs from the "
+        "ray's median. fit_spiral.py reads it as the input manifest's winding_inference. "
+        "Coordinates are spiral fit-volume voxels, ZYX. See docs/SPIRAL-CROSSINGS.md.",
+    )
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument("--run", help="completed field run (reads FIELD.json and its checkpoint)")
+    inputs.add_argument("--field-config", help="field path/hash and geometry JSON")
+    field_arguments(p)
+    p.add_argument(
+        "--fit-voxel-um",
+        type=float,
+        required=True,
+        help="voxel size of the spiral fit volume in micrometres (PHercParis4: 9.6)",
+    )
+    p.add_argument(
+        "--fit-origin-um",
+        type=float,
+        nargs=3,
+        metavar=("X", "Y", "Z"),
+        help="micrometre XYZ of fit voxel (0, 0, 0); default 0 0 0",
+    )
+    p.add_argument("--seed-spacing", type=float, help="seed lattice in fit voxels (default 60)")
+    p.add_argument("--max-ray-um", type=float, help="full ray length in micrometres (4000)")
+    p.add_argument("--max-crossings", type=int, help="crossings kept per ray (32)")
+    p.add_argument("--min-crossings", type=int, help="drop shorter rays (3)")
+    p.add_argument("--edge-trim", type=int, help="crossings dropped at each ray end (2)")
+    p.add_argument("--gap-tolerance", type=float, help="allowed |gap / median gap - 1| (0.25)")
+    p.add_argument("--retreat-tolerance", type=float, help="allowed W decrease along a ray (0.05)")
+    p.add_argument(
+        "--step-um",
+        type=float,
+        help="ray sample step in micrometres (default half a field node; finer for coarse fields)",
+    )
+    p.add_argument(
+        "--subnode-seeds",
+        action="store_true",
+        default=None,
+        help="seed lattice at fractional nodes, so --seed-spacing can be finer than the field",
+    )
+    p.add_argument(
+        "--min-gap-um",
+        type=float,
+        help="drop rays whose median crossing gap is below this, micrometres (off)",
+    )
+    p.add_argument(
+        "--edge-margin", type=int, help="seed must be this many nodes inside support (2)"
+    )
+    p.add_argument("--block-nodes", type=int, help="seed block edge in field nodes (48)")
+    p.add_argument(
+        "--z-range", type=float, nargs=2, metavar=("Z0", "Z1"), help="half-open, fit voxels"
+    )
+    p.add_argument(
+        "--w-range",
+        type=float,
+        nargs=2,
+        action="append",
+        metavar=("W0", "W1"),
+        help="normalized W band kept, inclusive; repeat for several bands",
+    )
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--output", required=True)
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
     p.add_argument("--output", required=True)
@@ -1203,6 +1269,42 @@ def main(argv=None):
 
             result = extract_range(
                 range_request(args), args.w_range, args.output, resume=args.resume
+            )
+        elif args.command == "export-spiral-crossings":
+            from .spiral_crossings import export as export_crossings
+            from .export_settings import field_request
+
+            if args.run:
+                source = dict(run=str(Path(args.run).expanduser().resolve()))
+            else:
+                source = field_request(args)
+                if not source:
+                    raise ValueError("--run or a field descriptor is required")
+            result = export_crossings(
+                source,
+                args.output,
+                fit_voxel_um=args.fit_voxel_um,
+                workers=args.workers,
+                **{
+                    key: getattr(args, key)
+                    for key in (
+                        "fit_origin_um",
+                        "seed_spacing",
+                        "max_ray_um",
+                        "max_crossings",
+                        "min_crossings",
+                        "edge_trim",
+                        "gap_tolerance",
+                        "step_um",
+                        "min_gap_um",
+                        "subnode_seeds",
+                        "retreat_tolerance",
+                        "edge_margin",
+                        "block_nodes",
+                        "z_range",
+                        "w_range",
+                    )
+                },
             )
         elif args.command == "join-ranges":
             from .range_surface import join_ranges
