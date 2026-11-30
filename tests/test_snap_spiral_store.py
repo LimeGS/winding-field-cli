@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,7 @@ from winding_field import spiral_crossings as sc
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "snap_spiral_store.py"
 spec = importlib.util.spec_from_file_location("snap_spiral_store", TOOL)
 snap = importlib.util.module_from_spec(spec)
+sys.modules["snap_spiral_store"] = snap  # worker processes unpickle its functions by name
 spec.loader.exec_module(snap)
 
 PLANES = (20, 40, 60, 80)  # CT voxels along z
@@ -119,3 +121,34 @@ def test_phase_leaves_a_ray_without_an_interior_optimum(tmp_path):
         ]
     )  # +-4 vx cannot reach a plane 10 vx away
     assert np.allclose(sc.load(out)["crossing_t"], [30, 50, 70], atol=1e-4)
+
+
+def test_no_cache_workers_match_the_serial_run_and_write_no_ct(tmp_path):
+    ct = ct_cache(tmp_path / "ct")  # a zarr v2 directory, served as file://
+    rays = [np.float32([23, 43, 63, 83]), np.float32([22, 37, 63, 78]), np.float32([30, 50, 70])]
+    src = store(tmp_path / "in", rays)
+    ser, par = tmp_path / "ser", tmp_path / "par"
+    snap.main([str(src), "--cache", str(ct), "--offline", "--output", str(ser), "--phase"])
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    snap.main(
+        [
+            str(src),
+            "--cache",
+            str(empty),
+            "--ct-url",
+            ct.as_uri(),
+            "--output",
+            str(par),
+            "--phase",
+            "--no-cache",
+            "--workers",
+            "2",
+            "--block-chunks",
+            "1",
+        ]
+    )
+    a, b = sc.load(ser), sc.load(par)
+    for k in ("crossing_t", "crossing_offsets", "crossing_level", "ray_origin_zyx"):
+        assert np.array_equal(a[k], b[k])
+    assert not any(empty.iterdir())  # no chunk and no .zarray written
