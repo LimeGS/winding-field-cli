@@ -1,0 +1,121 @@
+"""tools/snap_spiral_store.py on a synthetic CT with bright planes at known depths."""
+
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+
+from winding_field import spiral_crossings as sc
+
+TOOL = Path(__file__).resolve().parents[1] / "tools" / "snap_spiral_store.py"
+spec = importlib.util.spec_from_file_location("snap_spiral_store", TOOL)
+snap = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(snap)
+
+PLANES = (20, 40, 60, 80)  # CT voxels along z
+
+
+def ct_cache(root):
+    z = np.arange(128.0)
+    prof = sum(np.exp(-0.5 * ((z - p) / 1.5) ** 2) for p in PLANES)
+    vol = np.broadcast_to((40 + 200 * prof)[:, None, None], (128, 128, 128)).astype(np.uint8)
+    (root / "0" / "0").mkdir(parents=True)
+    vol.tofile(root / "0" / "0" / "0")
+    meta = dict(
+        shape=[128, 128, 128],
+        chunks=[128, 128, 128],
+        dtype="|u1",
+        compressor=None,
+        fill_value=0,
+        order="C",
+        filters=None,
+        zarr_format=2,
+    )
+    (root / ".zarray").write_text(json.dumps(meta))
+    return root
+
+
+def store(root, rays):
+    """rays: list of crossing t (CT voxels) along +z from (0, 64, 64)."""
+    (root / "shard_0").mkdir(parents=True)
+    n = len(rays)
+    arrays = dict(
+        ray_origin_zyx=np.tile(np.float32([0, 64, 64]), (n, 1)),
+        ray_step_zyx=np.tile(np.float32([1, 0, 0]), (n, 1)),
+        crossing_offsets=np.r_[0, np.cumsum([len(r) for r in rays])].astype(np.int64),
+        crossing_t=np.concatenate(rays).astype(np.float32),
+        crossing_level=np.concatenate([np.arange(len(r)) for r in rays]).astype(np.int16),
+        seed_winding=np.zeros(n, np.int16),
+    )
+    desc = {k: sc._save(root / "shard_0", k, v) for k, v in arrays.items()}
+    manifest = dict(
+        artifact_type=sc.ARTIFACT_TYPE,
+        format_version=1,
+        coordinate_order="zyx",
+        num_rays=n,
+        num_crossings=int(arrays["crossing_t"].size),
+        source_attributes=dict(fit_voxel_um=9.6),
+        shards=[dict(name="shard_0", arrays=desc)],
+    )
+    manifest["fingerprint"] = sc.manifest_fingerprint(manifest)
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    return root
+
+
+def test_snap_moves_crossings_onto_planes_and_keeps_levels(tmp_path):
+    cache = ct_cache(tmp_path / "ct")
+    src = store(tmp_path / "in", [np.float32([22, 37, 63, 78]), np.float32([30, 35, 40, 45])])
+    out = tmp_path / "out"
+    snap.main(
+        [str(src), "--cache", str(cache), "--offline", "--output", str(out), "--min-gap-um", "110"]
+    )
+    got = sc.load(out)
+    assert got["manifest"]["num_rays"] == 1  # the 5-voxel (48 um) ray is below the 110 um floor
+    assert np.allclose(got["crossing_t"], PLANES, atol=0.3)
+    assert np.array_equal(got["crossing_level"], np.arange(4))
+    assert got["manifest"]["source_attributes"]["ct_snap"]["window"] == 0.3
+
+
+def test_snap_leaves_a_crossing_without_a_maximum_in_its_window(tmp_path):
+    cache = ct_cache(tmp_path / "ct")
+    src = store(tmp_path / "in", [np.float32([22, 50, 78])])  # 50 is 10 vx from both planes
+    out = tmp_path / "out"
+    snap.main(
+        [str(src), "--cache", str(cache), "--offline", "--output", str(out), "--window", "0.2"]
+    )
+    t = sc.load(out)["crossing_t"]
+    assert np.allclose(t[[0, 2]], [20, 80], atol=0.3) and abs(t[1] - 50) < 1e-4
+
+
+def test_phase_shifts_a_ray_rigidly_onto_the_planes(tmp_path):
+    cache = ct_cache(tmp_path / "ct")
+    src = store(tmp_path / "in", [np.float32([23, 43, 63, 83])])  # 3 vx past every plane
+    out = tmp_path / "out"
+    snap.main([str(src), "--cache", str(cache), "--offline", "--output", str(out), "--phase"])
+    got = sc.load(out)
+    t = got["crossing_t"]
+    assert np.allclose(t, PLANES, atol=0.3)
+    assert np.allclose(np.diff(t), 20, atol=1e-4)  # spacing kept exactly
+    assert np.array_equal(got["crossing_level"], np.arange(4))
+    assert got["manifest"]["source_attributes"]["ct_snap"]["mode"] == "phase"
+
+
+def test_phase_leaves_a_ray_without_an_interior_optimum(tmp_path):
+    cache = ct_cache(tmp_path / "ct")
+    src = store(tmp_path / "in", [np.float32([30, 50, 70])])  # halfway between planes
+    out = tmp_path / "out"
+    snap.main(
+        [
+            str(src),
+            "--cache",
+            str(cache),
+            "--offline",
+            "--output",
+            str(out),
+            "--phase",
+            "--window",
+            "0.2",
+        ]
+    )  # +-4 vx cannot reach a plane 10 vx away
+    assert np.allclose(sc.load(out)["crossing_t"], [30, 50, 70], atol=1e-4)
