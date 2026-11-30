@@ -1504,6 +1504,51 @@ def decimate_bundle(mesh, factor, output, *, sample=200_000, seed=0):
     return output / "mesh", receipt
 
 
+def micrometre_bundle(mesh, output):
+    """The bundle ``mesh`` with its coordinates in micrometres, or ``mesh`` if they already are.
+
+    Rendering samples the CT and writes TIFXYZ from micrometre world coordinates. A mesh
+    from a published field stores voxels of ``voxel_um`` instead (PHerc Paris 4: 9.6 um);
+    read as micrometres, it lands ``voxel_um`` times too close to the CT origin. The copy
+    keeps the vertices, faces and frame and scales coordinates, origin and spacing by
+    ``voxel_um``; a completed copy of the same source is reused.
+    """
+    import shutil
+
+    from .surface_mesh import MeshReader, import_mesh
+
+    with MeshReader(mesh) as reader:
+        meta = reader.manifest["metadata"]
+        unit = float(meta["voxel_um"])
+        if unit == 1.0:
+            return mesh, None
+        if len(reader.manifest["levels"]) != 1:
+            raise ValueError("unit conversion needs a single-level bundle")
+        source_sha = reader.manifest_sha
+        vertices, faces = _indexed_mesh(reader)
+    receipt = dict(source_manifest_sha256=source_sha, source_voxel_um=unit)
+    output = Path(output)
+    if output.exists():
+        done = output / "MICROMETRES.json"
+        if done.is_file() and (output / "mesh/MESH.json").is_file() and _json(done) == receipt:
+            return output / "mesh", receipt
+        shutil.rmtree(output)
+    output.mkdir(parents=True)
+    source = output / "micrometres.npz"
+    np.savez(source, vertices_xyz=vertices * unit, faces=faces)
+    geometry = dict(
+        frame=meta["frame"],
+        voxel_um=1.0,
+        origin_xyz=[float(v) * unit for v in meta["origin_xyz"]],
+        spacing_xyz=[float(v) * unit for v in meta["spacing_xyz"]],
+        shape_zyx=meta["shape_zyx"],
+        sheet_step=meta["sheet_step"],
+    )
+    import_mesh({"path": str(source), "sha256": file_sha(source)}, output / "mesh", geometry)
+    atomic_json(output / "MICROMETRES.json", receipt)
+    return output / "mesh", receipt
+
+
 def mesh_ct_chunks(reader, volume, margin=1):
     """CT chunk indices (ZYX) that rasterizing and trilinear sampling the mesh can touch."""
     origin = np.asarray(volume.origin_xyz, float)
@@ -1593,6 +1638,9 @@ def render_ct(args):
     mesh = Path(args.mesh)
     receipts = {}
     started = time.time()
+    mesh, units = micrometre_bundle(mesh, output.parent / (output.name + ".micrometres"))
+    if units is not None:
+        receipts["micrometres"] = units
     source_levels = _json(mesh / "MESH.json")["levels"]
     source_faces = sum(level["faces"] for level in source_levels)
     if args.decimate > 1 and source_faces < args.decimate_min_faces:
