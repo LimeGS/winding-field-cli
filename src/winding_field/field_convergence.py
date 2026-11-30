@@ -462,6 +462,12 @@ def _checkpoint(root, request):
         dtype="float64",
         device=config["device"],
     )
+    # Core 2.0: a multi-block solve with constraints whose crops leave part of the grid outside
+    # records the exterior-anchor revision (block_solver, `exterior_constraints_revision`).
+    keys = np.asarray(order, dtype=np.int64)
+    if np.any(keys.max(axis=0) * chunk > 2) or np.any((keys.min(axis=0) + 1) * chunk + 2 < shape):
+        problem["exterior_constraints_revision"] = 2
+    problem["checkpoint_codec_revision"] = 2
     if saved["identity"] != problem or saved["shape"] != shape or saved["chunk"] != chunk:
         raise ValueError("automatic checkpoint scientific configuration differs")
     with FieldSource(

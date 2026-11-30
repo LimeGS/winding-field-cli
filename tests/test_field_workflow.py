@@ -130,7 +130,8 @@ def test_public_prepared_verify_reads_stored_global_field_and_rejects_changed_in
     assert receipt["status"] == "VERIFIED" and receipt["global_converged"] is True
     assert receipt["fixed_storage_max_error"] == 0
     assert receipt["relative_residual"] < config["solver"]["rtol"]
-    assert receipt["fixed_max_error"] > 0
+    # Core 2.0 keeps prescribed nodes exact in the stored field (1.x let them drift).
+    assert receipt["fixed_max_error"] == 0
     assert receipt["physical_acceptance"] is False
     assert receipt["checkpoint_sha256"] == sha(root / "CHECKPOINT.json")
     assert (root / "CHECKPOINT.json").read_bytes() == before
