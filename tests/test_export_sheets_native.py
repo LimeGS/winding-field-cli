@@ -245,3 +245,48 @@ def test_time_limit_and_extension_reach_render_ct(tmp_path, monkeypatch, capsys)
     lane = ["--flattening-solver", "lscm", "--output", str(tmp_path / "m")]
     assert main([*argv[:-4], *lane, "--surface-time-limit", "60"]) == 1
     assert "default render-ct route" in capsys.readouterr().err
+
+
+def test_a_mesh_in_ct_voxels_renders_in_micrometres(tmp_path, monkeypatch, flatboi_app):  # noqa: F811
+    """A published field's mesh stores voxels of voxel_um (Paris 4: 9.6 um), not micrometres.
+
+    The render-ct route samples the CT and writes TIFXYZ from micrometres; reading voxel
+    coordinates as micrometres put the Paris 4 surface 9.6 times too close to the CT origin
+    (all-zero CT, ct-no-contrast). The same surface in either unit gives the same export.
+    """
+    from test_native_geometry import plane_bundle
+    from winding_field.cli import main
+    from winding_field.surface_mesh import import_mesh
+    from winding_field.util import file_sha
+
+    microns = plane_bundle(tmp_path, nx=9, ny=7)
+    source = np.load(tmp_path / "source.npz")
+    voxels = tmp_path / "voxels.npz"
+    np.savez(voxels, vertices_xyz=source["vertices_xyz"] * 2, faces=source["faces"])
+    half = tmp_path / "mesh-half-um"
+    import_mesh(
+        {"path": str(voxels), "sha256": file_sha(voxels)},
+        half,
+        {
+            "frame": "test",
+            "origin_xyz": [0.0, 0.0, 0.0],
+            "spacing_xyz": [2.0, 2.0, 2.0],
+            "shape_zyx": [12, 13, 15],
+            "voxel_um": 0.5,
+            "sheet_step": 1.0,
+        },
+    )
+    _ct(tmp_path, monkeypatch)
+    outputs = []
+    for mesh in (microns, half):
+        out = tmp_path / ("export-" + mesh.name)
+        argv = ["export-sheets", "--mesh-bundle", str(mesh), "--source", "unused",
+                "--pitch-um", "0.5", "--output", str(out)]  # fmt: skip
+        assert main(argv) == 0
+        assert json.loads((out / "SHEETS.json").read_text())["status"] == "SHEETS_READY"
+        outputs.append(_tifxyz(out / "level-0000"))
+    for ours, theirs in zip(*outputs, strict=True):
+        valid = (theirs >= 0).all(0)
+        assert valid.any() and np.array_equal(valid, (ours >= 0).all(0))
+        np.testing.assert_allclose(ours[:, valid], theirs[:, valid], atol=1e-5)
+        np.testing.assert_allclose(ours[2][valid], 4.0, atol=1e-5)
