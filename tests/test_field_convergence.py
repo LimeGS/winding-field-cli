@@ -683,7 +683,8 @@ sys.exit(main(sys.argv[1:]))
     paused = json.loads(child.stdout)
     assert paused["reason"] == "PAUSED" and not (out / "FIELD.json").exists()
     progress = json.loads((out / "field/CHECKPOINT.json").read_bytes())["progress"]
-    assert progress["next_block"] == 1 and not progress["completed_sweeps"]
+    # Core 2.0 discards a local solve that a stop interrupted, so nothing was committed yet.
+    assert progress["next_block"] == 0 and not progress["completed_sweeps"]
     resumed = converge(out, resume=True)
     reference = converge(source, tmp_path / "reference", max_sweeps=2)
     assert resumed["completed_sweeps"] == reference["completed_sweeps"]

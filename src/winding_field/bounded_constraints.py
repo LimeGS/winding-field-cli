@@ -97,6 +97,10 @@ class PairCatalog:
     returned constraint diagonal or a snapshot of exterior field values.
     """
 
+    # Fibre pairs constrain differences only: they never fix the constant offset of the field,
+    # so the core need not probe the provider over the whole grid for an absolute gauge.
+    anchors_constant = False
+
     def __init__(self, root, grid, *, max_bytes=256 << 20, cache_bytes=0):
         if type(cache_bytes) is not int or cache_bytes < 0:
             raise ValueError("invalid constraint cache budget")

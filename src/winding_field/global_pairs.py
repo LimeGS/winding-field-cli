@@ -199,6 +199,10 @@ class GlobalPairs:
     block twice in two separate passes, so only a cache holding all blocks would hit).
     """
 
+    # Fibre pairs constrain differences only: they never fix the constant offset of the field,
+    # so the core need not probe the provider over the whole grid for an absolute gauge.
+    anchors_constant = False
+
     def __init__(self, root, geometry, shape, weight, *, cache_bytes=0):
         root = Path(root)
         manifest = json.loads((root / "PAIRS.json").read_bytes())

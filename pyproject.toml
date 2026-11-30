@@ -11,7 +11,7 @@ requires-python = ">=3.11,<3.13"
 license = "MIT"
 license-files = ["LICENSE", "licenses/*.txt"]
 dependencies = [
-  "winding-field @ git+https://github.com/LimeGS/winding-field@729215732bc8de1f8a43ae8dc52c9f50dc4db303",
+  "winding-field @ git+https://github.com/LimeGS/winding-field@793c2891ba11cb73a58124cc8fc2864018381dae",
   "numpy>=1.26,<3",
   "scipy>=1.11",
   "torch>=2.6",
