@@ -154,8 +154,8 @@ put your inputs in `data/` and read them as `/data/...`; results appear in
 Select the original CT, inspect storage/grid estimates, then run. Replace this
 public scan URL with your own URL or local 3D Zarr v2 path as needed.
 **No `--roi` means the entire selected CT level.**
-At native resolution, this scan's default preparation/product estimate is about
-**134 TB**, even with a coarse field. A typical GPU server cannot run this example
+At native resolution, `wf plan` (2.0.2) estimates about **91 TB** of
+preparation/products for this scan, plus about 1.15 TB of CT, even with a coarse field. A typical GPU server cannot run this example
 unchanged. Use the ROI in section 4 when the plan exceeds available disk; do not
 bypass the admission check.
 
@@ -390,15 +390,18 @@ equal a serial run). See [native flattening](docs/FLATTENING.md#native-run-flatt
 
 Use the run created in section 4 (or `/outputs/175a-full` from section 3).
 The installer already includes the TIFXYZ dependencies. No configuration files
-or repeated CT path/scale are needed:
+or repeated CT path/scale are needed. `--levels` takes raw field isovalues, as in
+the rest of the CLI, and they must lie inside the field: `wf render` lists the
+levels it extracted in the run's `surfaces/LEVELS.json` (for the section-4 region,
+about 0.15 and 1.15). This exports the second one:
 
 ```bash
-wf export-sheets --run /outputs/175a-roi --levels -31 \
-  --output /outputs/exports/W-31
+wf export-sheets --run /outputs/175a-roi --levels 1.15 \
+  --output /outputs/exports/W-1.15
 ```
 
-Choose more levels with `--levels -31 -30`; these are raw field isovalues, as
-in the rest of the CLI. The command uses the saved field and CT metadata and
+Choose more levels with `--levels 0.15 1.15`. A level outside the field fails
+with `empty native surface`. The command uses the saved field and CT metadata and
 flattens every level with the default sheet route, the same one as `run` and
 `scroll render-ct`: handles set aside, holes kept, wrap ends seamed, an LSCM or
 unrolled seed, one Flatboi SLIM solve per piece, a stretch gate and a chart
@@ -412,7 +415,7 @@ guessed coordinates.
 Main outputs (one `scroll render-ct` output per level):
 
 ```text
-outputs/exports/W-31/
+outputs/exports/W-1.15/
 ├── SHEETS.json
 └── level-0000/
     ├── LEVEL.json
@@ -424,7 +427,7 @@ The earlier routes stay available as experimental lanes, selected explicitly:
 XYZ, `original/level-0000/`), `--flattening-method patches`, and the
 `--flattening-solver`/`--scope` matrix below.
 
-`level-0000` means the first requested W (here −31), not W=0.
+`level-0000` means the first requested level (here 1.15), not W=0.
 See [flattening setup and advanced reference](docs/FLATTENING.md) for details.
 
 ### Other export workflows
@@ -487,7 +490,7 @@ uses schema v1.
 For geometry-only extraction, copy and edit the prepared template:
 
 ```bash
-cp examples/surface-run.example.json data/surface-run.json
+cp winding-field-cli/examples/surface-run.example.json data/surface-run.json
 # Replace paths, SHA-256 hashes, geometry, calibration and levels before running.
 wf prepared surfaces --config /data/surface-run.json --output /outputs/external-surfaces
 ```
