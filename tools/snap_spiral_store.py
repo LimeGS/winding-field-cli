@@ -21,6 +21,12 @@ level 2 = 9.6 um, by default), read over HTTPS into --cache; with --offline only
 read and a missing chunk is an error. Store coordinates must be CT voxels of that level
 (--fit-voxel-um equal to the level's voxel size).
 
+With --no-cache no CT is written to disk: chunks are fetched into RAM per spatial block (rays
+grouped by the 128^3 chunk block, --block-chunks per side, that holds their midpoint) and dropped
+after it; chunks already in --cache are read from there. --workers N runs N blocks at a time in
+separate processes; each holds one block's chunks (~2 MiB per chunk). The output is the same as the
+serial run's: every ray goes through the same per-ray code with the same CT values.
+
     python tools/snap_spiral_store.py STORE --cache CT_CACHE --output SNAPPED [--window 0.3]
 """
 
@@ -28,12 +34,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -53,21 +60,27 @@ DT = 0.25
 class U8Zarr:
     """Uncompressed u8 zarr v2 with 128^3 chunks over HTTPS, cached on disk; absent chunks are 0."""
 
-    def __init__(self, url, cache, offline=False, threads=16):
+    def __init__(self, url, cache, offline=False, threads=16, write=True):
         self.url, self.cache, self.offline, self.threads = (
             url.rstrip("/"),
             Path(cache),
             offline,
             threads,
         )
+        self.write = write  # False: never write the cache; fetched chunks live in self.ram
+        self.ram = {}
         meta = self.cache / ".zarray"
-        if not meta.exists():
-            if offline:
-                raise SystemExit(f"--offline: {meta} missing")
-            meta.parent.mkdir(parents=True, exist_ok=True)
+        if meta.exists():
+            text = meta.read_text()
+        elif offline:
+            raise SystemExit(f"--offline: {meta} missing")
+        else:
             with urllib.request.urlopen(self.url + "/.zarray", timeout=60) as r:
-                meta.write_bytes(r.read())
-        m = json.loads(meta.read_text())
+                text = r.read().decode()
+            if write:
+                meta.parent.mkdir(parents=True, exist_ok=True)
+                meta.write_text(text)
+        m = json.loads(text)
         if (
             m.get("dtype") != "|u1"
             or m.get("compressor") is not None
@@ -82,10 +95,13 @@ class U8Zarr:
 
     def fetch(self, k):
         f = self._file(k)
-        if f.exists() or f.with_suffix(".absent").exists():
+        if f.exists() or f.with_suffix(".absent").exists() or k in self.ram:
             return
         if self.offline:
             raise SystemExit(f"--offline: chunk {k} not cached")
+        if not self.write:
+            self.ram[k] = self._download(k)
+            return
         f.parent.mkdir(parents=True, exist_ok=True)
         for attempt in range(12):
             try:
@@ -108,6 +124,25 @@ class U8Zarr:
             time.sleep(min(30, 2**attempt))
         raise SystemExit(f"fetch failed: {k}")
 
+    def _download(self, k):
+        """Chunk bytes, or None when the chunk is absent (403/404 = zeros)."""
+        for attempt in range(12):
+            try:
+                with urllib.request.urlopen(
+                    self.url + "/" + "/".join(map(str, k)), timeout=60
+                ) as r:
+                    b = r.read()
+                if len(b) != CH**3:
+                    raise OSError(f"chunk {k}: {len(b)} bytes")
+                return b
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 404):
+                    return None
+            except OSError:
+                pass
+            time.sleep(min(30, 2**attempt))
+        raise SystemExit(f"fetch failed: {k}")
+
     def prefetch(self, keys):
         n = (self.shape + CH - 1) // CH
         keys = [k for k in keys if all(0 <= a < b for a, b in zip(k, n))]  # outside reads as 0
@@ -115,6 +150,13 @@ class U8Zarr:
             list(ex.map(self.fetch, keys))
 
     def chunk(self, k):
+        if k in self.ram:
+            b = self.ram[k]
+            return (
+                np.zeros((CH, CH, CH), np.uint8)
+                if b is None
+                else np.frombuffer(b, np.uint8).reshape(CH, CH, CH)
+            )
         if k not in self.mem:
             if len(self.mem) > 2048:
                 self.mem.clear()
@@ -238,6 +280,54 @@ def phase_ray(ct, origin, d, t, gap_vx, window, sigma_vx):
     return t + best, len(t)
 
 
+def _move_rays(ct, rays, phase, window, sigma_vx, max_angle_deg):
+    """rays: [(i, origin, d, t, gap_vx)] -> [(i, new t or None if dropped, crossings moved)]."""
+    keys = set()
+    for _, o, d, t, g in rays:
+        _, pts = _ray_points(o, d, t, g)
+        f = np.floor(pts.reshape(-1, 3)).astype(np.int64)
+        keys.update(map(tuple, np.unique(np.r_[f, f + 1] // CH, axis=0).tolist()))
+    ct.prefetch(sorted(keys))
+    move = phase_ray if phase else snap_ray
+    snapped = []
+    for i, o, d, t, g in rays:
+        nt, mv = move(ct, o, d, t, g, window, sigma_vx)
+        snapped.append((i, d, o, nt, mv))
+    if max_angle_deg is not None:  # CT boxes around every (snapped) crossing
+        boxes = set()
+        for i, d, o, nt, _ in snapped:
+            for q in o + nt[:, None] * d:
+                c = np.floor(q).astype(np.int64)
+                k0, k1 = np.maximum(c - 18, 0) // CH, np.maximum(c + 18, 0) // CH + 1
+                boxes.update(
+                    (a, b, e)
+                    for a in range(k0[0], k1[0])
+                    for b in range(k0[1], k1[1])
+                    for e in range(k0[2], k1[2])
+                )
+        ct.prefetch(sorted(boxes))
+    out = []
+    for i, d, o, nt, mv in snapped:
+        if max_angle_deg is not None:
+            angles = [
+                np.degrees(np.arccos(min(1.0, abs(float(nrm @ d)))))
+                for nrm in (sheet_normal(ct, q) for q in o + nt[:, None] * d)
+                if nrm is not None
+            ]
+            if angles and np.median(angles) > max_angle_deg:
+                out.append((i, None, 0))
+                continue
+        out.append((i, nt, mv))
+    return out
+
+
+def _block_job(job):
+    """One spatial block in a worker process: its own RAM-only CT reader, dropped afterwards."""
+    url, cache, threads, opts, rays = job
+    ct = U8Zarr(url, cache, False, threads, write=False)
+    return _move_rays(ct, rays, *opts)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("store")
@@ -261,7 +351,20 @@ def main(argv=None):
     )
     p.add_argument("--rays", help="optional .npy of ray indices to snap (others are copied)")
     p.add_argument("--threads", type=int, default=16)
+    p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="write no CT to disk: chunks go to RAM per spatial block (--cache is still read)",
+    )
+    p.add_argument("--workers", type=int, default=1, help="blocks processed in parallel (1)")
+    p.add_argument(
+        "--block-chunks", type=int, default=8, help="spatial block side, 128^3 chunks (8)"
+    )
     args = p.parse_args(argv)
+    if args.no_cache and args.offline:
+        raise SystemExit("--no-cache and --offline exclude each other")
+    if args.workers > 1 and not args.no_cache:
+        raise SystemExit("--workers needs --no-cache (workers must not write one cache together)")
     src = Path(args.store)
     store = sc.load(src)
     man = store["manifest"]
@@ -282,52 +385,50 @@ def main(argv=None):
     todo = np.flatnonzero(keep)
     if args.rays:
         todo = np.intersect1d(todo, np.load(args.rays))
-    ct = U8Zarr(args.ct_url, args.cache, args.offline, args.threads)
     new_t = t_all.copy()
     moved = 0
-    for lo in range(0, len(todo), 20000):
+    opts = (args.phase, args.window, args.sigma_vx, args.max_angle_deg)
+    if args.no_cache:
+        origin = store["ray_origin_zyx"]
+        mid = np.empty((len(todo), 3))
+        for j, i in enumerate(todo):
+            t = t_all[off[i] : off[i + 1]]
+            mid[j] = origin[i] + 0.5 * (t[0] + t[-1]) * step[i]
+        block = np.floor(mid / (CH * args.block_chunks)).astype(np.int64)
+        _, which = np.unique(block, axis=0, return_inverse=True)
+        jobs = []
+        for b in range(int(which.max()) + 1 if len(todo) else 0):
+            rays = []
+            for i in todo[which.ravel() == b]:
+                d = step[i] / sn[i]
+                t = t_all[off[i] : off[i + 1]] * sn[i]
+                rays.append((int(i), origin[i].astype(np.float64), d, t, gap_um[i] / vox))
+            jobs.append((args.ct_url, args.cache, args.threads, opts, rays))
+        done = 0
+        fork = multiprocessing.get_context("fork")  # workers inherit this module as loaded
+        with ProcessPoolExecutor(max(1, args.workers), mp_context=fork) as ex:
+            for res in ex.map(_block_job, jobs):
+                for i, nt, mv in res:
+                    if nt is None:
+                        keep[i] = False
+                        continue
+                    new_t[off[i] : off[i + 1]] = nt / sn[i]
+                    moved += mv
+                done += len(res)
+                print(f"snapped {done}/{len(todo)} rays", file=sys.stderr, flush=True)
+    ct = None if args.no_cache else U8Zarr(args.ct_url, args.cache, args.offline, args.threads)
+    for lo in range(0, 0 if args.no_cache else len(todo), 20000):
         part = todo[lo : lo + 20000]
-        keys = set()
-        geo = []
+        rays = []
         for i in part:
             d = step[i] / sn[i]
             t = t_all[off[i] : off[i + 1]] * sn[i]
-            _, pts = _ray_points(
-                store["ray_origin_zyx"][i].astype(np.float64), d, t, gap_um[i] / vox
-            )
-            f = np.floor(pts.reshape(-1, 3)).astype(np.int64)
-            keys.update(map(tuple, np.unique(np.r_[f, f + 1] // CH, axis=0).tolist()))
-            geo.append((i, d, t))
-        ct.prefetch(sorted(keys))
-        snapped = []
-        for i, d, t in geo:
             o = store["ray_origin_zyx"][i].astype(np.float64)
-            move = phase_ray if args.phase else snap_ray
-            nt, mv = move(ct, o, d, t, gap_um[i] / vox, args.window, args.sigma_vx)
-            snapped.append((i, d, o, nt, mv))
-        if args.max_angle_deg is not None:  # CT boxes around every (snapped) crossing
-            boxes = set()
-            for i, d, o, nt, _ in snapped:
-                for q in o + nt[:, None] * d:
-                    c = np.floor(q).astype(np.int64)
-                    k0, k1 = np.maximum(c - 18, 0) // CH, np.maximum(c + 18, 0) // CH + 1
-                    boxes.update(
-                        (a, b, e)
-                        for a in range(k0[0], k1[0])
-                        for b in range(k0[1], k1[1])
-                        for e in range(k0[2], k1[2])
-                    )
-            ct.prefetch(sorted(boxes))
-        for i, d, o, nt, mv in snapped:
-            if args.max_angle_deg is not None:
-                angles = [
-                    np.degrees(np.arccos(min(1.0, abs(float(nrm @ d)))))
-                    for nrm in (sheet_normal(ct, q) for q in o + nt[:, None] * d)
-                    if nrm is not None
-                ]
-                if angles and np.median(angles) > args.max_angle_deg:
-                    keep[i] = False
-                    continue
+            rays.append((i, o, d, t, gap_um[i] / vox))
+        for i, nt, mv in _move_rays(ct, rays, *opts):
+            if nt is None:
+                keep[i] = False
+                continue
             new_t[off[i] : off[i + 1]] = nt / sn[i]
             moved += mv
         print(f"snapped {min(lo + 20000, len(todo))}/{len(todo)} rays", file=sys.stderr, flush=True)
