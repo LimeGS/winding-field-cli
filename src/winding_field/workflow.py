@@ -233,7 +233,7 @@ def plan(config, volume=None, stages=()):
                 )
             lasagna_import = math.prod(shape.tolist()) * (21 + volume.dtype.itemsize)
         elif method != "classical":
-            from .lasagna import input_geometry, CHUNK, BORDER
+            from .lasagna import input_geometry, CHUNK
 
             staged = input_geometry(
                 volume, dict(observations, stride=stride, roi_lo_zyx=lo.tolist())
@@ -265,9 +265,13 @@ def plan(config, volume=None, stages=()):
                 math.prod(((stage_shape + CHUNK - 1) // CHUNK * CHUNK).tolist())
                 * volume.dtype.itemsize
             )
-            lasagna_workspace = (
-                math.prod((stage_shape + 2 * BORDER).tolist()) * 32 + lasagna_staging * 8
-            )
+            # Upstream predict3d keeps float32 accumulators and weights on the reduced output
+            # grids (cos /2, vectors /4) while it runs, then encodes them as uint8; it never
+            # holds the staged volume at full resolution in float32. Measured on a 256^3
+            # PHerc Paris 4 crop: peak lasagna-source 44 MB for 24 MB staged, versus 1.24 GB
+            # under the former whole-volume 32 B/voxel term. Two bytes per staged voxel
+            # bounds those accumulators uncompressed.
+            lasagna_workspace = lasagna_staging * 2
             stage_lo = np.asarray(staged["source_start_zyx"])
             stage_hi = stage_lo + (stage_shape - 1) * stride + 1
             input_lo = np.minimum(input_lo, stage_lo)

@@ -36,7 +36,8 @@ def test_plan_exposes_channel_grids_without_reducing_model_input(tmp_path, capsy
         assert grid["shape_zyx"] == [(65 + factor - 1) // factor] * 3
         np.testing.assert_allclose(grid["spacing_xyz"], [8.64 * factor] * 3)
     assert plan["estimated_lasagna_staging_bytes"] == 96**3
-    assert plan["estimated_lasagna_workspace_bytes"] > 65**3 * 32
+    # Accumulators on the reduced grids, not the whole staged volume in float32.
+    assert plan["estimated_lasagna_workspace_bytes"] == 2 * 96**3
     assert not (tmp_path / "out").exists()
 
 
