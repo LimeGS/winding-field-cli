@@ -76,6 +76,22 @@ request finishes them, and a different request is refused. The output appears at
 `tools/check_spiral_store.py STORE --villa VILLA [--umbilicus umbilicus.json]` loads a store
 with villa's own `WindingInferenceStore` (needs torch) and samples pairs from it.
 
+## Phase to the CT (optional)
+
+A crossing sits where W is a whole number, which can be anywhere between two CT sheets. Scorers
+that match crossings to human clicks along the CT normal (within a few voxels) then miss pairs the
+store counts correctly. `tools/snap_spiral_store.py STORE --cache CT_CACHE --output OUT --phase
+--window 0.3` reads the CT level the store is expressed in (PHercParis4 L2 by default, fetched
+into the cache) and moves each ray rigidly, by at most 0.3 of its median gap, onto the CT
+intensity peaks. Levels, order and spacing are kept, and a ray without an interior optimum stays.
+Without `--phase` each crossing moves on its own (experimental: it lowered the exact rate).
+
+On PHercParis4 (coarse 307.2 µm field; `--step-um 20 --gap-tolerance 0.5 --subnode-seeds
+--seed-spacing 15 --block-nodes 16`, rays with median gap under 150 µm dropped, `--phase
+--window 0.3`), held-out adjacent pairs in W −40/−60/−80/−100 ±3 scored exact/coverage 96.9%/12.3%
+raw and 99.8%/9.9% with CT normals on the test split, against 70.9%/8.9% and 80.6%/12.0% for the
+published `winding_inference` crossings on the same support.
+
 ## Limits
 
 - The field and the spiral may share inputs (Lasagna normals, AFV fibres): agreement with
