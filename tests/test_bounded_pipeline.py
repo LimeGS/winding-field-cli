@@ -525,7 +525,8 @@ def test_public_bounded_field_verifies_quantized_gauge_and_rejects_changed_runti
     field = json.loads((root / "GLOBAL_RESIDUAL.json").read_bytes())
     assert field["global_converged"] and field["solver_backend"]["field_chunk"] == 64
     assert field["fixed_storage_max_error"] == 0 and field["gauge_codec_offset"] is not None
-    assert field["fixed_max_error"] > 0 and field["relative_residual"] <= field["rtol"]
+    # Core 2.0 keeps prescribed nodes exact in the stored field (1.x let them drift).
+    assert field["fixed_max_error"] == 0 and field["relative_residual"] <= field["rtol"]
     assert (root / "FIELD.json").exists() and not (root / "flat").exists()
     assert (root / "fibres/fibres.afv").is_file()
     before = (root / "field/CHECKPOINT.json").read_bytes()

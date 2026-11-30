@@ -1131,6 +1131,8 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
         return result
 
     constraints.prepared_key = lambda lo, hi: fibres["sha256"]
+    # Fibre pairs constrain differences only, never the constant offset (no core gauge probe).
+    constraints.anchors_constant = False
     options["constraints"] = pair_provider if pair_provider is not None else constraints
     # Two-level Schwarz needs the global pair set: with block-sampled pairs the union of
     # block problems is not the global one and the sweeps plateau (175A plan-192, fibre
