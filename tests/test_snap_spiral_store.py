@@ -38,12 +38,12 @@ def ct_cache(root):
     return root
 
 
-def store(root, rays):
-    """rays: list of crossing t (CT voxels) along +z from (0, 64, 64)."""
+def store(root, rays, origin=(0, 64, 64), voxel_um=9.6):
+    """rays: list of crossing t (store voxels) along +z from ``origin``."""
     (root / "shard_0").mkdir(parents=True)
     n = len(rays)
     arrays = dict(
-        ray_origin_zyx=np.tile(np.float32([0, 64, 64]), (n, 1)),
+        ray_origin_zyx=np.tile(np.float32(origin), (n, 1)),
         ray_step_zyx=np.tile(np.float32([1, 0, 0]), (n, 1)),
         crossing_offsets=np.r_[0, np.cumsum([len(r) for r in rays])].astype(np.int64),
         crossing_t=np.concatenate(rays).astype(np.float32),
@@ -57,7 +57,7 @@ def store(root, rays):
         coordinate_order="zyx",
         num_rays=n,
         num_crossings=int(arrays["crossing_t"].size),
-        source_attributes=dict(fit_voxel_um=9.6),
+        source_attributes=dict(fit_voxel_um=voxel_um),
         shards=[dict(name="shard_0", arrays=desc)],
     )
     manifest["fingerprint"] = sc.manifest_fingerprint(manifest)
@@ -152,3 +152,18 @@ def test_no_cache_workers_match_the_serial_run_and_write_no_ct(tmp_path):
     for k in ("crossing_t", "crossing_offsets", "crossing_level", "ray_origin_zyx"):
         assert np.array_equal(a[k], b[k])
     assert not any(empty.iterdir())  # no chunk and no .zarray written
+
+
+def test_ct_scale_reads_a_coarser_ct_level_and_writes_store_voxels(tmp_path):
+    cache = ct_cache(tmp_path / "ct")  # CT voxels are 2 store voxels (store 4.8 um, CT 9.6 um)
+    t = 2 * np.float32(PLANES) + 6  # 3 CT voxels past every plane, in store voxels
+    src = store(tmp_path / "in", [t], origin=(0, 128, 128), voxel_um=4.8)
+    out = tmp_path / "out"
+    snap.main(
+        [str(src), "--cache", str(cache), "--offline", "--output", str(out), "--phase"]
+        + ["--ct-scale", "2"]
+    )
+    got = sc.load(out)
+    assert np.allclose(got["crossing_t"], 2 * np.float32(PLANES), atol=0.6)
+    assert np.allclose(np.diff(got["crossing_t"]), 40, atol=1e-4)
+    assert got["manifest"]["source_attributes"]["ct_snap"]["ct_scale"] == 2.0

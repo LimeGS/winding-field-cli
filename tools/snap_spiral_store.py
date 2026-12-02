@@ -19,7 +19,10 @@ rate, where per-crossing snapping lost exact rate.
 The CT is an uncompressed u8 zarr v2 level with 128^3 chunks (the public PHercParis4 2.4 um scan,
 level 2 = 9.6 um, by default), read over HTTPS into --cache; with --offline only cached chunks are
 read and a missing chunk is an error. Store coordinates must be CT voxels of that level
-(--fit-voxel-um equal to the level's voxel size).
+(--fit-voxel-um equal to the level's voxel size), or --ct-scale S gives the CT voxel size as S
+store voxels (a store in level-0 voxels read against level 1: --ct-scale 2). The search window,
+smoothing and sampling are then in CT voxels of that level; crossings are written back in store
+voxels.
 
 With --no-cache no CT is written to disk: chunks are fetched into RAM per spatial block (rays
 grouped by the 128^3 chunk block, --block-chunks per side, that holds their midpoint) and dropped
@@ -335,6 +338,12 @@ def main(argv=None):
     p.add_argument("--cache", required=True, help="CT chunk cache directory")
     p.add_argument("--ct-url", default=PARIS4_L2, help="u8 zarr v2 level (default PHercParis4 L2)")
     p.add_argument("--offline", action="store_true", help="read only cached CT chunks")
+    p.add_argument(
+        "--ct-scale",
+        type=float,
+        default=1.0,
+        help="CT voxel size in store voxels (1; 2 = store in level 0, CT level 1)",
+    )
     p.add_argument("--window", type=float, default=0.3, help="search +- this x median gap (0.3)")
     p.add_argument(
         "--phase",
@@ -363,6 +372,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.no_cache and args.offline:
         raise SystemExit("--no-cache and --offline exclude each other")
+    if args.ct_scale <= 0:
+        raise SystemExit("--ct-scale must be positive")
     if args.workers > 1 and not args.no_cache:
         raise SystemExit("--workers needs --no-cache (workers must not write one cache together)")
     src = Path(args.store)
@@ -374,6 +385,7 @@ def main(argv=None):
     t_all = store["crossing_t"].astype(np.float64)
     step = store["ray_step_zyx"].astype(np.float64)
     sn = np.linalg.norm(step, axis=1)
+    cs = args.ct_scale
     if gap_file.exists():
         gap_um = np.load(gap_file).astype(np.float64)
     else:
@@ -393,7 +405,7 @@ def main(argv=None):
         mid = np.empty((len(todo), 3))
         for j, i in enumerate(todo):
             t = t_all[off[i] : off[i + 1]]
-            mid[j] = origin[i] + 0.5 * (t[0] + t[-1]) * step[i]
+            mid[j] = (origin[i] + 0.5 * (t[0] + t[-1]) * step[i]) / cs
         block = np.floor(mid / (CH * args.block_chunks)).astype(np.int64)
         _, which = np.unique(block, axis=0, return_inverse=True)
         jobs = []
@@ -401,8 +413,9 @@ def main(argv=None):
             rays = []
             for i in todo[which.ravel() == b]:
                 d = step[i] / sn[i]
-                t = t_all[off[i] : off[i + 1]] * sn[i]
-                rays.append((int(i), origin[i].astype(np.float64), d, t, gap_um[i] / vox))
+                t = t_all[off[i] : off[i + 1]] * sn[i] / cs
+                o = origin[i].astype(np.float64) / cs
+                rays.append((int(i), o, d, t, gap_um[i] / (vox * cs)))
             jobs.append((args.ct_url, args.cache, args.threads, opts, rays))
         done = 0
         fork = multiprocessing.get_context("fork")  # workers inherit this module as loaded
@@ -412,7 +425,7 @@ def main(argv=None):
                     if nt is None:
                         keep[i] = False
                         continue
-                    new_t[off[i] : off[i + 1]] = nt / sn[i]
+                    new_t[off[i] : off[i + 1]] = nt * cs / sn[i]
                     moved += mv
                 done += len(res)
                 print(f"snapped {done}/{len(todo)} rays", file=sys.stderr, flush=True)
@@ -422,14 +435,14 @@ def main(argv=None):
         rays = []
         for i in part:
             d = step[i] / sn[i]
-            t = t_all[off[i] : off[i + 1]] * sn[i]
-            o = store["ray_origin_zyx"][i].astype(np.float64)
-            rays.append((i, o, d, t, gap_um[i] / vox))
+            t = t_all[off[i] : off[i + 1]] * sn[i] / cs
+            o = store["ray_origin_zyx"][i].astype(np.float64) / cs
+            rays.append((i, o, d, t, gap_um[i] / (vox * cs)))
         for i, nt, mv in _move_rays(ct, rays, *opts):
             if nt is None:
                 keep[i] = False
                 continue
-            new_t[off[i] : off[i + 1]] = nt / sn[i]
+            new_t[off[i] : off[i + 1]] = nt * cs / sn[i]
             moved += mv
         print(f"snapped {min(lo + 20000, len(todo))}/{len(todo)} rays", file=sys.stderr, flush=True)
     # write the kept rays (origins unchanged, crossings moved along their own ray)
@@ -478,6 +491,8 @@ def main(argv=None):
             rays=args.rays,
         ),
     )
+    if args.ct_scale != 1.0:  # recorded only when set, so earlier stores keep their fingerprint
+        manifest["source_attributes"]["ct_snap"]["ct_scale"] = args.ct_scale
     manifest["fingerprint"] = sc.manifest_fingerprint(manifest)
     (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, out)

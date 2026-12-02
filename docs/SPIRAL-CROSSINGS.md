@@ -85,6 +85,9 @@ store counts correctly. `tools/snap_spiral_store.py STORE --cache CT_CACHE --out
 into the cache) and moves each ray rigidly, by at most 0.3 of its median gap, onto the CT
 intensity peaks. Levels, order and spacing are kept, and a ray without an interior optimum stays.
 Without `--phase` each crossing moves on its own (experimental: it lowered the exact rate).
+When the store is in finer voxels than the CT level you read (a store in a scan's level-0
+voxels against its level 1), pass `--ct-scale 2` with that level's `--ct-url`: rays are sampled in
+CT voxels and the moved crossings are written back in store voxels.
 
 On PHercParis4 (coarse 307.2 µm field; `--step-um 20 --gap-tolerance 0.5 --subnode-seeds
 --seed-spacing 15 --block-nodes 16`, rays with median gap under 150 µm dropped, `--phase
