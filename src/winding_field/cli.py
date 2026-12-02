@@ -853,6 +853,12 @@ def main(argv=None):
         help="normalized W band kept, inclusive; repeat for several bands",
     )
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument(
+        "--device",
+        default=None,
+        help="torch device for sampling the field along rays (cpu, cuda, cuda:1); "
+        "the store is the same as without it",
+    )
     p.add_argument("--output", required=True)
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
@@ -1285,6 +1291,7 @@ def main(argv=None):
                 args.output,
                 fit_voxel_um=args.fit_voxel_um,
                 workers=args.workers,
+                device=args.device,
                 **{
                     key: getattr(args, key)
                     for key in (

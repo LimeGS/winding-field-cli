@@ -167,3 +167,22 @@ def test_ct_scale_reads_a_coarser_ct_level_and_writes_store_voxels(tmp_path):
     assert np.allclose(got["crossing_t"], 2 * np.float32(PLANES), atol=0.6)
     assert np.allclose(np.diff(got["crossing_t"]), 40, atol=1e-4)
     assert got["manifest"]["source_attributes"]["ct_snap"]["ct_scale"] == 2.0
+
+
+def test_torch_device_samples_the_same_values(tmp_path):
+    cache = ct_cache(tmp_path / "ct")
+    rays = [np.float32([23, 43, 63, 83]), np.float32([22, 37, 63, 78]), np.float32([30, 50, 70])]
+    src = store(tmp_path / "in", rays)
+    a, b = tmp_path / "a", tmp_path / "b"
+    snap.main([str(src), "--cache", str(cache), "--offline", "--output", str(a), "--phase"])
+    snap.main(
+        [str(src), "--cache", str(cache), "--offline", "--output", str(b), "--phase"]
+        + ["--device", "cpu"]
+    )
+    assert sc.load(a)["manifest"]["fingerprint"] == sc.load(b)["manifest"]["fingerprint"]
+    rng = np.random.default_rng(0)
+    p = rng.uniform(-3, 131, (5000, 3))  # includes points outside the volume
+    ct = snap.U8Zarr("unused", cache, offline=True)
+    want = ct.sample(p)
+    ct.device = "cpu"
+    assert np.array_equal(want, ct.sample(p))
