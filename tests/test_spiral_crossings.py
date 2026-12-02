@@ -293,3 +293,13 @@ def test_subnode_seeds_seed_between_nodes_with_the_same_sheets(tmp_path):
         assert np.all(np.diff(sub["crossing_level"][a:b]) == 1)
     settings = sc.load(tmp_path / "node")["manifest"]["source_attributes"]["settings"]
     assert "subnode_seeds" not in settings
+
+
+def test_torch_device_writes_the_same_store(tmp_path):
+    values = cylinders()
+    opts = dict(step_um=5.0, subnode_seeds=True, seed_spacing=3, gap_tolerance=0.5)
+    _, a = run(tmp_path, values, name="numpy", **opts)
+    _, b = run(tmp_path, values, name="torch", device="cpu", **opts)
+    assert a["manifest"]["fingerprint"] == b["manifest"]["fingerprint"]
+    for key in ("crossing_t", "crossing_offsets", "crossing_level", "ray_origin_zyx"):
+        assert np.array_equal(a[key], b[key])

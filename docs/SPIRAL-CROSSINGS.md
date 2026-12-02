@@ -89,6 +89,12 @@ When the store is in finer voxels than the CT level you read (a store in a scan'
 voxels against its level 1), pass `--ct-scale 2` with that level's `--ct-url`: rays are sampled in
 CT voxels and the moved crossings are written back in store voxels.
 
+`--device cuda` (or `cpu`) samples the CT with torch instead of numpy, in both the snap tool and
+`export-spiral-crossings` (where it samples the field along the rays). Every sample goes through
+the same float64 operations, so the store is byte-identical to the numpy run; only the time
+changes. Both paths now sample many rays per call, which alone made the snap step about 4x faster
+on CPU.
+
 On PHercParis4 (coarse 307.2 µm field; `--step-um 20 --gap-tolerance 0.5 --subnode-seeds
 --seed-spacing 15 --block-nodes 16`, rays with median gap under 150 µm dropped, `--phase
 --window 0.3`), held-out adjacent pairs in W −40/−60/−80/−100 ±3 scored exact/coverage 96.9%/12.3%

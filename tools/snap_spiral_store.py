@@ -171,26 +171,89 @@ class U8Zarr:
             )
         return self.mem[k]
 
+    device = None  # a torch device ("cpu", "cuda", ...) samples with torch; None = numpy
+
     def sample(self, p):
         """Trilinear values at zyx points (N, 3); 0 outside the volume."""
+        out = np.zeros(len(p))
+        part = 1 << (22 if self.device is not None else 20)  # bounded memory per call
+        run = self._sample_torch if self.device is not None else self._sample
+        for lo in range(0, len(p), part):
+            out[lo : lo + part] = run(p[lo : lo + part])
+        return out
+
+    def _pool(self, keys, grid):
+        """The chunks named by linear ids ``keys`` (sorted), stacked: (len(keys), CH, CH, CH)."""
+        if not len(keys):
+            return np.zeros((1, CH, CH, CH), np.uint8)
+        g12 = int(grid[1] * grid[2])
+        return np.stack(
+            [
+                self.chunk((int(k // g12), int(k // grid[2] % grid[1]), int(k % grid[2])))
+                for k in keys
+            ]
+        )
+
+    def _sample_torch(self, p):
+        """Same arithmetic as _sample, element by element in float64 (same values), with torch."""
+        import torch
+
+        dev = torch.device(self.device)
+        pt = torch.from_numpy(np.ascontiguousarray(p, np.float64)).to(dev)
+        shape = torch.from_numpy(self.shape.astype(np.int64)).to(dev)
+        grid = (self.shape + CH - 1) // CH
+        f = torch.floor(pt).to(torch.int64)
+        w = pt - f
+        corners = []
+        for dz in (0, 1):
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    v = f + torch.tensor([dz, dy, dx], device=dev)
+                    inside = ((v >= 0) & (v < shape)).all(dim=1)
+                    kk = torch.where(inside[:, None], torch.div(v, CH, rounding_mode="floor"), 0)
+                    lin = (kk[:, 0] * int(grid[1]) + kk[:, 1]) * int(grid[2]) + kk[:, 2]
+                    loc = torch.where(inside[:, None], v - kk * CH, 0)
+                    corners.append((dz, dy, dx, loc, inside, lin))
+        keys = torch.unique(torch.cat([c[5][c[4]] for c in corners]))
+        pool = torch.from_numpy(self._pool(keys.cpu().numpy(), grid)).to(dev)
+        out = torch.zeros(len(p), dtype=torch.float64, device=dev)
+        for dz, dy, dx, loc, inside, lin in corners:
+            if len(keys):
+                pi = torch.clamp(torch.searchsorted(keys, lin), max=len(pool) - 1)
+            else:
+                pi = torch.zeros_like(lin)
+            pi = torch.where(inside, pi, 0)
+            vals = pool[pi, loc[:, 0], loc[:, 1], loc[:, 2]]
+            vals = torch.where(inside, vals, torch.zeros_like(vals)).to(torch.float64)
+            wt = (w[:, 0] if dz else 1 - w[:, 0]) * (w[:, 1] if dy else 1 - w[:, 1])
+            out += wt * (w[:, 2] if dx else 1 - w[:, 2]) * vals
+        return out.cpu().numpy()
+
+    def _sample(self, p):
         f = np.floor(p).astype(np.int64)
         w = p - f
-        out = np.zeros(len(p))
+        grid = (self.shape + CH - 1) // CH
+        corners = []
         for dz in (0, 1):
             for dy in (0, 1):
                 for dx in (0, 1):
                     v = f + np.array([dz, dy, dx])
                     inside = np.all((v >= 0) & (v < self.shape), axis=1)
-                    kk = v // CH
-                    loc = v - kk * CH
-                    vals = np.zeros(len(p))
-                    for k in np.unique(kk[inside], axis=0):
-                        m = inside & np.all(kk == k, axis=1)
-                        vals[m] = self.chunk(tuple(int(x) for x in k))[
-                            loc[m, 0], loc[m, 1], loc[m, 2]
-                        ]
-                    wt = (w[:, 0] if dz else 1 - w[:, 0]) * (w[:, 1] if dy else 1 - w[:, 1])
-                    out += wt * (w[:, 2] if dx else 1 - w[:, 2]) * vals
+                    kk = np.where(inside[:, None], v // CH, 0)
+                    lin = (kk[:, 0] * grid[1] + kk[:, 1]) * grid[2] + kk[:, 2]
+                    corners.append(
+                        (dz, dy, dx, np.where(inside[:, None], v - kk * CH, 0), inside, lin)
+                    )
+        # every chunk these points touch, stacked once; one gather per corner
+        keys = np.unique(np.concatenate([c[5][c[4]] for c in corners]))
+        pool = self._pool(keys, grid)
+        out = np.zeros(len(p))
+        for dz, dy, dx, loc, inside, lin in corners:
+            pi = np.searchsorted(keys, lin) if len(keys) else np.zeros(len(p), np.int64)
+            pi = np.where(inside, np.minimum(pi, len(pool) - 1), 0)
+            vals = np.where(inside, pool[pi, loc[:, 0], loc[:, 1], loc[:, 2]], 0).astype(np.float64)
+            wt = (w[:, 0] if dz else 1 - w[:, 0]) * (w[:, 1] if dy else 1 - w[:, 1])
+            out += wt * (w[:, 2] if dx else 1 - w[:, 2]) * vals
         return out
 
 
@@ -247,10 +310,15 @@ def _ray_points(origin, d, t, gap_vx):
     return tt, pts
 
 
-def snap_ray(ct, origin, d, t, gap_vx, window, sigma_vx):
-    """New t (same order and count) for one ray, and how many crossings moved."""
+def _profile(ct, origin, d, t, gap_vx):
+    """Positions along the ray and the CT profile there (mean over the 7-point cross section)."""
     tt, pts = _ray_points(origin, d, t, gap_vx)
-    prof = ct.sample(pts.reshape(-1, 3)).reshape(pts.shape[:2]).mean(0)
+    return tt, ct.sample(pts.reshape(-1, 3)).reshape(pts.shape[:2]).mean(0)
+
+
+def snap_ray(ct, origin, d, t, gap_vx, window, sigma_vx, profile=None):
+    """New t (same order and count) for one ray, and how many crossings moved."""
+    tt, prof = profile if profile is not None else _profile(ct, origin, d, t, gap_vx)
     if (prof == 0).mean() > 0.2:  # outside the scanned/masked volume: leave the ray as it is
         return t, 0
     sm = gaussian_filter1d(prof, sigma_vx / DT)
@@ -268,34 +336,55 @@ def snap_ray(ct, origin, d, t, gap_vx, window, sigma_vx):
     return new, moved
 
 
-def phase_ray(ct, origin, d, t, gap_vx, window, sigma_vx):
+def phase_ray(ct, origin, d, t, gap_vx, window, sigma_vx, profile=None):
     """New t for one ray shifted rigidly onto the CT sheets, and how many crossings moved."""
-    tt, pts = _ray_points(origin, d, t, gap_vx)
-    prof = ct.sample(pts.reshape(-1, 3)).reshape(pts.shape[:2]).mean(0)
+    tt, prof = profile if profile is not None else _profile(ct, origin, d, t, gap_vx)
     if (prof == 0).mean() > 0.2:  # outside the scanned/masked volume: leave the ray as it is
         return t, 0
     sm = gaussian_filter1d(prof, sigma_vx / DT)
     shifts = np.arange(-window * gap_vx, window * gap_vx + 1e-9, DT)
-    score = [np.interp(t + s, tt, sm).mean() for s in shifts]
+    # one interpolation call for every shift (same values as one call per shift)
+    score = np.interp((t[None, :] + shifts[:, None]).ravel(), tt, sm).reshape(len(shifts), -1)
+    score = score.mean(axis=1)
     best = shifts[int(np.argmax(score))]
     if abs(best) >= window * gap_vx - DT:  # no interior optimum in the window
         return t, 0
     return t + best, len(t)
 
 
+def _chunk_keys(ct, points):
+    """Sorted chunk keys holding the trilinear corners of zyx ``points`` (may lie outside)."""
+    f = np.floor(points).astype(np.int64)
+    grid = (ct.shape + CH - 1) // CH + 2  # one extra chunk on each side for points just outside
+    lin = set()
+    for k in (f // CH, (f + 1) // CH):
+        k = np.clip(k + 1, 0, grid - 1)
+        lin.update(np.unique((k[:, 0] * grid[1] + k[:, 1]) * grid[2] + k[:, 2]).tolist())
+    keys = []
+    for v in sorted(lin):
+        key = (v // (grid[1] * grid[2]) - 1, v // grid[2] % grid[1] - 1, v % grid[2] - 1)
+        keys.append(tuple(int(a) for a in key))
+    return keys
+
+
 def _move_rays(ct, rays, phase, window, sigma_vx, max_angle_deg):
     """rays: [(i, origin, d, t, gap_vx)] -> [(i, new t or None if dropped, crossings moved)]."""
-    keys = set()
-    for _, o, d, t, g in rays:
-        _, pts = _ray_points(o, d, t, g)
-        f = np.floor(pts.reshape(-1, 3)).astype(np.int64)
-        keys.update(map(tuple, np.unique(np.r_[f, f + 1] // CH, axis=0).tolist()))
-    ct.prefetch(sorted(keys))
     move = phase_ray if phase else snap_ray
+    # sample the CT for many rays at once: per-point trilinear values do not depend on the batch
     snapped = []
-    for i, o, d, t, g in rays:
-        nt, mv = move(ct, o, d, t, g, window, sigma_vx)
-        snapped.append((i, d, o, nt, mv))
+    for lo in range(0, len(rays), 4096):
+        batch = rays[lo : lo + 4096]
+        pts = [_ray_points(o, d, t, g) for _, o, d, t, g in batch]
+        flat = np.concatenate([p.reshape(-1, 3) for _, p in pts]) if pts else np.zeros((0, 3))
+        ct.prefetch(_chunk_keys(ct, flat))
+        vals = ct.sample(flat)
+        at = 0
+        for (i, o, d, t, g), (tt, p) in zip(batch, pts):
+            n = p.shape[0] * p.shape[1]
+            prof = vals[at : at + n].reshape(p.shape[:2]).mean(0)
+            at += n
+            nt, mv = move(ct, o, d, t, g, window, sigma_vx, profile=(tt, prof))
+            snapped.append((i, d, o, nt, mv))
     if max_angle_deg is not None:  # CT boxes around every (snapped) crossing
         boxes = set()
         for i, d, o, nt, _ in snapped:
@@ -326,8 +415,9 @@ def _move_rays(ct, rays, phase, window, sigma_vx, max_angle_deg):
 
 def _block_job(job):
     """One spatial block in a worker process: its own RAM-only CT reader, dropped afterwards."""
-    url, cache, threads, opts, rays = job
+    url, cache, threads, opts, rays, device = job
     ct = U8Zarr(url, cache, False, threads, write=False)
+    ct.device = device
     return _move_rays(ct, rays, *opts)
 
 
@@ -360,6 +450,12 @@ def main(argv=None):
     )
     p.add_argument("--rays", help="optional .npy of ray indices to snap (others are copied)")
     p.add_argument("--threads", type=int, default=16)
+    p.add_argument(
+        "--device",
+        default=None,
+        help="sample the CT with torch on this device (cpu, cuda, cuda:1); default numpy. "
+        "Same values: every point is computed with the same float64 operations",
+    )
     p.add_argument(
         "--no-cache",
         action="store_true",
@@ -416,7 +512,7 @@ def main(argv=None):
                 t = t_all[off[i] : off[i + 1]] * sn[i] / cs
                 o = origin[i].astype(np.float64) / cs
                 rays.append((int(i), o, d, t, gap_um[i] / (vox * cs)))
-            jobs.append((args.ct_url, args.cache, args.threads, opts, rays))
+            jobs.append((args.ct_url, args.cache, args.threads, opts, rays, args.device))
         done = 0
         fork = multiprocessing.get_context("fork")  # workers inherit this module as loaded
         with ProcessPoolExecutor(max(1, args.workers), mp_context=fork) as ex:
@@ -430,6 +526,8 @@ def main(argv=None):
                 done += len(res)
                 print(f"snapped {done}/{len(todo)} rays", file=sys.stderr, flush=True)
     ct = None if args.no_cache else U8Zarr(args.ct_url, args.cache, args.offline, args.threads)
+    if ct is not None:
+        ct.device = args.device
     for lo in range(0, 0 if args.no_cache else len(todo), 20000):
         part = todo[lo : lo + 20000]
         rays = []
