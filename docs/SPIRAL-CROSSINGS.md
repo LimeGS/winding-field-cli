@@ -95,6 +95,12 @@ the same float64 operations, so the store is byte-identical to the numpy run; on
 changes. Both paths now sample many rays per call, which alone made the snap step about 4x faster
 on CPU.
 
+Long snaps with `--no-cache --workers N` should pass `--checkpoint DIR`: each finished spatial
+block is written there, and a rerun with the same store and options skips those blocks, so a
+stopped or restarted run (to change `--workers` or free memory) resumes instead of starting over.
+Workers read the store from the forked parent and receive only ray indices, so memory grows with
+the number of workers, not with the number of blocks.
+
 On PHercParis4 (coarse 307.2 µm field; `--step-um 20 --gap-tolerance 0.5 --subnode-seeds
 --seed-spacing 15 --block-nodes 16`, rays with median gap under 150 µm dropped, `--phase
 --window 0.3`), held-out adjacent pairs in W −40/−60/−80/−100 ±3 scored exact/coverage 96.9%/12.3%

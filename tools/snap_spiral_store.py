@@ -28,7 +28,11 @@ With --no-cache no CT is written to disk: chunks are fetched into RAM per spatia
 grouped by the 128^3 chunk block, --block-chunks per side, that holds their midpoint) and dropped
 after it; chunks already in --cache are read from there. --workers N runs N blocks at a time in
 separate processes; each holds one block's chunks (~2 MiB per chunk). The output is the same as the
-serial run's: every ray goes through the same per-ray code with the same CT values.
+serial run's: every ray goes through the same per-ray code with the same CT values. Workers read the
+store from the forked parent and receive only ray indices, and at most 2 x N blocks are queued, so
+the parent holds no per-block copies. --checkpoint DIR writes each finished block to DIR; a rerun
+with the same store and options skips those blocks, so a stopped run resumes instead of starting
+over (a DIR from another store or other options is refused).
 
     python tools/snap_spiral_store.py STORE --cache CT_CACHE --output SNAPPED [--window 0.3]
 """
@@ -43,7 +47,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -413,12 +417,54 @@ def _move_rays(ct, rays, phase, window, sigma_vx, max_angle_deg):
     return out
 
 
-def _block_job(job):
-    """One spatial block in a worker process: its own RAM-only CT reader, dropped afterwards."""
-    url, cache, threads, opts, rays, device = job
-    ct = U8Zarr(url, cache, False, threads, write=False)
-    ct.device = device
-    return _move_rays(ct, rays, *opts)
+_SHARED: dict = {}  # set by main before the worker pool forks; workers only read it
+
+
+def _block_rays(idx):
+    """The (index, origin, direction, t, gap) tuples of `idx` in CT voxels, from _SHARED."""
+    g = _SHARED
+    rays = []
+    for i in idx:
+        i = int(i)
+        d = g["step"][i] / g["sn"][i]
+        t = g["t"][g["off"][i] : g["off"][i + 1]] * g["sn"][i] / g["cs"]
+        o = g["origin"][i].astype(np.float64) / g["cs"]
+        rays.append((i, o, d, t, g["gap"][i] / (g["vox"] * g["cs"])))
+    return rays
+
+
+def _block_job(idx):
+    """One spatial block in a worker process: its own RAM-only CT reader, dropped afterwards.
+
+    Only the ray indices travel to the worker; ray data comes from the forked _SHARED arrays,
+    so the parent holds no per-block copies.
+    """
+    g = _SHARED
+    ct = U8Zarr(g["url"], g["cache"], False, g["threads"], write=False)
+    ct.device = g["device"]
+    return _move_rays(ct, _block_rays(idx), *g["opts"])
+
+
+def _save_block(path, res):
+    """Write one finished block (ray ids, moved t in CT voxels, crossings moved) atomically."""
+    ids = np.array([i for i, _, _ in res], np.int64)
+    ok = np.array([nt is not None for _, nt, _ in res], bool)
+    lens = np.array([0 if nt is None else len(nt) for _, nt, _ in res], np.int64)
+    nts = [nt for _, nt, _ in res if nt is not None]
+    t = np.concatenate(nts).astype(np.float64) if nts else np.zeros(0)
+    mv = np.array([m for _, _, m in res], np.int64)
+    tmp = path.with_name(path.name + ".tmp.npz")
+    np.savez(tmp, ids=ids, ok=ok, lens=lens, t=t, mv=mv)
+    os.replace(tmp, path)
+
+
+def _load_block(path):
+    z = np.load(path)
+    ends = np.cumsum(z["lens"])
+    out = []
+    for i, ok, a, b, m in zip(z["ids"], z["ok"], ends - z["lens"], ends, z["mv"]):
+        out.append((int(i), z["t"][a:b] if ok else None, int(m)))
+    return out
 
 
 def main(argv=None):
@@ -465,6 +511,11 @@ def main(argv=None):
     p.add_argument(
         "--block-chunks", type=int, default=8, help="spatial block side, 128^3 chunks (8)"
     )
+    p.add_argument(
+        "--checkpoint",
+        help="with --no-cache: write each finished block here and, on a rerun with the same "
+        "store and options, skip the blocks already written (resume after a stop)",
+    )
     args = p.parse_args(argv)
     if args.no_cache and args.offline:
         raise SystemExit("--no-cache and --offline exclude each other")
@@ -472,6 +523,8 @@ def main(argv=None):
         raise SystemExit("--ct-scale must be positive")
     if args.workers > 1 and not args.no_cache:
         raise SystemExit("--workers needs --no-cache (workers must not write one cache together)")
+    if args.checkpoint and not args.no_cache:
+        raise SystemExit("--checkpoint needs --no-cache (it saves --no-cache blocks)")
     src = Path(args.store)
     store = sc.load(src)
     man = store["manifest"]
@@ -504,27 +557,78 @@ def main(argv=None):
             mid[j] = (origin[i] + 0.5 * (t[0] + t[-1]) * step[i]) / cs
         block = np.floor(mid / (CH * args.block_chunks)).astype(np.int64)
         _, which = np.unique(block, axis=0, return_inverse=True)
-        jobs = []
-        for b in range(int(which.max()) + 1 if len(todo) else 0):
-            rays = []
-            for i in todo[which.ravel() == b]:
-                d = step[i] / sn[i]
-                t = t_all[off[i] : off[i + 1]] * sn[i] / cs
-                o = origin[i].astype(np.float64) / cs
-                rays.append((int(i), o, d, t, gap_um[i] / (vox * cs)))
-            jobs.append((args.ct_url, args.cache, args.threads, opts, rays, args.device))
+        which = which.ravel()
+        order = np.argsort(which, kind="stable")
+        bounds = np.searchsorted(which[order], np.arange(int(which.max()) + 2 if len(todo) else 1))
+        blocks = [todo[order[bounds[k] : bounds[k + 1]]] for k in range(len(bounds) - 1)]
+        _SHARED.update(
+            t=t_all, off=off, step=step, sn=sn, origin=origin, gap=gap_um, vox=vox, cs=cs,
+            url=args.ct_url, cache=args.cache, threads=args.threads, opts=opts,
+            device=args.device,
+        )  # fmt: skip
+        ckpt = Path(args.checkpoint) if args.checkpoint else None
+        if ckpt is not None:
+            key = dict(
+                store_fingerprint=man["fingerprint"],
+                ct_url=args.ct_url,
+                ct_scale=cs,
+                phase=args.phase,
+                window=args.window,
+                sigma_vx=args.sigma_vx,
+                min_gap_um=args.min_gap_um,
+                max_angle_deg=args.max_angle_deg,
+                rays=args.rays,
+                block_chunks=args.block_chunks,
+                blocks=len(blocks),
+                rays_todo=int(len(todo)),
+            )
+            ckpt.mkdir(parents=True, exist_ok=True)
+            kf = ckpt / "checkpoint.json"
+            if kf.exists():
+                if json.loads(kf.read_text()) != key:
+                    raise SystemExit(f"{kf} belongs to another store or other options")
+            else:
+                kf.write_text(json.dumps(key, indent=2, sort_keys=True) + "\n")
         done = 0
-        fork = multiprocessing.get_context("fork")  # workers inherit this module as loaded
-        with ProcessPoolExecutor(max(1, args.workers), mp_context=fork) as ex:
-            for res in ex.map(_block_job, jobs):
-                for i, nt, mv in res:
-                    if nt is None:
-                        keep[i] = False
-                        continue
-                    new_t[off[i] : off[i + 1]] = nt * cs / sn[i]
-                    moved += mv
-                done += len(res)
-                print(f"snapped {done}/{len(todo)} rays", file=sys.stderr, flush=True)
+
+        def apply(res):
+            nonlocal moved, done
+            for i, nt, mv in res:
+                if nt is None:
+                    keep[i] = False
+                    continue
+                new_t[off[i] : off[i + 1]] = nt * cs / sn[i]
+                moved += mv
+            done += len(res)
+            print(f"snapped {done}/{len(todo)} rays", file=sys.stderr, flush=True)
+
+        pending = []
+        for k in range(len(blocks)):
+            f = ckpt / f"block_{k:07d}.npz" if ckpt is not None else None
+            if f is not None and f.exists():
+                apply(_load_block(f))
+            else:
+                pending.append(k)
+        fork = multiprocessing.get_context("fork")  # workers inherit this module and _SHARED
+        nw = max(1, args.workers)
+        with ProcessPoolExecutor(nw, mp_context=fork) as ex:
+            running = {}
+            it = iter(pending)
+            while True:
+                while len(running) < 2 * nw:  # bounded: the parent queues no block data
+                    k = next(it, None)
+                    if k is None:
+                        break
+                    running[ex.submit(_block_job, blocks[k])] = k
+                if not running:
+                    break
+                fut = next(as_completed(running))
+                k = running.pop(fut)
+                res = fut.result()
+                if ckpt is not None:
+                    _save_block(ckpt / f"block_{k:07d}.npz", res)
+                apply(res)
+        _SHARED.clear()
     ct = None if args.no_cache else U8Zarr(args.ct_url, args.cache, args.offline, args.threads)
     if ct is not None:
         ct.device = args.device

@@ -186,3 +186,40 @@ def test_torch_device_samples_the_same_values(tmp_path):
     want = ct.sample(p)
     ct.device = "cpu"
     assert np.array_equal(want, ct.sample(p))
+
+
+def test_checkpoint_resumes_from_finished_blocks(tmp_path):
+    ct = ct_cache(tmp_path / "ct")
+    rays = [np.float32([23, 43, 63, 83]), np.float32([22, 37, 63, 78]), np.float32([30, 50, 70])]
+    src = store(tmp_path / "in", rays)
+    ckpt = tmp_path / "ckpt"
+    args = [str(src), "--cache", str(ct), "--ct-url", ct.as_uri(), "--phase", "--no-cache"]
+    args += ["--workers", "2", "--block-chunks", "1", "--checkpoint", str(ckpt)]
+    snap.main(args + ["--output", str(tmp_path / "a")])
+    ref = tmp_path / "ref"
+    snap.main(args[:-2] + ["--output", str(ref)])
+    a = sc.load(tmp_path / "a")
+    assert np.array_equal(a["crossing_t"], sc.load(ref)["crossing_t"])
+    blocks = sorted(ckpt.glob("block_*.npz"))
+    assert len(blocks) == 1
+    # a rerun reads the finished block instead of snapping again: mark it and look for the mark
+    z = dict(np.load(blocks[0]))
+    z["t"] = z["t"] + 0.5
+    np.savez(blocks[0], **z)
+    snap.main(args + ["--output", str(tmp_path / "b")])
+    assert np.allclose(sc.load(tmp_path / "b")["crossing_t"], a["crossing_t"] + 0.5)
+
+
+def test_checkpoint_refuses_other_options(tmp_path):
+    ct = ct_cache(tmp_path / "ct")
+    src = store(tmp_path / "in", [np.float32([23, 43, 63, 83])])
+    ckpt = tmp_path / "ckpt"
+    args = [str(src), "--cache", str(ct), "--ct-url", ct.as_uri(), "--phase", "--no-cache"]
+    args += ["--checkpoint", str(ckpt)]
+    snap.main(args + ["--output", str(tmp_path / "a")])
+    try:
+        snap.main(args + ["--window", "0.2", "--output", str(tmp_path / "b")])
+    except SystemExit as e:
+        assert "another store or other options" in str(e)
+    else:
+        raise AssertionError("a checkpoint from other options was reused")
