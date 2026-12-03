@@ -56,7 +56,17 @@ All field/support digests matched. Endpoint regressions compare exact bytes,
 including signed zero and mixed/degenerate segment cases. These CPU results are
 not a CUDA or full-volume measurement.
 
-## Stage 3: experimental CPU lookahead (off by default)
+## Stage 3: CPU lookahead (off by default)
+
+**Turn it on for large fields.** With the default `--field-cpu-workers 0`, the first
+sweep's coarse residual computes every block's observations (prior sampling and
+orientation) serially on the main thread. The PHerc 483A fine field (CLI 2.0.2,
+7,378 blocks, 2 GPUs, 73 CPUs) spent 5.5 h there, about 2.6 s per block, while the
+local solves took about 0.43 s per block; with the observations cached, sweep 2's
+residual took about 0.31 s per block. Set `--field-cpu-workers N` with a buffer
+budget on any host with many CPUs, or change both on a started run with
+`wf resume RUN --set field_cpu_workers=N --set field_cpu_buffer_bytes=B`. The pool
+does not change the numbers (`tests/test_perf_equivalence.py`).
 
 Ordinary `run`/`plan` configurations accept `--field-cpu-workers N` and an
 explicit positive `--field-cpu-buffer-bytes B` (or the corresponding underscore

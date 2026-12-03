@@ -178,6 +178,14 @@ wf run --source "$CT" --voxel-um 8.64 \
 - `--device cuda:0` needs the CUDA image, which `wf` selects automatically on an
   NVIDIA host (or `WF_VARIANT=cuda`, see 1A). Use `--device cpu` in both commands for CPU. `plan` does not create the run;
   `run --output` must name a new directory.
+- On a large host, add `--field-cpu-workers N --field-cpu-buffer-bytes B` to both
+  commands (for example 64 workers and 8 GiB on a 70+ CPU host). Both default to 0,
+  and then the first sweep samples every block's observations serially on the main
+  thread: on PHerc 483A (7,378 blocks, 2 GPUs) that first coarse pass alone took
+  5.5 h at about 2.6 s per block, while later sweeps read the saved observations at
+  about 0.3 s per block. The results are byte-identical with any worker count, and
+  a run already started can switch them on with
+  `wf resume "$RUN" --set field_cpu_workers=N --set field_cpu_buffer_bytes=B`.
 
 **Results:** `field/CHECKPOINT.json` and field blocks, root `FIELD.json` with
 geometry/status, `fibres/fibres.afv`, and `lasagna-source/output/` predictions.
