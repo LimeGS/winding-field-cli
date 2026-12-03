@@ -1575,12 +1575,17 @@ def prefetch_ct(volume, keys, workers):
     separator = volume.metadata.get("dimension_separator", ".")
     prefix = volume.array_path + "/" if volume.array_path else ""
 
-    def fetch(key):
-        raw = volume._native_bytes(prefix + separator.join(map(str, key)))
+    names = [prefix + separator.join(map(str, key)) for key in keys]
+    # Chunks of this set already in a shared cache are as old as the level that fetched
+    # them: without this, fetching the rest evicts them and the offline render misses.
+    volume.keep_cached(names)
+
+    def fetch(name):
+        raw = volume._native_bytes(name)
         return 0 if raw is None else len(raw)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return sum(pool.map(fetch, keys))
+        return sum(pool.map(fetch, names))
 
 
 # Default time limit of one render-ct level, in active seconds (12 h). A whole-sheet solve
