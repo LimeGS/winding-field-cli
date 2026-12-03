@@ -58,6 +58,43 @@ def test_lasagna_stops_after_one_chunk_resumes_and_checks_retained_bytes(tmp_pat
         exports.export_lasagna(root)
 
 
+def _lasagna_tree(root):
+    folder = root / "lasagna"
+    return {
+        str(p.relative_to(folder)): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()
+    }
+
+
+def _ledger(root):
+    with sqlite3.connect(root / "exports.sqlite") as db:
+        return dict(db.execute("SELECT path, sha FROM files"))
+
+
+def test_lasagna_workers_write_the_serial_bytes_and_resume_after_a_pause(tmp_path):
+    from winding_field.exports import export_lasagna
+
+    serial = export_fixture(tmp_path / "serial")
+    assert export_lasagna(serial) is True
+    parallel = export_fixture(tmp_path / "parallel")
+    calls = 0
+
+    def stop():
+        nonlocal calls
+        calls += 1
+        return calls > 3
+
+    assert export_lasagna(parallel, stop, workers=2) is None
+    recorded = _ledger(parallel)
+    assert len(recorded) < len(_ledger(serial))
+    assert export_lasagna(parallel, workers=2) is True
+    assert _lasagna_tree(parallel) == _lasagna_tree(serial)
+    assert _ledger(parallel) == _ledger(serial)
+    # Retained chunks are re-verified, never rewritten, by a later export.
+    before = {p: p.stat().st_mtime_ns for p in (parallel / "lasagna").glob("*.ome.zarr/0/*.*.*")}
+    assert export_lasagna(parallel, workers=2) is True
+    assert before == {p: p.stat().st_mtime_ns for p in before}
+
+
 def test_afv_pauses_at_record_and_resumes_without_reinserting(tmp_path):
     from winding_field.exports import export_afv
     from winding_field.util import file_sha
