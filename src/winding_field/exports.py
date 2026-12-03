@@ -8,7 +8,7 @@ import sqlite3
 import time
 
 import numpy as np
-from numcodecs import Blosc
+from numcodecs import Blosc, blosc
 
 from .artifacts import Tiles
 from .import_parallel import limits, ordered_map, worker_stopped
@@ -254,7 +254,15 @@ def _encode_tile(name, value, chunk, codec):
     array[tuple(slice(0, n) for n in value.shape)] = (
         value if dtype == np.float32 else np.rint(np.clip(value, 0, 255)).astype(np.uint8)
     )
-    return codec.encode(array)
+    # Multi-threaded Blosc compresses highly compressible chunks to different bytes from
+    # one call to the next (same decoded values); one thread makes the chunk bytes, and
+    # so the ledger sha256, a function of the tile alone, in the parent and in workers.
+    previous = blosc.use_threads
+    blosc.use_threads = False
+    try:
+        return codec.encode(array)
+    finally:
+        blosc.use_threads = previous
 
 
 def _pending_tiles(db, run, root, maps, names):
