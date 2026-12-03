@@ -1016,7 +1016,15 @@ def run(
                             verified = imported if imported and "path" in imported else None
                             result = prepare(volume, root, config, stop, verified_lasagna=verified)
                         if result["status"] == "PREPARED" and not config.get("bounded_preparation"):
-                            if export_lasagna(root, stop) is None:
+                            if (
+                                export_lasagna(
+                                    root,
+                                    stop,
+                                    workers=config.get("import_workers", 1),
+                                    reserve_bytes=config.get("reserve_bytes", 0),
+                                )
+                                is None
+                            ):
                                 result = dict(status="PAUSED")
                     elif stage == "fibres":
                         if config.get("bounded_preparation"):
