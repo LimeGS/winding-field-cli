@@ -594,3 +594,45 @@ def test_native_index_binding_and_rollback(endpoint):
             assert db.execute("SELECT * FROM binding_test").fetchall() == [("a'b?", 2**40, None)]
     finally:
         transport.close()
+
+
+def test_keep_protects_cached_members_of_a_set_from_the_fetch_of_the_rest(endpoint):
+    """A prefetch into a full shared cache must not evict the chunks it already had.
+
+    The budget evicts by write order and a cache hit does not refresh it: fetching the
+    missing members of a set evicted the oldest payloads, which were members of the set
+    left by an earlier level, and the offline render then failed with a cache miss.
+    """
+    import os
+    from winding_field.ct_reader import EncodedTransport
+
+    root, url = endpoint
+    for name in ("shared", "other-1", "other-2", "mine"):
+        (root / name).write_bytes(os.urandom(1000))
+    wanted = [url + "/shared", url + "/mine"]
+
+    def prefetch(cache, keep):
+        earlier = EncodedTransport(cache, 3000, offline=False)
+        try:
+            for name in ("shared", "other-1", "other-2"):  # an earlier level fills the cache
+                earlier.read(url + "/" + name)
+        finally:
+            earlier.close()
+        level = EncodedTransport(cache, 3000, offline=False)
+        try:
+            if keep:
+                level.keep(wanted)
+            for one in wanted:
+                level.read(one)
+        finally:
+            level.close()
+        offline = EncodedTransport(cache, 3000, offline=True)
+        try:
+            return [offline.read(one) for one in wanted]
+        finally:
+            offline.close()
+
+    with pytest.raises(FileNotFoundError, match="offline cache miss"):
+        prefetch(root / "cache-unprotected", keep=False)
+    expected = [(root / "shared").read_bytes(), (root / "mine").read_bytes()]
+    assert prefetch(root / "cache-kept", keep=True) == expected

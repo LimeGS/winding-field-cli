@@ -84,3 +84,21 @@ def test_prefetch_propagates_publication_failure(tmp_path):
         ct._ct_pool = pool
         with pytest.raises(RuntimeError, match="publication failed"):
             ct._prefetch([(0, 0, i) for i in range(4)])
+
+
+def test_render_prefetch_protects_its_cached_chunks_before_fetching():
+    from winding_field.scroll import prefetch_ct
+
+    calls = []
+    volume = SimpleNamespace(
+        metadata={"dimension_separator": "/"},
+        array_path="0",
+        keep_cached=lambda names: calls.append(("keep", list(names))),
+        _native_bytes=lambda name: calls.append(("fetch", name)) or b"12345",
+    )
+    assert prefetch_ct(volume, [(1, 2, 3), (4, 5, 6)], workers=1) == 10
+    assert calls == [
+        ("keep", ["0/1/2/3", "0/4/5/6"]),
+        ("fetch", "0/1/2/3"),
+        ("fetch", "0/4/5/6"),
+    ]
