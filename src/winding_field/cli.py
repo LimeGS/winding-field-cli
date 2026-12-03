@@ -428,7 +428,9 @@ def main(argv=None):
             "--field-cpu-workers",
             type=int,
             default=0,
-            help="opt-in ordinary-field CPU preparation processes; solves/writes stay ordered and serial; 0 disables",
+            help="ordinary-field CPU preparation processes; solves/writes stay ordered and serial. "
+            "0 (default) builds the first sweep's observations on one thread, which takes hours "
+            "on a scroll-size field: set it on large hosts (needs --field-cpu-buffer-bytes)",
         )
         p.add_argument(
             "--field-cpu-buffer-bytes",
