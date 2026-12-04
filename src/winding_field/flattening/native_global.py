@@ -60,11 +60,13 @@ UNROLL_DROP = 0.10
 SEED_FLOOR = 1e-9
 # A piece flattened as a disk after its holes failed must stay inside these edge stretches.
 DISK_STRETCH = (0.25, 4.0)
-# An LSCM-seeded solve that used all its steps with its median edge this far from 1 has not
-# undone the drift of its seed, and the whole map is off scale (175A: W -41 0.80, W -48
-# 0.88, W -61 and W -95 0.96, every one inside the stretch gate). It gets a second solve
-# from the unrolled map; the first map is kept when that one is no nearer to 1.
-SCALE_DRIFT = 0.03
+# An LSCM-seeded solve that used all its steps has not undone the drift of its seed when
+# its median edge is this far from 1 (175A: W -41 0.80, W -48 0.88, the whole map off
+# scale) or its p01..p99 edge range is this wide (W -61 0.72..1.32 around 0.98), every one
+# inside the stretch gate. It gets a second solve from the unrolled map; the first map is
+# kept when that one is no better by the same two measures.
+SCALE_DRIFT = 0.02
+SCALE_SPREAD = 0.45
 # After handle removal, a rim at least this share of the longest one is an end of a wrap,
 # not a hole: a seam joins it to the outline, so the wrap unrolls instead of mapping as a ring.
 LONG_RIM = 0.25
@@ -81,6 +83,24 @@ class _NeedsDisk(Exception):
 
 class _Drifted(Exception):
     """An LSCM-seeded solve ended unconverged and off scale: try the unrolled map once."""
+
+
+def _off_scale(stretch):
+    """How far an edge-stretch summary is from scale; above 1 is outside the tolerances."""
+    return max(
+        abs(stretch["p50"] - 1.0) / SCALE_DRIFT,
+        (stretch["p99"] - stretch["p01"]) / SCALE_SPREAD,
+    )
+
+
+def _scale_retry(kept, stretch):
+    """Receipt entry of a second solve: the map kept and the first map's edge stretch."""
+    return dict(
+        kept=kept,
+        edge_stretch_p01=stretch["p01"],
+        edge_stretch_p50=stretch["p50"],
+        edge_stretch_p99=stretch["p99"],
+    )
 
 
 class _HandlesLeft(ValueError):
@@ -1203,7 +1223,7 @@ def flatten_sheet(
                 f"edge stretch p01 {stretch['p01']:.3f}, p50 {stretch['p50']:.3f}, "
                 f"p99 {stretch['p99']:.3f}"
             )
-        drift, first = abs(stretch["p50"] - 1.0), piece.get("drifted")
+        drift, first = _off_scale(stretch), piece.get("drifted")
         if first is not None and drift >= first["drift"]:
             raise ValueError("the unrolled solve is no nearer to scale than the LSCM one")
         if (
@@ -1212,9 +1232,9 @@ def flatten_sheet(
             and piece["minimal"]
             and not solver["converged"]
             and piece["initialization"].get("method") == "LSCM"
-            and drift > SCALE_DRIFT
+            and drift > 1.0
         ):
-            raise _Drifted(stretch["p50"])
+            raise _Drifted(stretch)
         if not piece["minimal"] and not (
             stretch["p01"] > DISK_STRETCH[0] and stretch["p99"] < DISK_STRETCH[1]
         ):
@@ -1419,7 +1439,7 @@ def flatten_sheet(
             return False
         piece.pop("error", None)
         piece.update(first["prepared"], drifted=None)
-        piece["scale_retry"] = dict(kept="LSCM", edge_stretch_p50=first["p50"])
+        piece["scale_retry"] = _scale_retry("LSCM", first["stretch"])
         commit(piece, first["uv"], first["solver"])
         return True
 
@@ -1451,8 +1471,8 @@ def flatten_sheet(
                     prepared={key: piece[key] for key in _PREPARED if key in piece},
                     uv=uv,
                     solver=solver,
-                    drift=abs(drifted.args[0] - 1.0),
-                    p50=float(drifted.args[0]),
+                    drift=_off_scale(drifted.args[0]),
+                    stretch={k: float(drifted.args[0][k]) for k in ("p01", "p50", "p99")},
                 )
                 prepare(piece, True, True)
                 if "error" in piece:
@@ -1461,7 +1481,7 @@ def flatten_sheet(
                     keep_first(piece)
                     continue
                 piece["drifted"] = first
-                piece["scale_retry"] = dict(kept="unroll", edge_stretch_p50=first["p50"])
+                piece["scale_retry"] = _scale_retry("unroll", first["stretch"])
                 queue.append([piece])
             except _NeedsDisk as stretched:
                 if keep_first(piece):
