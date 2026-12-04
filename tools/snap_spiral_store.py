@@ -40,6 +40,7 @@ over (a DIR from another store or other options is refused).
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import multiprocessing
 import os
@@ -126,7 +127,7 @@ class U8Zarr:
                 if e.code in (403, 404):
                     f.with_suffix(".absent").touch()
                     return
-            except OSError:
+            except (OSError, http.client.HTTPException):  # e.g. IncompleteRead mid-body
                 pass
             time.sleep(min(30, 2**attempt))
         raise SystemExit(f"fetch failed: {k}")
@@ -145,7 +146,7 @@ class U8Zarr:
             except urllib.error.HTTPError as e:
                 if e.code in (403, 404):
                     return None
-            except OSError:
+            except (OSError, http.client.HTTPException):  # e.g. IncompleteRead mid-body
                 pass
             time.sleep(min(30, 2**attempt))
         raise SystemExit(f"fetch failed: {k}")

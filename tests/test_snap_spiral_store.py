@@ -233,3 +233,30 @@ def test_checkpoint_block_round_trip(tmp_path):
     assert [(i, m) for i, _, m in got] == [(7, 2), (3, 0), (9, 1)]
     assert got[1][1] is None
     assert np.array_equal(got[0][1], res[0][1]) and np.array_equal(got[2][1], res[2][1])
+
+
+def test_download_retries_a_truncated_response(tmp_path, monkeypatch):
+    import http.client
+
+    body = bytes(128**3)
+    calls = []
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise http.client.IncompleteRead(b"partial", 10)
+            return body
+
+    monkeypatch.setattr(snap.urllib.request, "urlopen", lambda *a, **k: Resp())
+    monkeypatch.setattr(snap.time, "sleep", lambda s: None)
+    ct = snap.U8Zarr.__new__(snap.U8Zarr)
+    ct.url = "https://example.invalid/ct"
+    assert ct._download((0, 0, 0)) == body
+    assert len(calls) == 2
