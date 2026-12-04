@@ -459,12 +459,13 @@ def _save_block(path, res):
 
 
 def _load_block(path):
-    z = np.load(path)
-    ends = np.cumsum(z["lens"])
-    out = []
-    for i, ok, a, b, m in zip(z["ids"], z["ok"], ends - z["lens"], ends, z["mv"]):
-        out.append((int(i), z["t"][a:b] if ok else None, int(m)))
-    return out
+    with np.load(path) as z:  # read each array once: NpzFile[...] reloads it on every access
+        ids, ok, lens, t, mv = (z[k] for k in ("ids", "ok", "lens", "t", "mv"))
+    ends = np.cumsum(lens)
+    return [
+        (int(i), t[a:b] if good else None, int(m))
+        for i, good, a, b, m in zip(ids, ok, ends - lens, ends, mv)
+    ]
 
 
 def main(argv=None):

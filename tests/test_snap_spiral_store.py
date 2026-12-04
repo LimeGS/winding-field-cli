@@ -223,3 +223,13 @@ def test_checkpoint_refuses_other_options(tmp_path):
         assert "another store or other options" in str(e)
     else:
         raise AssertionError("a checkpoint from other options was reused")
+
+
+def test_checkpoint_block_round_trip(tmp_path):
+    res = [(7, np.float64([1.5, 2.5]), 2), (3, None, 0), (9, np.float64([4.0]), 1)]
+    f = tmp_path / "block.npz"
+    snap._save_block(f, res)
+    got = snap._load_block(f)
+    assert [(i, m) for i, _, m in got] == [(7, 2), (3, 0), (9, 1)]
+    assert got[1][1] is None
+    assert np.array_equal(got[0][1], res[0][1]) and np.array_equal(got[2][1], res[2][1])
