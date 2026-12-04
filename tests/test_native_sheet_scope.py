@@ -211,15 +211,28 @@ def test_a_distorted_holed_map_is_solved_unrolled_and_then_as_a_disk(
     assert summary["coverage_fraction"] == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("second", ["better", "raises", "no nearer", "does not unroll"])
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("median", "better"),
+        ("median", "raises"),
+        ("median", "no nearer"),
+        ("median", "does not unroll"),
+        ("tails", "better"),
+        ("tails", "no nearer"),
+    ],
+)
 def test_an_unconverged_lscm_map_off_scale_is_solved_again_unrolled(
     tmp_path,
     monkeypatch,
     flatboi_app,  # noqa: F811
+    first,
     second,
 ):
-    # 175A W -41, W -48, W -61, W -95: LSCM seed, 200 steps without converging, median edge
-    # 0.80 to 0.96, all inside the stretch gate, and the level's picture came out off scale.
+    # 175A W -41, W -48, W -95: LSCM seed, 200 steps without converging, median edge 0.80 to
+    # 0.96, all inside the stretch gate, and the level's picture came out off scale. W -61
+    # re-extracted: median 0.985 but edges from 0.72 to 1.32, and the picture uneven.
+    off = dict(p50=0.88) if first == "median" else dict(p01=0.72, p50=0.985, p99=1.32)
     from winding_field.flattening import flatboi, native_global
 
     vertices, faces = curved_sheet()
@@ -230,7 +243,7 @@ def test_an_unconverged_lscm_map_off_scale_is_solved_again_unrolled(
         result = stats(*args)
         calls.append(1)
         if len(calls) == 1:
-            result["edge_stretch"]["p50"] = 0.88
+            result["edge_stretch"].update(off)
         elif second == "no nearer":
             result["edge_stretch"]["p50"] = 1.2
         return result
@@ -253,12 +266,19 @@ def test_an_unconverged_lscm_map_off_scale_is_solved_again_unrolled(
     assert receipt["fallback"] == [] and piece["holes"] == 1
     if second == "better":
         assert piece["initialization"] == "unroll" and piece["converged"]
-        assert piece["scale_retry"] == dict(kept="unroll", edge_stretch_p50=0.88)
+        assert piece["scale_retry"]["kept"] == "unroll"
     else:
         # The first map is the one that stays: never worse than before the second solve.
         assert piece["initialization"] == "LSCM" and not piece["converged"]
-        assert piece["scale_retry"] == dict(kept="LSCM", edge_stretch_p50=0.88)
+        assert piece["scale_retry"]["kept"] == "LSCM"
         assert len(solves) == (1 if second == "does not unroll" else 2)
+    assert piece["scale_retry"]["edge_stretch_p50"] == off["p50"]
+    assert sorted(piece["scale_retry"]) == [
+        "edge_stretch_p01",
+        "edge_stretch_p50",
+        "edge_stretch_p99",
+        "kept",
+    ]
     assert summary["coverage_fraction"] == pytest.approx(1.0)
 
 
