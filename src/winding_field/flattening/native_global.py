@@ -60,6 +60,11 @@ UNROLL_DROP = 0.10
 SEED_FLOOR = 1e-9
 # A piece flattened as a disk after its holes failed must stay inside these edge stretches.
 DISK_STRETCH = (0.25, 4.0)
+# An LSCM-seeded solve that used all its steps with its median edge this far from 1 has not
+# undone the drift of its seed, and the whole map is off scale (175A: W -41 0.80, W -48
+# 0.88, W -61 and W -95 0.96, every one inside the stretch gate). It gets a second solve
+# from the unrolled map; the first map is kept when that one is no nearer to 1.
+SCALE_DRIFT = 0.03
 # After handle removal, a rim at least this share of the longest one is an end of a wrap,
 # not a hole: a seam joins it to the outline, so the wrap unrolls instead of mapping as a ring.
 LONG_RIM = 0.25
@@ -72,6 +77,10 @@ UNROLL_STEP = np.radians(0.5)
 
 class _NeedsDisk(Exception):
     """A piece flattened with its holes kept came out distorted: cut it to a disk."""
+
+
+class _Drifted(Exception):
+    """An LSCM-seeded solve ended unconverged and off scale: try the unrolled map once."""
 
 
 class _HandlesLeft(ValueError):
@@ -1194,6 +1203,18 @@ def flatten_sheet(
                 f"edge stretch p01 {stretch['p01']:.3f}, p50 {stretch['p50']:.3f}, "
                 f"p99 {stretch['p99']:.3f}"
             )
+        drift, first = abs(stretch["p50"] - 1.0), piece.get("drifted")
+        if first is not None and drift >= first["drift"]:
+            raise ValueError("the unrolled solve is no nearer to scale than the LSCM one")
+        if (
+            first is None
+            and "drifted" not in piece
+            and piece["minimal"]
+            and not solver["converged"]
+            and piece["initialization"].get("method") == "LSCM"
+            and drift > SCALE_DRIFT
+        ):
+            raise _Drifted(stretch["p50"])
         if not piece["minimal"] and not (
             stretch["p01"] > DISK_STRETCH[0] and stretch["p99"] < DISK_STRETCH[1]
         ):
@@ -1256,6 +1277,7 @@ def flatten_sheet(
                 initialization=quality["initialization"],
                 iterations=solver["steps"],
                 converged=solver["converged"],
+                **({"scale_retry": piece["scale_retry"]} if piece.get("scale_retry") else {}),
                 **stats,
             ),
         )
@@ -1390,6 +1412,17 @@ def flatten_sheet(
         queue.append([piece])
         return True
 
+    def keep_first(piece):
+        """Commit the LSCM-seeded map of a piece whose unrolled second solve did not help."""
+        first = piece.get("drifted")
+        if first is None:
+            return False
+        piece.pop("error", None)
+        piece.update(first["prepared"], drifted=None)
+        piece["scale_retry"] = dict(kept="LSCM", edge_stretch_p50=first["p50"])
+        commit(piece, first["uv"], first["solver"])
+        return True
+
     while queue:
         group = queue.pop(0)
         store.check()
@@ -1407,13 +1440,32 @@ def flatten_sheet(
             if len(group) > 1:
                 mid = len(group) // 2
                 queue[:0] = [group[:mid], group[mid:]]
-            elif not unrolled_again(group[0]):
+            elif not keep_first(group[0]) and not unrolled_again(group[0]):
                 chart_route(group[0], str(error))
             continue
         for piece, uv in zip(group, uvs):
             try:
                 commit(piece, uv, solver)
+            except _Drifted as drifted:
+                first = dict(
+                    prepared={key: piece[key] for key in _PREPARED if key in piece},
+                    uv=uv,
+                    solver=solver,
+                    drift=abs(drifted.args[0] - 1.0),
+                    p50=float(drifted.args[0]),
+                )
+                prepare(piece, True, True)
+                if "error" in piece:
+                    # It does not unroll: the piece is as it was, and its LSCM map stays.
+                    piece["drifted"] = first
+                    keep_first(piece)
+                    continue
+                piece["drifted"] = first
+                piece["scale_retry"] = dict(kept="unroll", edge_stretch_p50=first["p50"])
+                queue.append([piece])
             except _NeedsDisk as stretched:
+                if keep_first(piece):
+                    continue
                 if piece["initialization"].get("method") == "LSCM":
                     # LSCM drifts on a rough sheet and the solve may not undo it in its
                     # steps: a wrap gets a second solve from its unrolled map.
@@ -1437,7 +1489,7 @@ def flatten_sheet(
                 else:
                     queue.append([piece])
             except ValueError as error:
-                if not unrolled_again(piece):
+                if not keep_first(piece) and not unrolled_again(piece):
                     chart_route(piece, str(error))
     receipt["seconds"] = time.monotonic() - started
     if main_only:
