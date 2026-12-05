@@ -8,7 +8,8 @@ points where the normalized field ``W = value / sheet_step`` passes an integer, 
 crossings ``k`` apart on one ray state "these points are ``k`` windings apart". Only
 the trusted middle of each ray is kept: a ray ends at the first unsupported sample, at
 a retreat of W, at a skipped integer, or at a gap between crossings that departs from
-the ray's median gap. Nothing here asserts absolute winding numbers.
+the ray's median gap. An optional scroll mask in fit voxels is extra support, for fields
+that are defined beyond the papyrus. Nothing here asserts absolute winding numbers.
 """
 
 from __future__ import annotations
@@ -109,6 +110,28 @@ def _close_cached():
     while _OPEN:
         _, (field, _) = _OPEN.popitem()
         field.__exit__(None, None, None)
+    _MASKS.clear()
+
+
+_MASKS: dict = {}
+
+
+def _cached_mask(path):
+    """The scroll mask at ``path``, memory-mapped once per process and export."""
+    if path is None:
+        return None
+    if path not in _MASKS:
+        _MASKS[path] = np.load(path, mmap_mode="r", allow_pickle=False)
+    return _MASKS[path]
+
+
+def _in_mask(mask, voxels, fit_zyx):
+    """Whether the mask voxel that contains each fit-voxel point is nonzero; mask voxel
+    ``i`` covers fit voxels ``[i * voxels, (i + 1) * voxels)``, outside the array is False."""
+    index = np.floor(np.asarray(fit_zyx, float) / voxels)
+    inside = np.all((index >= 0) & (index < np.asarray(mask.shape)), axis=-1)
+    index = np.where(inside[..., None], index, 0).astype(np.int64)
+    return inside & (mask[index[..., 0], index[..., 1], index[..., 2]] != 0)
 
 
 def _in_bands(level, bands):
@@ -178,6 +201,41 @@ def _trilinear(values, valid, nodes):
     return out, ok
 
 
+def _trilinear_torch(values, valid, nodes, device):
+    """_trilinear with torch on ``device``: the same float64 operations per sample, so the same
+    values (each elementwise op is its own kernel; nothing is fused or reordered)."""
+    import torch
+
+    dev = torch.device(device)
+    v = torch.from_numpy(np.ascontiguousarray(values, np.float64)).to(dev)
+    ok_grid = torch.from_numpy(np.ascontiguousarray(valid, bool)).to(dev)
+    shape = torch.tensor(values.shape, device=dev)
+    flat = nodes.reshape(-1, 3)
+    out_all = np.zeros(len(flat))
+    ok_all = np.zeros(len(flat), bool)
+    part = 1 << 22
+    for lo in range(0, len(flat), part):
+        q = torch.from_numpy(np.ascontiguousarray(flat[lo : lo + part], np.float64)).to(dev)
+        base = torch.floor(q).to(torch.int64)
+        inside = ((base >= 0) & (base + 1 < shape)).all(dim=-1)
+        base = torch.where(inside[:, None], base, 0)
+        frac = q - base
+        out = torch.zeros(len(q), dtype=torch.float64, device=dev)
+        ok = inside.clone()
+        for dz in (0, 1):
+            wz = frac[:, 0] if dz else 1 - frac[:, 0]
+            for dy in (0, 1):
+                wy = frac[:, 1] if dy else 1 - frac[:, 1]
+                for dx in (0, 1):
+                    wx = frac[:, 2] if dx else 1 - frac[:, 2]
+                    z, y, x = base[:, 0] + dz, base[:, 1] + dy, base[:, 2] + dx
+                    out += wz * wy * wx * v[z, y, x]
+                    ok &= ok_grid[z, y, x]
+        out_all[lo : lo + part] = out.cpu().numpy()
+        ok_all[lo : lo + part] = ok.cpu().numpy()
+    return out_all.reshape(nodes.shape[:-1]), ok_all.reshape(nodes.shape[:-1])
+
+
 def _first_true(mask, axis_len):
     """Index of the first True per row, ``axis_len`` when none."""
     any_ = mask.any(axis=1)
@@ -216,7 +274,7 @@ def _node_gradient(frame, w, valid, trusted, local):
     return keep, grad
 
 
-def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
+def _rays_in_block(frame, values, valid, crop_lo, seeds, settings, device=None, mask=None):
     """Crossings of every ray seeded at ``seeds`` (global ZYX nodes) in one crop."""
     from scipy import ndimage
 
@@ -244,7 +302,13 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
     seed_um = frame.node_to_um(seeds)
     points_um = seed_um[:, None, :] + steps[None, :, None] * direction_um[:, None, :]
     nodes = frame.um_to_node(points_um) - crop_lo
-    wv, ok = _trilinear(w, valid, nodes)
+    if device is None:
+        wv, ok = _trilinear(w, valid, nodes)
+    else:
+        wv, ok = _trilinear_torch(w, valid, nodes, device)
+    if mask is not None:
+        # the scroll mask is support too: a ray ends where it leaves the papyrus
+        ok &= _in_mask(mask, settings["support_mask"]["voxels"], frame.um_to_fit(points_um))
     n_t = len(steps)
     tol = float(settings["retreat_tolerance"])
     level = np.floor(wv)
@@ -253,43 +317,49 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
     bad_step = (dw < -tol) | (dl < 0) | (dl > 1)
     reason_step = np.where(dl > 1, CUT["skip"], CUT["retreat"])
     bad_point = ~ok
-    # walk outward from the centre on both sides
+    # walk outward from the centre on both sides, all rays at once
+    rows = np.flatnonzero(ok[:, centre])
     results = []
-    for i in range(len(seeds)):
-        if not ok[i, centre]:
-            continue
-        # forward: steps centre..n_t-2 connect point j -> j+1
-        f_bad_pt = bad_point[i, centre + 1 :]
-        f_bad_st = bad_step[i, centre:]
-        f_pt = _first_true(f_bad_pt[None], len(f_bad_pt))[0]
-        f_st = _first_true(f_bad_st[None], len(f_bad_st))[0]
-        if f_pt <= f_st and f_pt < len(f_bad_pt):
-            hi_idx, hi_reason = centre + f_pt, CUT["support"]
-        elif f_st < len(f_bad_st):
-            hi_idx, hi_reason = centre + f_st, int(reason_step[i, centre + f_st])
-        else:
-            hi_idx, hi_reason = n_t - 1, CUT["length"]
-        b_bad_pt = bad_point[i, :centre][::-1]
-        b_bad_st = bad_step[i, :centre][::-1]
-        b_pt = _first_true(b_bad_pt[None], len(b_bad_pt))[0]
-        b_st = _first_true(b_bad_st[None], len(b_bad_st))[0]
-        if b_pt <= b_st and b_pt < len(b_bad_pt):
-            lo_idx, lo_reason = centre - b_pt, CUT["support"]
-        elif b_st < len(b_bad_st):
-            lo_idx, lo_reason = centre - b_st, int(reason_step[i, centre - 1 - b_st])
-        else:
-            lo_idx, lo_reason = 0, CUT["length"]
-        seg_w = wv[i, lo_idx : hi_idx + 1]
-        seg_l = level[i, lo_idx : hi_idx + 1]
-        jumps = np.flatnonzero(np.diff(seg_l) == 1)
-        if len(jumps) < 2:
-            continue
-        k = seg_l[jumps + 1]
-        w0, w1 = seg_w[jumps], seg_w[jumps + 1]
-        frac = (k - w0) / (w1 - w0)
-        t_um = steps[lo_idx + jumps] + frac * h
-        crossings = t_um, k.astype(np.int64)
-        results.append((i, crossings, lo_reason, hi_reason))
+    if len(rows):
+        f_bad_pt = bad_point[rows, centre + 1 :]
+        f_bad_st = bad_step[rows, centre:]
+        f_pt = _first_true(f_bad_pt, f_bad_pt.shape[1])
+        f_st = _first_true(f_bad_st, f_bad_st.shape[1])
+        f_support = (f_pt <= f_st) & (f_pt < f_bad_pt.shape[1])
+        f_step = ~f_support & (f_st < f_bad_st.shape[1])
+        hi_idx = np.where(f_support, centre + f_pt, np.where(f_step, centre + f_st, n_t - 1))
+        f_st_c = np.minimum(f_st, f_bad_st.shape[1] - 1)
+        hi_reason = np.where(
+            f_support,
+            CUT["support"],
+            np.where(f_step, reason_step[rows, centre + f_st_c], CUT["length"]),
+        )
+        b_bad_pt = bad_point[rows, :centre][:, ::-1]
+        b_bad_st = bad_step[rows, :centre][:, ::-1]
+        b_pt = _first_true(b_bad_pt, b_bad_pt.shape[1])
+        b_st = _first_true(b_bad_st, b_bad_st.shape[1])
+        b_support = (b_pt <= b_st) & (b_pt < b_bad_pt.shape[1])
+        b_step = ~b_support & (b_st < b_bad_st.shape[1])
+        lo_idx = np.where(b_support, centre - b_pt, np.where(b_step, centre - b_st, 0))
+        b_st_c = np.minimum(b_st, b_bad_st.shape[1] - 1)
+        lo_reason = np.where(
+            b_support,
+            CUT["support"],
+            np.where(b_step, reason_step[rows, centre - 1 - b_st_c], CUT["length"]),
+        )
+        # crossings: level steps by one between samples j and j + 1, both inside [lo, hi]
+        j = np.arange(n_t - 1)
+        jump = (dl[rows] == 1) & (j[None] >= lo_idx[:, None]) & (j[None] < hi_idx[:, None])
+        r, c = np.nonzero(jump)
+        k_all = level[rows[r], c + 1]
+        w0, w1 = wv[rows[r], c], wv[rows[r], c + 1]
+        t_all = steps[c] + (k_all - w0) / (w1 - w0) * h
+        counts = np.bincount(r, minlength=len(rows))
+        ends = np.cumsum(counts)
+        for q in np.flatnonzero(counts >= 2):
+            a, b = ends[q] - counts[q], ends[q]
+            crossings = t_all[a:b], k_all[a:b].astype(np.int64)
+            results.append((int(rows[q]), crossings, int(lo_reason[q]), int(hi_reason[q])))
     out = []
     for i, (t_um, k), lo_reason, hi_reason in results:
         kept = _trusted_run(t_um, k, settings)
@@ -328,6 +398,13 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings):
     return out, int(keep.sum())
 
 
+def _median(x):
+    """np.median of a short 1-D array, as a Python float (same value, without numpy overhead)."""
+    v = sorted(x.tolist())
+    n = len(v)
+    return float(v[n // 2]) if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
 def _finish_ray(frame, settings, seed, seed_um, direction, steps, wv, t_um, k, lo_cut, hi_cut):
     """One store ray from a run of crossings, or None when it is too short."""
     if len(k) < int(settings["min_crossings"]):
@@ -339,7 +416,7 @@ def _finish_ray(frame, settings, seed, seed_um, direction, steps, wv, t_um, k, l
         t_um, k = t_um[a : a + maxc], k[a : a + maxc]
         lo_cut = hi_cut = CUT["max_crossings"]
     gaps = np.diff(t_um)
-    med = float(np.median(gaps))
+    med = _median(gaps)
     if med < float(settings.get("min_gap_um") or 0.0):
         # crossings closer than a plausible sheet pitch: the field counts more levels than there
         # are sheets (PHercParis4 coarse field: two crossings per CT sheet in tight rays)
@@ -368,7 +445,7 @@ def _trusted_run(t_um, k, settings):
     gaps = np.diff(t_um)
     if not len(gaps):
         return None
-    med = float(np.median(gaps))
+    med = _median(gaps)
     if not med > 0:
         return None
     good = np.abs(gaps / med - 1) <= float(settings["gap_tolerance"])
@@ -439,7 +516,7 @@ def _halo_nodes(frame, settings):
 
 
 def _process_block(job):
-    source, frame_args, settings, corner, seed_axes, part_path = job
+    source, frame_args, settings, corner, seed_axes, part_path, device, mask_path = job
     part_path = Path(part_path)
     if part_path.exists():
         return part_path.name
@@ -456,8 +533,14 @@ def _process_block(job):
     valid = valid & np.isfinite(values)
     # --w-range selects crossings after trimming (_rays_in_block), never the support
     seeds = seeds[valid[tuple(np.floor(seeds - lo).astype(np.int64).T)]]
+    mask = _cached_mask(mask_path)
+    if mask is not None:
+        seed_fit = frame.um_to_fit(frame.node_to_um(seeds))
+        seeds = seeds[_in_mask(mask, settings["support_mask"]["voxels"], seed_fit)]
     rays, seeded = (
-        ([], 0) if not len(seeds) else _rays_in_block(frame, values, valid, lo, seeds, settings)
+        ([], 0)
+        if not len(seeds)
+        else _rays_in_block(frame, values, valid, lo, seeds, settings, device, mask)
     )
     arrays = _pack(rays, np.float32 if settings.get("subnode_seeds") else np.int64)
     arrays["seeded"] = np.asarray(seeded, np.int64)
@@ -508,9 +591,43 @@ def _source_identity(source: dict) -> dict:
     return dict(field=source["field"])
 
 
-def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **options):
-    """Write the crossing store to ``output``; resumable through ``output.partial``."""
+def export(
+    source: dict,
+    output,
+    *,
+    fit_voxel_um: float,
+    workers: int = 1,
+    device: str | None = None,
+    **options,
+):
+    """Write the crossing store to ``output``; resumable through ``output.partial``.
+
+    ``device`` (a torch device such as "cuda") samples the field along the rays with torch; the
+    store is the same as without it, so it is not part of the request.
+
+    ``support_mask`` (a ZYX .npy in fit voxels, nonzero inside the scroll, one mask voxel
+    ``support_mask_voxels`` fit voxels wide) is extra support for seeds and ray samples; the
+    request records its sha256, shape and voxel size, not its path."""
     settings = dict(DEFAULTS)
+    mask_path = options.pop("support_mask", None)
+    mask_voxels = options.pop("support_mask_voxels", None)
+    if mask_path is None:
+        if mask_voxels is not None:
+            raise ValueError("--support-mask-voxels needs --support-mask")
+    else:
+        mask_path = str(Path(mask_path).expanduser().resolve())
+        mask_voxels = 1.0 if mask_voxels is None else float(mask_voxels)
+        if not mask_voxels > 0:
+            raise ValueError("--support-mask-voxels must be positive")
+        mask_shape = np.load(mask_path, mmap_mode="r", allow_pickle=False).shape
+        if len(mask_shape) != 3:
+            raise ValueError("--support-mask must be a 3-D ZYX array")
+        # only stored when set, like step_um
+        settings["support_mask"] = dict(
+            sha256=_file_sha(Path(mask_path)),
+            shape=[int(n) for n in mask_shape],
+            voxels=mask_voxels,
+        )
     step_um = options.pop("step_um", None)
     if step_um is not None:
         if not float(step_um) > 0:
@@ -566,7 +683,16 @@ def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **opt
         request_path.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
     blocks = plan_blocks(frame, settings)
     jobs = [
-        (source, frame_args, settings, corner, axes, str(parts / f"{i:06d}.npz"))
+        (
+            source,
+            frame_args,
+            settings,
+            corner,
+            axes,
+            str(parts / f"{i:06d}.npz"),
+            device,
+            mask_path,
+        )
         for i, (corner, axes) in enumerate(blocks)
     ]
     if workers > 1 and len(jobs) > 1:
@@ -582,7 +708,8 @@ def export(source: dict, output, *, fit_voxel_um: float, workers: int = 1, **opt
     seeded = 0
     base = 0
     offsets = [np.zeros(1, np.int64)]
-    for _, _, _, _, _, path in jobs:
+    for job in jobs:
+        path = job[5]
         with np.load(path) as part:
             seeded += int(part["seeded"])
             for key in part.files:
@@ -706,7 +833,16 @@ def load(path) -> dict:
             if list(value.shape) != desc["shape"] or value.dtype.str != desc["dtype"]:
                 raise ValueError(f"shape/dtype mismatch: {file}")
             out.setdefault(key, []).append(value)
-    arrays = {k: v[0] for k, v in out.items()}
+    # every shard, as villa's reader concatenates them: offsets are rebased per shard
+    arrays = {k: np.concatenate(v) for k, v in out.items() if k != "crossing_offsets"}
+    base = np.cumsum([0] + [len(t) for t in out["crossing_t"]])
+    arrays["crossing_offsets"] = np.concatenate(
+        [o[(1 if s else 0) :] + base[s] for s, o in enumerate(out["crossing_offsets"])]
+    )
+    if len(arrays["ray_origin_zyx"]) != int(manifest.get("num_rays", -1)) or len(
+        arrays["crossing_t"]
+    ) != int(manifest.get("num_crossings", -1)):
+        raise ValueError("manifest ray/crossing counts disagree with the arrays")
     offsets = arrays["crossing_offsets"]
     if len(offsets) != len(arrays["ray_origin_zyx"]) + 1 or offsets[-1] != len(
         arrays["crossing_t"]

@@ -844,6 +844,17 @@ def main(argv=None):
     )
     p.add_argument("--block-nodes", type=int, help="seed block edge in field nodes (48)")
     p.add_argument(
+        "--support-mask",
+        metavar="FILE.npy",
+        help="ZYX scroll mask in the fit frame, nonzero = papyrus; rays end where they leave it",
+    )
+    p.add_argument(
+        "--support-mask-voxels",
+        type=float,
+        metavar="S",
+        help="edge of one --support-mask voxel in fit voxels (1); mask origin is fit voxel 0",
+    )
+    p.add_argument(
         "--z-range", type=float, nargs=2, metavar=("Z0", "Z1"), help="half-open, fit voxels"
     )
     p.add_argument(
@@ -855,6 +866,12 @@ def main(argv=None):
         help="normalized W band kept, inclusive; repeat for several bands",
     )
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument(
+        "--device",
+        default=None,
+        help="torch device for sampling the field along rays (cpu, cuda, cuda:1); "
+        "the store is the same as without it",
+    )
     p.add_argument("--output", required=True)
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
@@ -1287,6 +1304,7 @@ def main(argv=None):
                 args.output,
                 fit_voxel_um=args.fit_voxel_um,
                 workers=args.workers,
+                device=args.device,
                 **{
                     key: getattr(args, key)
                     for key in (
@@ -1300,6 +1318,8 @@ def main(argv=None):
                         "step_um",
                         "min_gap_um",
                         "subnode_seeds",
+                        "support_mask",
+                        "support_mask_voxels",
                         "retreat_tolerance",
                         "edge_margin",
                         "block_nodes",
