@@ -36,8 +36,9 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
    decrease above `--retreat-tolerance` (`retreat`, default 0.05), two integers in one step
    (`skip`), or a gap between crossings outside `1 ± --gap-tolerance` of the ray's median
    gap (`gap`, default 0.25). Then `--edge-trim` crossings are dropped at each end
-   (default 2). With `--w-range`, only the longest run of crossings whose level lies in a
-   band (inclusive) is kept; bands select crossings after the trim and never act as
+   (default 2). With `--w-range`, each run of consecutive crossings whose level lies in a
+   band (inclusive) becomes its own ray, so a seed whose ray passes through two bands gives
+   two rays; bands select crossings after the trim and never act as
    support, so a band edge is not trimmed like a field edge. Rays with fewer than
    `--min-crossings` (default 3) are dropped, and at most `--max-crossings` (default 32)
    around the seed are kept.

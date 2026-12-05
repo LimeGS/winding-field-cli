@@ -285,3 +285,21 @@ def test_snapping_a_merged_store_keeps_every_shard(tmp_path):
     snap.main([str(merged), "--cache", str(cache), "--offline", "--output", str(out), "--phase"])
     got = sc.load(out)
     assert len(got["ray_origin_zyx"]) == 3 and got["crossing_offsets"].tolist() == [0, 4, 8, 11]
+
+
+def test_min_gap_needs_a_voxel_size_when_the_manifest_has_none(tmp_path):
+    cache = ct_cache(tmp_path / "ct")
+    src = store(tmp_path / "in", [np.float32([23, 43, 63, 83])])
+    man = json.loads((src / "manifest.json").read_text())
+    del man["source_attributes"]
+    man["fingerprint"] = sc.manifest_fingerprint(man)
+    (src / "manifest.json").write_text(json.dumps(man))
+    args = [str(src), "--cache", str(cache), "--offline", "--phase", "--min-gap-um", "150"]
+    try:
+        snap.main(args + ["--output", str(tmp_path / "a")])
+    except SystemExit as e:
+        assert "--fit-voxel-um" in str(e)
+    else:
+        raise AssertionError("a store without a voxel size was floored in assumed 9.6 um voxels")
+    snap.main(args + ["--fit-voxel-um", "8.64", "--output", str(tmp_path / "b")])
+    assert len(sc.load(tmp_path / "b")["ray_origin_zyx"]) == 1  # gap 20 vx = 172.8 um >= 150

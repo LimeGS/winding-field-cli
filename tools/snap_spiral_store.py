@@ -483,6 +483,12 @@ def main(argv=None):
         default=1.0,
         help="CT voxel size in store voxels (1; 2 = store in level 0, CT level 1)",
     )
+    p.add_argument(
+        "--fit-voxel-um",
+        type=float,
+        default=None,
+        help="store voxel size in micrometres, for stores whose manifest does not record it",
+    )
     p.add_argument("--window", type=float, default=0.3, help="search +- this x median gap (0.3)")
     p.add_argument(
         "--phase",
@@ -531,8 +537,17 @@ def main(argv=None):
     src = Path(args.store)
     store = sc.load(src)
     man = store["manifest"]
-    vox = float(man.get("source_attributes", {}).get("fit_voxel_um") or 9.6)
     gap_file = src / "confidence" / "median_gap_um.npy"
+    vox = args.fit_voxel_um or man.get("source_attributes", {}).get("fit_voxel_um")
+    if vox is None:
+        # without micrometre inputs the voxel size cancels out; with them it must be known
+        if gap_file.exists() or args.min_gap_um is not None:
+            raise SystemExit(
+                "the store's manifest has no fit_voxel_um: pass --fit-voxel-um "
+                "(needed for --min-gap-um and confidence/median_gap_um.npy)"
+            )
+        vox = 1.0
+    vox = float(vox)
     off = store["crossing_offsets"].astype(np.int64)
     t_all = store["crossing_t"].astype(np.float64)
     step = store["ray_step_zyx"].astype(np.float64)
@@ -696,6 +711,8 @@ def main(argv=None):
             rays=args.rays,
         ),
     )
+    if args.fit_voxel_um is not None:  # recorded only when given, so later tools keep the unit
+        manifest["source_attributes"]["fit_voxel_um"] = vox
     if args.ct_scale != 1.0:  # recorded only when set, so earlier stores keep their fingerprint
         manifest["source_attributes"]["ct_snap"]["ct_scale"] = args.ct_scale
     manifest["fingerprint"] = sc.manifest_fingerprint(manifest)

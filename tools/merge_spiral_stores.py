@@ -9,8 +9,12 @@ copied otherwise. Rays keep their sources' content exactly, and the fit samples 
 ray (no reweighting). The manifest records each source's path, fingerprint, ray and crossing counts
 (`merged_from`, `rays_per_source`), and its fingerprint is recomputed with the reader's rule.
 
-The stores must be in the same coordinate frame (zyx voxels of the same fit volume); the tool
-checks the format and every array checksum, but cannot check the frame.
+The stores must be in the same coordinate frame (zyx voxels of the same fit volume). The tool
+checks the format and every array checksum, refuses the same store given twice and stores whose
+manifests declare different fit voxel sizes, and carries that size into the merged manifest when
+every source declares it. It cannot check the frame origin, and it does not look for rays that two
+different sources share (overlapping --z-range exports would weigh those rays twice). The
+`confidence/` side files of the sources are not carried.
 
     python tools/merge_spiral_stores.py SEAN_STORE OUR_STORE --labels sean winding-field --output B2
 """
@@ -43,7 +47,7 @@ def merge(stores, labels, output):
     if tmp.exists():
         raise SystemExit(f"leftover partial output: {tmp}")
     tmp.mkdir(parents=True)
-    shards, sources = [], []
+    shards, sources, voxels = [], [], {}
     for k, (path, label) in enumerate(zip(stores, labels)):
         root = Path(path)
         man = json.loads((root / "manifest.json").read_text())
@@ -55,6 +59,11 @@ def merge(stores, labels, output):
             raise SystemExit(f"coordinates must be zyx: {root}")
         if man.get("fingerprint") != sc.manifest_fingerprint(man):
             raise SystemExit(f"manifest fingerprint mismatch: {root}")
+        if man["fingerprint"] in {s["fingerprint"] for s in sources}:
+            raise SystemExit(f"the same store is given twice: {root}")
+        vox = man.get("source_attributes", {}).get("fit_voxel_um")
+        if vox is not None:
+            voxels[label] = float(vox)
         names = []
         for shard in man["shards"]:
             name = f"s{k}_{shard['name']}"
@@ -88,6 +97,11 @@ def merge(stores, labels, output):
         merged_from=sources,
         shards=shards,
     )
+    if len(set(voxels.values())) > 1:
+        shutil.rmtree(tmp)
+        raise SystemExit(f"stores are in different fit voxel sizes (um): {voxels}")
+    if voxels and len(voxels) == len(sources):  # carried so later tools keep the unit
+        manifest["source_attributes"] = dict(fit_voxel_um=next(iter(voxels.values())))
     manifest["fingerprint"] = sc.manifest_fingerprint(manifest)
     (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, out)
