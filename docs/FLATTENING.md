@@ -181,8 +181,11 @@ of mapping as a ring (`seam_vertex_copies` counts the seam). The seed is the glo
 A piece that bends around one axis has a second seed, its unrolled map (arc length of its
 median cross-section against the position along the axis, `initialization: unroll`): it
 is used when LSCM folds on more than 5% of the area, and for a second solve when the
-LSCM-seeded one ends outside the stretch gate. It folds on more faces than LSCM, so it is
-not the first choice. When neither is valid, the seed is the mean-value map of the piece
+LSCM-seeded one ends outside the stretch gate, or uses all its steps without converging
+and with its median edge more than 2% off scale or its p01 to p99 edge range wider than
+0.45 (`sheet_flatten.pieces[].scale_retry` names the map that was kept and the edge
+stretch of the first one; the LSCM map stays when the unrolled solve is no nearer to
+scale). It folds on more faces than LSCM, so it is not the first choice. When neither is valid, the seed is the mean-value map of the piece
 with its holes capped.
 `--flattening-scope charts` selects the chart route for the
 whole run; runs created before 2.0.0 keep their saved chart scope on resume.
