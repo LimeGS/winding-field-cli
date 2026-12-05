@@ -260,3 +260,28 @@ def test_download_retries_a_truncated_response(tmp_path, monkeypatch):
     ct.url = "https://example.invalid/ct"
     assert ct._download((0, 0, 0)) == body
     assert len(calls) == 2
+
+
+def test_chunk_keys_cover_all_eight_corner_chunks():
+    class CT:
+        shape = np.array([256, 256, 256])
+
+    # floor (127, 127, 10): corners straddle z and y, so four chunks hold them
+    keys = snap._chunk_keys(CT, np.array([[127.5, 127.5, 10.5]]))
+    assert set(keys) >= {(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)}
+
+
+def test_snapping_a_merged_store_keeps_every_shard(tmp_path):
+    cache = ct_cache(tmp_path / "ct")
+    a = store(tmp_path / "a", [np.float32([23, 43, 63, 83])])
+    b = store(tmp_path / "b", [np.float32([22, 42, 62, 82]), np.float32([24, 44, 64])])
+    spec_m = importlib.util.spec_from_file_location(
+        "merge_spiral_stores", TOOL.with_name("merge_spiral_stores.py")
+    )
+    merge = importlib.util.module_from_spec(spec_m)
+    spec_m.loader.exec_module(merge)
+    merged, out = tmp_path / "m", tmp_path / "out"
+    merge.main([str(a), str(b), "--output", str(merged)])
+    snap.main([str(merged), "--cache", str(cache), "--offline", "--output", str(out), "--phase"])
+    got = sc.load(out)
+    assert len(got["ray_origin_zyx"]) == 3 and got["crossing_offsets"].tolist() == [0, 4, 8, 11]
