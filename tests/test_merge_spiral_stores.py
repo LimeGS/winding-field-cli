@@ -85,3 +85,15 @@ def test_merge_refuses_a_tampered_source(tmp_path):
     with pytest.raises(SystemExit, match="checksum"):
         merge.main([str(a), str(b), "--output", str(tmp_path / "m")])
     assert not (tmp_path / "m").exists()
+
+
+def test_load_reads_every_shard_of_a_merged_store(tmp_path):
+    rays_a = [np.float32([1, 2, 3]), np.float32([4, 5, 6, 7])]
+    rays_b = [np.float32([8, 9, 10]), np.float32([11, 12, 13, 14, 15])]
+    a, b = store(tmp_path / "a", rays_a), store(tmp_path / "b", rays_b)
+    out = tmp_path / "m"
+    merge.main([str(a), str(b), "--output", str(out)])
+    got = sc.load(out)
+    assert len(got["ray_origin_zyx"]) == 4 and len(got["seed_winding"]) == 4
+    assert got["crossing_offsets"].tolist() == [0, 3, 7, 10, 15]
+    assert np.array_equal(got["crossing_t"], np.concatenate(rays_a + rays_b))
