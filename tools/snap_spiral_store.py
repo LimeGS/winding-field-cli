@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import itertools
 import json
 import multiprocessing
 import os
@@ -362,8 +363,8 @@ def _chunk_keys(ct, points):
     f = np.floor(points).astype(np.int64)
     grid = (ct.shape + CH - 1) // CH + 2  # one extra chunk on each side for points just outside
     lin = set()
-    for k in (f // CH, (f + 1) // CH):
-        k = np.clip(k + 1, 0, grid - 1)
+    for corner in itertools.product((0, 1), repeat=3):  # all 8: a point may straddle one axis
+        k = np.clip((f + corner) // CH + 1, 0, grid - 1)
         lin.update(np.unique((k[:, 0] * grid[1] + k[:, 1]) * grid[2] + k[:, 2]).tolist())
     keys = []
     for v in sorted(lin):

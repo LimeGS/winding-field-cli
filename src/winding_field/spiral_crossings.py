@@ -770,7 +770,16 @@ def load(path) -> dict:
             if list(value.shape) != desc["shape"] or value.dtype.str != desc["dtype"]:
                 raise ValueError(f"shape/dtype mismatch: {file}")
             out.setdefault(key, []).append(value)
-    arrays = {k: v[0] for k, v in out.items()}
+    # every shard, as villa's reader concatenates them: offsets are rebased per shard
+    arrays = {k: np.concatenate(v) for k, v in out.items() if k != "crossing_offsets"}
+    base = np.cumsum([0] + [len(t) for t in out["crossing_t"]])
+    arrays["crossing_offsets"] = np.concatenate(
+        [o[(1 if s else 0) :] + base[s] for s, o in enumerate(out["crossing_offsets"])]
+    )
+    if len(arrays["ray_origin_zyx"]) != int(manifest.get("num_rays", -1)) or len(
+        arrays["crossing_t"]
+    ) != int(manifest.get("num_crossings", -1)):
+        raise ValueError("manifest ray/crossing counts disagree with the arrays")
     offsets = arrays["crossing_offsets"]
     if len(offsets) != len(arrays["ray_origin_zyx"]) + 1 or offsets[-1] != len(
         arrays["crossing_t"]
