@@ -8,7 +8,8 @@ points where the normalized field ``W = value / sheet_step`` passes an integer, 
 crossings ``k`` apart on one ray state "these points are ``k`` windings apart". Only
 the trusted middle of each ray is kept: a ray ends at the first unsupported sample, at
 a retreat of W, at a skipped integer, or at a gap between crossings that departs from
-the ray's median gap. Nothing here asserts absolute winding numbers.
+the ray's median gap. An optional scroll mask in fit voxels is extra support, for fields
+that are defined beyond the papyrus. Nothing here asserts absolute winding numbers.
 """
 
 from __future__ import annotations
@@ -109,6 +110,28 @@ def _close_cached():
     while _OPEN:
         _, (field, _) = _OPEN.popitem()
         field.__exit__(None, None, None)
+    _MASKS.clear()
+
+
+_MASKS: dict = {}
+
+
+def _cached_mask(path):
+    """The scroll mask at ``path``, memory-mapped once per process and export."""
+    if path is None:
+        return None
+    if path not in _MASKS:
+        _MASKS[path] = np.load(path, mmap_mode="r", allow_pickle=False)
+    return _MASKS[path]
+
+
+def _in_mask(mask, voxels, fit_zyx):
+    """Whether the mask voxel that contains each fit-voxel point is nonzero; mask voxel
+    ``i`` covers fit voxels ``[i * voxels, (i + 1) * voxels)``, outside the array is False."""
+    index = np.floor(np.asarray(fit_zyx, float) / voxels)
+    inside = np.all((index >= 0) & (index < np.asarray(mask.shape)), axis=-1)
+    index = np.where(inside[..., None], index, 0).astype(np.int64)
+    return inside & (mask[index[..., 0], index[..., 1], index[..., 2]] != 0)
 
 
 def _in_bands(level, bands):
@@ -251,7 +274,7 @@ def _node_gradient(frame, w, valid, trusted, local):
     return keep, grad
 
 
-def _rays_in_block(frame, values, valid, crop_lo, seeds, settings, device=None):
+def _rays_in_block(frame, values, valid, crop_lo, seeds, settings, device=None, mask=None):
     """Crossings of every ray seeded at ``seeds`` (global ZYX nodes) in one crop."""
     from scipy import ndimage
 
@@ -283,6 +306,9 @@ def _rays_in_block(frame, values, valid, crop_lo, seeds, settings, device=None):
         wv, ok = _trilinear(w, valid, nodes)
     else:
         wv, ok = _trilinear_torch(w, valid, nodes, device)
+    if mask is not None:
+        # the scroll mask is support too: a ray ends where it leaves the papyrus
+        ok &= _in_mask(mask, settings["support_mask"]["voxels"], frame.um_to_fit(points_um))
     n_t = len(steps)
     tol = float(settings["retreat_tolerance"])
     level = np.floor(wv)
@@ -490,7 +516,7 @@ def _halo_nodes(frame, settings):
 
 
 def _process_block(job):
-    source, frame_args, settings, corner, seed_axes, part_path, device = job
+    source, frame_args, settings, corner, seed_axes, part_path, device, mask_path = job
     part_path = Path(part_path)
     if part_path.exists():
         return part_path.name
@@ -507,10 +533,14 @@ def _process_block(job):
     valid = valid & np.isfinite(values)
     # --w-range selects crossings after trimming (_rays_in_block), never the support
     seeds = seeds[valid[tuple(np.floor(seeds - lo).astype(np.int64).T)]]
+    mask = _cached_mask(mask_path)
+    if mask is not None:
+        seed_fit = frame.um_to_fit(frame.node_to_um(seeds))
+        seeds = seeds[_in_mask(mask, settings["support_mask"]["voxels"], seed_fit)]
     rays, seeded = (
         ([], 0)
         if not len(seeds)
-        else _rays_in_block(frame, values, valid, lo, seeds, settings, device)
+        else _rays_in_block(frame, values, valid, lo, seeds, settings, device, mask)
     )
     arrays = _pack(rays, np.float32 if settings.get("subnode_seeds") else np.int64)
     arrays["seeded"] = np.asarray(seeded, np.int64)
@@ -573,8 +603,31 @@ def export(
     """Write the crossing store to ``output``; resumable through ``output.partial``.
 
     ``device`` (a torch device such as "cuda") samples the field along the rays with torch; the
-    store is the same as without it, so it is not part of the request."""
+    store is the same as without it, so it is not part of the request.
+
+    ``support_mask`` (a ZYX .npy in fit voxels, nonzero inside the scroll, one mask voxel
+    ``support_mask_voxels`` fit voxels wide) is extra support for seeds and ray samples; the
+    request records its sha256, shape and voxel size, not its path."""
     settings = dict(DEFAULTS)
+    mask_path = options.pop("support_mask", None)
+    mask_voxels = options.pop("support_mask_voxels", None)
+    if mask_path is None:
+        if mask_voxels is not None:
+            raise ValueError("--support-mask-voxels needs --support-mask")
+    else:
+        mask_path = str(Path(mask_path).expanduser().resolve())
+        mask_voxels = 1.0 if mask_voxels is None else float(mask_voxels)
+        if not mask_voxels > 0:
+            raise ValueError("--support-mask-voxels must be positive")
+        mask_shape = np.load(mask_path, mmap_mode="r", allow_pickle=False).shape
+        if len(mask_shape) != 3:
+            raise ValueError("--support-mask must be a 3-D ZYX array")
+        # only stored when set, like step_um
+        settings["support_mask"] = dict(
+            sha256=_file_sha(Path(mask_path)),
+            shape=[int(n) for n in mask_shape],
+            voxels=mask_voxels,
+        )
     step_um = options.pop("step_um", None)
     if step_um is not None:
         if not float(step_um) > 0:
@@ -630,7 +683,16 @@ def export(
         request_path.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
     blocks = plan_blocks(frame, settings)
     jobs = [
-        (source, frame_args, settings, corner, axes, str(parts / f"{i:06d}.npz"), device)
+        (
+            source,
+            frame_args,
+            settings,
+            corner,
+            axes,
+            str(parts / f"{i:06d}.npz"),
+            device,
+            mask_path,
+        )
         for i, (corner, axes) in enumerate(blocks)
     ]
     if workers > 1 and len(jobs) > 1:
@@ -646,7 +708,8 @@ def export(
     seeded = 0
     base = 0
     offsets = [np.zeros(1, np.int64)]
-    for _, _, _, _, _, path, _ in jobs:
+    for job in jobs:
+        path = job[5]
         with np.load(path) as part:
             seeded += int(part["seeded"])
             for key in part.files:
