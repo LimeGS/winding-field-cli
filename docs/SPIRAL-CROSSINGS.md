@@ -47,6 +47,21 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
    counts more levels than there are sheets. On PHercParis4 CT shows this in tight coarse-field
    rays (gap ~90 µm vs ~180 µm pitch), and their adjacent errors are almost all +1.
 
+A field can be defined beyond the papyrus: a coarse field whose valid mask fills the whole
+volume, or a fine field read with its stored instead of its observed support. There W is
+extrapolation, often decreasing outward, and rays that run into it give crossings where no
+sheet is. `--support-mask FILE.npy` adds a scroll mask as extra support: a ZYX array in the
+spiral fit frame, nonzero inside the scroll. A seed or a ray sample is supported only if the
+field supports it and the mask voxel that contains it is nonzero (outside the array counts as
+outside), so rays end at the papyrus border as `support`, and `--edge-trim`, the gap check and
+`--min-crossings` act on the part inside, as at a field border. `--edge-margin` still counts
+field nodes only. `--support-mask-voxels S` (default 1) is the edge of one mask voxel in fit
+voxels: mask voxel `(i, j, k)` covers fit voxels `[i*S, (i+1)*S)` per axis, with the mask origin
+at fit voxel 0. Build the mask from the scan's masked CT at a coarse level (`> 0`, saved with
+`np.save`); for a fit in level-2 voxels and a level-5 mask, `S` is 8. The manifest records the
+mask's sha256, shape and voxel size under `settings.support_mask`; without the flag nothing is
+recorded and the store is the same as before.
+
 `seed_winding` is `round(W)` at the seed. The spiral uses level differences only and
 orients rays that run toward the umbilicus itself.
 

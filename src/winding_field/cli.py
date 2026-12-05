@@ -842,6 +842,17 @@ def main(argv=None):
     )
     p.add_argument("--block-nodes", type=int, help="seed block edge in field nodes (48)")
     p.add_argument(
+        "--support-mask",
+        metavar="FILE.npy",
+        help="ZYX scroll mask in the fit frame, nonzero = papyrus; rays end where they leave it",
+    )
+    p.add_argument(
+        "--support-mask-voxels",
+        type=float,
+        metavar="S",
+        help="edge of one --support-mask voxel in fit voxels (1); mask origin is fit voxel 0",
+    )
+    p.add_argument(
         "--z-range", type=float, nargs=2, metavar=("Z0", "Z1"), help="half-open, fit voxels"
     )
     p.add_argument(
@@ -1305,6 +1316,8 @@ def main(argv=None):
                         "step_um",
                         "min_gap_um",
                         "subnode_seeds",
+                        "support_mask",
+                        "support_mask_voxels",
                         "retreat_tolerance",
                         "edge_margin",
                         "block_nodes",

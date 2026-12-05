@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 
 import numpy as np
 import pytest
@@ -60,6 +61,23 @@ def crossing_points(store):
     offsets, t = store["crossing_offsets"], store["crossing_t"]
     ray = np.repeat(np.arange(len(origin)), np.diff(offsets))
     return origin[ray] + t[:, None] * step[ray], ray
+
+
+def scroll_mask(tmp_path, array, name="scroll.npy"):
+    path = tmp_path / name
+    np.save(path, array)
+    return str(path)
+
+
+def sidecar(tmp_path, name, key):
+    return np.load(tmp_path / name / "confidence" / f"{key}.npy")
+
+
+def by_seed(tmp_path, name, store):
+    """Seed node -> (ray index, crossing count); one ray per seed without --w-range."""
+    counts = np.diff(store["crossing_offsets"])
+    seeds = sidecar(tmp_path, name, "seed_node_zyx")
+    return {tuple(s): (i, int(counts[i])) for i, s in enumerate(seeds.tolist())}
 
 
 def test_cylinders_cross_at_integer_radii(tmp_path):
@@ -303,3 +321,137 @@ def test_torch_device_writes_the_same_store(tmp_path):
     assert a["manifest"]["fingerprint"] == b["manifest"]["fingerprint"]
     for key in ("crossing_t", "crossing_offsets", "crossing_level", "ray_origin_zyx"):
         assert np.array_equal(a[key], b[key])
+
+
+def test_support_mask_ends_rays_at_the_scroll_border(tmp_path):
+    values = cylinders()
+    opts = dict(max_ray_um=800, edge_trim=0)
+    _, free = run(tmp_path, values, name="free", **opts)
+    # fit voxels are 5 um: the field spans 47 x 127 x 127 of them; papyrus where x < 105
+    border = 105
+    inside = np.zeros((48, 128, 128), np.uint8)
+    inside[:, :, :border] = 1
+    mask = scroll_mask(tmp_path, inside)
+    _, cut = run(tmp_path, values, name="cut", support_mask=mask, **opts)
+    free_points, free_ray = crossing_points(free)
+    cut_points, _ = crossing_points(cut)
+    assert (free_points[:, 2] >= border).any()
+    assert cut_points.size and np.all(inside[tuple(np.floor(cut_points).astype(int).T)] != 0)
+    # a ray that crossed the border is shorter or gone, and ends there for lack of support
+    beyond = np.bincount(free_ray, free_points[:, 2] >= border, minlength=len(free["seed_winding"]))
+    before, after = by_seed(tmp_path, "free", free), by_seed(tmp_path, "cut", cut)
+    reasons = sidecar(tmp_path, "cut", "cut_reason")
+    assert set(after) <= set(before)
+    shortened = 0
+    for seed, (i, n) in before.items():
+        j, m = after.get(seed, (None, 0))
+        if not beyond[i]:
+            assert m == n
+            continue
+        assert m < n
+        if j is not None:
+            shortened += 1
+            # rays point outward, so the border is on the high side
+            assert reasons[j, 1] == sc.CUT["support"]
+    assert shortened and len(after) < len(before)
+    recorded = cut["manifest"]["source_attributes"]["settings"]["support_mask"]
+    assert recorded == dict(
+        sha256=hashlib.sha256((tmp_path / "scroll.npy").read_bytes()).hexdigest(),
+        shape=[48, 128, 128],
+        voxels=1.0,
+    )
+    assert "scroll.npy" not in json.dumps(cut["manifest"])
+
+
+def test_full_support_mask_changes_nothing_and_no_mask_is_not_recorded(tmp_path):
+    values = cylinders()
+    _, free = run(tmp_path, values, name="free")
+    full = scroll_mask(tmp_path, np.ones((48, 128, 128), bool))
+    _, same = run(tmp_path, values, name="full", support_mask=full)
+    assert free["crossing_t"].size
+    assert free["manifest"]["shards"] == same["manifest"]["shards"]  # array checksums
+    for key in ("ray_confidence", "cut_reason", "seed_node_zyx", "median_gap_um"):
+        assert np.array_equal(sidecar(tmp_path, "free", key), sidecar(tmp_path, "full", key))
+    assert free["manifest"]["fingerprint"] != same["manifest"]["fingerprint"]
+    # without a mask nothing about it enters the request, so earlier fingerprints stand
+    assert "support_mask" not in free["manifest"]["source_attributes"]["settings"]
+    with pytest.raises(ValueError, match="needs --support-mask"):
+        run(tmp_path, values, name="bad", support_mask_voxels=2)
+    with pytest.raises(ValueError, match="3-D"):
+        flat = scroll_mask(tmp_path, np.ones((8, 8), bool), "flat.npy")
+        run(tmp_path, values, name="flat", support_mask=flat)
+
+
+def test_support_mask_voxels_and_fit_origin_place_the_mask(tmp_path):
+    values = cylinders()
+    origin = (-30.0, -25.0, -35.0)  # micrometre XYZ of fit voxel 0
+    opts = dict(fit_origin_um=origin, edge_trim=0)
+    _, free = run(tmp_path, values, name="free", **opts)
+    # mask voxels are 4 fit voxels = 20 um; papyrus in x mask voxels 0..19, x < 370 um
+    inside = np.zeros((14, 33, 34), bool)
+    inside[:, :, :20] = True
+    border_um = origin[0] + 20 * 4 * 5.0
+    mask = scroll_mask(tmp_path, inside)
+    _, cut = run(tmp_path, values, name="cut", support_mask=mask, support_mask_voxels=4, **opts)
+    x_um = lambda store: crossing_points(store)[0][:, 2] * 5.0 + origin[0]  # noqa: E731
+    assert (x_um(free) > border_um + SHEET).any()
+    assert x_um(cut).size and x_um(cut).max() < border_um
+    # rays reach the last sheet inside the border
+    assert x_um(cut).max() > border_um - SHEET
+    left = x_um(free) < border_um - SHEET
+    assert np.isin(x_um(free)[left], x_um(cut)).all()
+    # outside the mask array is outside the scroll
+    short = scroll_mask(tmp_path, np.ones((14, 33, 20), bool), "short.npy")
+    _, cut2 = run(tmp_path, values, name="cut2", support_mask=short, support_mask_voxels=4, **opts)
+    for key in ("ray_origin_zyx", "crossing_t", "crossing_level"):
+        assert np.array_equal(cut[key], cut2[key])
+
+
+def test_support_mask_parallel_workers_match_serial(tmp_path):
+    values = cylinders()
+    z, y, x = np.indices((48, 128, 128))
+    mask = scroll_mask(tmp_path, np.hypot(y - 63, x - 63) < 50)
+    _, a = run(tmp_path, values, name="serial", support_mask=mask)
+    _, b = run(tmp_path, values, name="parallel", support_mask=mask, workers=2)
+    assert a["crossing_t"].size
+    assert a["manifest"]["fingerprint"] == b["manifest"]["fingerprint"]
+    for key in ("ray_origin_zyx", "crossing_t", "crossing_level", "seed_winding"):
+        assert np.array_equal(a[key], b[key])
+
+
+def test_support_mask_replaced_at_the_same_path_is_read_again(tmp_path):
+    values = cylinders()
+    opts = dict(support_mask_voxels=4, edge_trim=0)
+    wide = np.zeros((14, 33, 34), bool)
+    wide[:, :, :26] = True
+    narrow = np.zeros((14, 33, 20), bool)
+    narrow[:, :, :14] = True
+    mask = scroll_mask(tmp_path, wide)
+    _, first = run(tmp_path, values, name="first", support_mask=mask, **opts)
+    os.replace(scroll_mask(tmp_path, narrow, "next.npy"), mask)
+    _, second = run(tmp_path, values, name="second", support_mask=mask, **opts)
+    fresh = scroll_mask(tmp_path, narrow, "fresh.npy")
+    _, expected = run(tmp_path, values, name="expected", support_mask=fresh, **opts)
+    assert len(expected["crossing_t"]) < len(first["crossing_t"])
+    assert second["manifest"]["fingerprint"] == expected["manifest"]["fingerprint"]
+    for key in ("ray_origin_zyx", "crossing_t", "crossing_level"):
+        assert np.array_equal(second[key], expected[key])
+
+
+def test_support_mask_with_a_hole_ends_rays_on_both_sides(tmp_path):
+    values = cylinders()
+    opts = dict(max_ray_um=800, edge_trim=0)
+    result, free = run(tmp_path, values, name="free", **opts)
+    z, y, x = np.indices((48, 128, 128))
+    r = np.hypot(y - 63, x - 63)  # fit voxels from the scroll axis
+    ring = (r > 12) & (r < 62)
+    masked, cut = run(
+        tmp_path, values, name="cut", support_mask=scroll_mask(tmp_path, ring), **opts
+    )
+    points, _ = crossing_points(cut)
+    free_r = np.hypot(*(crossing_points(free)[0][:, 1:] - 63).T)
+    assert (free_r < 12).any() and (free_r > 62).any()
+    assert points.size and np.all(ring[tuple(np.floor(points).astype(int).T)])
+    assert np.all(sidecar(tmp_path, "cut", "cut_reason") == sc.CUT["support"])
+    # seeds outside the mask are not walked
+    assert 0 < masked["seeds_considered"] < result["seeds_considered"]
