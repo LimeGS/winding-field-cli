@@ -96,6 +96,16 @@ the same float64 operations, so the store is byte-identical to the numpy run; on
 changes. Both paths now sample many rays per call, which alone made the snap step about 4x faster
 on CPU.
 
+Rays point toward W + 1, which is outward only where W grows away from the umbilicus. villa's
+reader flips a ray when the fit has an umbilicus and the ray's radius falls by more than half its
+crossing span; rays that run inward more obliquely keep the wrong sign, and a held-out scorer
+that does not know the umbilicus sees every inward ray reversed. `tools/orient_spiral_store.py
+STORE --umbilicus umbilicus.json --output OUT` reverses every inward ray onto the same crossing
+points (step, t and levels negated), so the store no longer depends on that flip;
+`--drop-ambiguous 0.5` also drops rays that run along the sheets' tangent. Run it after the snap.
+On the full PHercParis4 store 13.6% of the rays run inward (2.0% by less than villa's threshold);
+on the PHerc0175A store 11.9% (5.3%), mostly where that field is folded in its outer wraps.
+
 Long snaps with `--no-cache --workers N` should pass `--checkpoint DIR`: each finished spatial
 block is written there, and a rerun with the same store and options skips those blocks, so a
 stopped or restarted run (to change `--workers` or free memory) resumes instead of starting over.
