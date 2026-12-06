@@ -96,6 +96,23 @@ with RangeReader("joined") as reader:
 - A missing/nonfinite source cell anywhere on a ray makes uniqueness
   `unsupported`, even if another supported portion contains one root. This
   conservative rule avoids claiming uniqueness through a masked gap.
+- Optional recipe key `ray_support` (`--ray-support`) chooses that rule. `"all"`
+  is the default and is the rule above; it is not written to the recipe, so an
+  absent key and `"all"` give the same recipe. (Ranges extracted by an earlier
+  version still do not resume or join: the implementation file hashes above
+  changed.) `"root"` is for a scroll or observed-support mask, where every ray
+  from the umbilicus leaves the papyrus (empty core, air outside): unsupported
+  segments are skipped, no root is taken from them, and the state is decided
+  among the roots in supported cells. A ray with no supported segment stays
+  `unsupported`. Under `"root"`, `unique` means unique among supported cells;
+  it is **not** a claim about the field inside masked gaps. A root on the edge
+  of a skipped segment is `degenerate`: from the supported side alone a
+  crossing cannot be told from a touch, so a sheet that passes exactly through
+  a sample on the mask edge loses that node. `"root"` is part of the recipe
+  identity, records
+  `policy.support = "root-cell-corners"`, and adds a `gaps` column to
+  `range_nodes` with the number of unsupported segments each ray crossed.
+  Ranges with different `ray_support` do not join.
 - Node states: `unique`, `no_root`, `multiple`, `degenerate`, `unsupported`,
   `center_unsupported`. All finite radial candidates remain in the audit.
 - Cells with four unique nodes use `(00,10,11)` and `(00,11,01)` in increasing
