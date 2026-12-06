@@ -197,13 +197,18 @@ class GlobalPairs:
 
     ``cache_bytes`` bounds retained templates (default none: a two-level sweep visits every
     block twice in two separate passes, so only a cache holding all blocks would hit).
+
+    ``long=(root, weight)`` (experimental) appends the long same-fibre pairs of a
+    ``long_pairs`` catalog after the short ones, with their own weight per row. A long pair
+    reaches a block through either endpoint; the core keeps the rows with a stencil node in
+    the crop and reads the far endpoint as an exterior value.
     """
 
     # Fibre pairs constrain differences only: they never fix the constant offset of the field,
     # so the core need not probe the provider over the whole grid for an absolute gauge.
     anchors_constant = False
 
-    def __init__(self, root, geometry, shape, weight, *, cache_bytes=0):
+    def __init__(self, root, geometry, shape, weight, *, cache_bytes=0, long=None):
         root = Path(root)
         manifest = json.loads((root / "PAIRS.json").read_bytes())
         self.identity = manifest["identity"]
@@ -230,6 +235,17 @@ class GlobalPairs:
             if len(arrays["local"]) != shard["count"]:
                 raise ValueError(f"global pair shard {shard['name']} is incomplete")
             self._shards.append(arrays)
+        self._long = None
+        self._long_spec = None
+        if long is not None:
+            from .long_pairs import LongPairs
+
+            self._long_spec = (str(long[0]), float(long[1]))
+            self._long = LongPairs(long[0], geometry, shape)
+            self.count += self._long.count
+            self.digest = hashlib.sha256(
+                json.dumps([self.digest, self._long.digest, self._long_spec[1]]).encode()
+            ).hexdigest()
 
     def __len__(self):
         return self.count
@@ -267,6 +283,14 @@ class GlobalPairs:
         from constraint_templates import StencilConstraints
 
         pairs = self.candidates(lo, hi)
+        weight = self.weight
+        if self._long is not None:
+            # Rows: [short in catalog order; long in canonical order], one weight per row.
+            far = self._long.read(self._long.candidates(lo, hi))
+            weight = np.r_[
+                np.full(len(pairs), float(self.weight)), np.full(len(far), self._long_spec[1])
+            ]
+            pairs = np.concatenate([pairs, far])
         if not len(pairs):
             return None
         rows = StencilConstraints.pairs(
@@ -275,7 +299,7 @@ class GlobalPairs:
             self.origin,
             self.spacing,
             tuple(map(int, self.shape)),
-            weight=self.weight,
+            weight=weight,
         )
         return rows.prepare(lo, hi)
 
@@ -296,7 +320,8 @@ class GlobalPairs:
             workers,
             mp_context=context,
             initializer=_open_worker,
-            initargs=(str(self.root), self.geometry, list(map(int, self.shape)), self.weight),
+            initargs=(str(self.root), self.geometry, list(map(int, self.shape)), self.weight)
+            + (() if self._long_spec is None else (self._long_spec,)),
         )
 
     def prepare(self, lo, hi, read_nodes=None):
@@ -354,9 +379,9 @@ class GlobalPairs:
 _WORKER = None
 
 
-def _open_worker(root, geometry, shape, weight):
+def _open_worker(root, geometry, shape, weight, long=None):
     global _WORKER
-    _WORKER = GlobalPairs(root, geometry, shape, weight)
+    _WORKER = GlobalPairs(root, geometry, shape, weight, long=long)
 
 
 def _build_worker(key):

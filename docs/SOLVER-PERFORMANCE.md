@@ -78,7 +78,9 @@ the receipt says so). They are resolved when the run is created and saved with i
 PHerc0175A 384 box (RTX 5090, one field of 27 blocks) this configuration reached the
 one-block solution in about 5 sweeps, and a steady sweep took 51 s against 137 s with AMG
 local solves and the eager loop. `--field-scope supported` cannot be combined with a
-coarse factor and is refused at validation.
+coarse factor and is refused at validation. `--fibre-long-lags-um` (experimental long
+same-fibre pairs, see [FIELD-CONVERGENCE.md](FIELD-CONVERGENCE.md)) needs the global pair
+scope and is refused with block-sampled pairs.
 
 **Experimental, with a coarse factor:** `--field-colours 8` solves each sweep in eight
 colour batches (2 x 2 x 2 by chunk parity). Blocks of one colour do not share crops, so

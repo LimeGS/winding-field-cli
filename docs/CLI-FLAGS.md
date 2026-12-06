@@ -97,6 +97,15 @@ The corresponding family tests must compare maximal file and flag requests.
 provided value must equal the saved setting; omission reuses it. See
 [automatic convergence](FIELD-CONVERGENCE.md) for units, defaults and limits.
 
+`run`/`plan` settings `fibre_long_lags_um` (flag `--fibre-long-lags-um L...`: a nonempty,
+strictly increasing list of positive finite arclength lags in µm; a flag list replaces the
+file list) and `fibre_long_weight` (`--fibre-long-weight W`: positive finite, default the
+resolved `fibre_weight`) are experimental and absent by default: omission leaves the
+request, `RUN.json` and every identity unchanged, and `null` in a file means off. They are part of the run identity
+(`resume --set` refuses them; `--reuse-from` may change them) and are not `field-converge`
+overrides. Validation refuses them with block pair scope, `field_scope supported` and
+`bounded_preparation` before any stage runs.
+
 | Settings object | Accepted leaves to cover | Mapping/type contract |
 |---|---|---|
 | Prepared field geometry | `frame`, `voxel_um`, `grid.origin_xyz`, `grid.spacing_xyz`, `grid.shape_zyx`, `sheet_step`, `calibration` | Field strings/scales, XYZ numeric triples, integer ZYX triple; distinct from CT selected level |
