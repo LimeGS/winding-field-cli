@@ -70,7 +70,7 @@ The corresponding family tests must compare maximal file and flag requests.
 | `prepared mesh/surfaces` | `surface_workflow.load_surface_config` | Field or mesh descriptor; field geometry; raw levels; extraction execution; render settings; parallel levels; resume |
 | `prepared render` | `surface_workflow._render_settings` | Mesh path, output, dimensions, views, triangle batch, levels, reserve |
 | `export-sheets` | `flattening.original_pipeline.settings`, `flattening.patches.settings`, `flattening.matrix.settings` | Run/field/mesh exclusivity, levels, CT and selected level, output frame, mode-specific pitch, budgets, cache/workers, backend/native settings, centerline/reference controls, TIFF and resume |
-| `extract-range` | `range_surface._recipe`, `_bounds` | Field+geometry, repeated umbilicus points, handedness, W/theta reference, samples per W, maximum edge, exact decimal W bounds |
+| `extract-range` | `range_surface._recipe`, `_bounds` | Field+geometry, repeated umbilicus points, handedness, W/theta reference, samples per W, maximum edge, ray support, exact decimal W bounds |
 | `join-ranges` | `range_surface` | Actual input range artifacts and output; no extra settings recipe |
 | `export-uvw` | `uvw_pipeline`, field descriptors | Field+geometry, reference-sheet data, levels, CT/calibration/selected level, canvas, workers, cache, output and resume |
 | `tifxyz`, `verify-tifxyz` | `tifxyz_contract.validate_request`, `config.tifxyz_settings` | Full direct request or saved output; verification remains read-only |
@@ -223,7 +223,8 @@ while output-frame flags may override its original-mapping defaults.
 
 `extract-range` accepts optional native `--config` plus field/geometry flags,
 repeated `--umbilicus-point X Y Z`, `--handedness -1|1`, `--w-ref`,
-`--theta-ref`, `--samples-per-w`, `--max-edge-world NUMBER|auto`.
+`--theta-ref`, `--samples-per-w`, `--max-edge-world NUMBER|auto`,
+`--ray-support all|root` (see [RANGES](RANGES.md#determinism-and-supported-domain)).
 `--w-range A B` preserves exact decimal text on the established W lattice;
 it is not the scalar mesh `--levels` option. `join-ranges` still takes actual
 range artifacts, not a recipe.

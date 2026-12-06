@@ -740,3 +740,165 @@ def test_batched_coefficients_bit_exact_across_batch_boundaries(tmp_path, target
             ]
 
         assert bits(actual) == bits(expected)
+
+
+def ring_mask():
+    # A scroll-like support: no core at the umbilicus and nothing outside a ring.
+    z, y, x = np.indices((3, 9, 9))
+    distance = np.maximum(np.abs(x - 4), np.abs(y - 4))
+    return (distance >= 1) & (distance <= 3)
+
+
+def unkeyed(path):
+    # Node records without the recipe-bound key and without the "root" gaps column.
+    return [row[:2] + row[3:8] for row in canonical(path)["nodes"]]
+
+
+def test_ray_support_default_keeps_recipe_identity_schema_and_states(tmp_path):
+    from winding_field.surface_sources import FieldSource
+
+    m = api()
+    r = recipe(tmp_path, mask=ring_mask())
+    with FieldSource(r["field"], r["geometry"]) as source:
+        normalized = m._recipe(r, source)
+        assert normalized == m._recipe(dict(r, ray_support="all"), source)
+    assert "ray_support" not in normalized
+    assert normalized["numeric_contract"]["policy"] == m.POLICY
+    assert m.POLICY["support"] == "all-traversed-cell-corners"
+    absent = m.extract_range(r, [-61, -60], tmp_path / "absent")
+    explicit = m.extract_range(dict(r, ray_support="all"), [-61, -60], tmp_path / "explicit")
+    assert absent == explicit and absent["node_states"] == {"unsupported": 27}
+    assert canonical(tmp_path / "absent") == canonical(tmp_path / "explicit")
+    assert all(len(row) == 8 for row in canonical(tmp_path / "absent")["nodes"])
+    assert m.join_ranges([tmp_path / "absent", tmp_path / "explicit"], tmp_path / "joined")
+
+
+def test_ray_support_root_extracts_inside_scroll_mask_and_audits_gaps(tmp_path):
+    m = api()
+    m.extract_range(recipe(tmp_path), [-61, -60], tmp_path / "plain")
+    r = recipe(tmp_path, mask=ring_mask())
+    result = m.extract_range(r, [-61, -60], tmp_path / "all")
+    assert result["status"] == "EMPTY" and result["node_states"] == {"unsupported": 27}
+    r["ray_support"] = "root"
+    result = m.extract_range(r, [-61, -60], tmp_path / "root", block_ticks=2)
+    # W=-60 along +X meets the sheet exactly on the ring's outermost samples (tick -480):
+    # a root on a mask edge is rejected, every other node is on the sheet inside the ring.
+    assert result["status"] == "RANGE_READY"
+    assert result["node_states"] == {"unique": 24, "degenerate": 3}
+    assert result["recipe"]["ray_support"] == "root"
+    assert result["recipe"]["numeric_contract"]["policy"]["support"] == "root-cell-corners"
+    # Same roots and XYZ as the unmasked field; every ray still records its masked gaps.
+    assert unkeyed(tmp_path / "root") == [
+        row if row[0] != -480 else (*row[:2], "degenerate", row[3], None, None, None)
+        for row in unkeyed(tmp_path / "plain")
+    ]
+    assert all(row[8] >= 2 for row in canonical(tmp_path / "root")["nodes"])
+    assert m.extract_range(r, [-61, -60], tmp_path / "root", resume=True) == result
+    with pytest.raises(ValueError):
+        m.extract_range(dict(r, ray_support="all"), [-61, -60], tmp_path / "root", resume=True)
+
+
+def line_ray(tmp_path, values, masked, policy, cached):
+    # One ray along +X from x=0 through a field that varies only in X; tick -480 is W=-60.
+    from winding_field.surface_sources import FieldSource
+
+    m = api()
+    r = recipe(tmp_path)
+    r["geometry"].update(
+        origin_xyz=[0, 0, 0], spacing_xyz=[1, 1, 1], shape_zyx=[2, 2, 6], sheet_step=1.0
+    )
+    r["umbilicus"] = [[0, 0.5, 0], [0, 0.5, 1]]
+    path = Path(r["field"]["path"])
+    np.save(path, np.broadcast_to(np.array(values, float), (2, 2, 6)))
+    r["field"]["sha256"] = file_sha(path)
+    mask = np.ones((2, 2, 6), bool)
+    mask[:, :, masked] = False
+    path = tmp_path / "mask.npy"
+    np.save(path, mask)
+    r["field"]["mask"] = dict(path=str(path), sha256=file_sha(path))
+    with FieldSource(r["field"], r["geometry"]) as source:
+        normalized = m._recipe(dict(r, ray_support=policy), source)
+        cache = m._PlaneCache(source, 1 << 20) if cached else None
+        actual = m._ray(source, normalized, -480, 0, cache)
+        assert actual[:3] == m._node(source, normalized, -480, 0, cache)
+    return actual
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_ray_support_root_ignores_masked_roots_but_not_supported_ones(tmp_path, cached):
+    # W=-60 along +X: genuine root at 0.5 and a second root at 2.5.
+    values = [-61, -59, -59, -61, -61, -61]
+    for masked, want, roots, gaps in [
+        ([3], "unique", [0.5], 2),  # second root lies in a masked cell
+        ([5], "multiple", [0.5, 2.5], 1),  # second root lies in a supported cell
+        (range(6), "unsupported", [], 5),  # no supported segment on the ray
+    ]:
+        for policy in ("all", "root"):
+            actual = line_ray(tmp_path, values, masked, policy, cached)
+            if policy == "all":
+                assert actual[0] == "unsupported" and actual[2] is None and actual[3] == gaps
+            else:
+                assert actual == (want, roots, (0.5, 0.5, 0.0) if want == "unique" else None, gaps)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(
+    "values,masked,want,gaps",
+    [
+        ([-61, -60, -61, -62, -63, -64], [2], "degenerate", 2),  # touch, gap after the root
+        ([-59, -60, -59, -58, -57, -56], [0], "degenerate", 1),  # touch, gap before the root
+        ([-61, -60, -59, -58, -57, -56], [2], "degenerate", 2),  # crossing, but half is masked
+        ([-61, -60, -59, -58, -57, -56], [3], "unique", 2),  # both neighbours supported
+    ],
+)
+def test_ray_support_root_rejects_root_on_mask_edge(tmp_path, cached, values, masked, want, gaps):
+    # The field reaches W=-60 exactly at x=1. With a skipped cell on one side the supported
+    # side alone cannot tell a crossing from a touch, so tangent="reject" applies.
+    xyz = (1.0, 0.5, 0.0) if want == "unique" else None
+    assert line_ray(tmp_path, values, masked, "root", cached) == (want, [1.0], xyz, gaps)
+
+
+@pytest.mark.parametrize("value", ["none", "ROOT", "", 1, True, None, ["root"]])
+def test_reject_invalid_ray_support_before_output(tmp_path, value):
+    r = recipe(tmp_path)
+    r["ray_support"] = value
+    with pytest.raises(ValueError, match="ray_support"):
+        api().extract_range(r, [-61, -60], tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_join_keeps_root_gaps_and_refuses_mixed_ray_support(tmp_path):
+    m = api()
+    r = recipe(tmp_path, mask=ring_mask())
+    m.extract_range(r, [-60.5, -60], tmp_path / "all")
+    r["ray_support"] = "root"
+    m.extract_range(r, [-61, -60], tmp_path / "direct")
+    m.extract_range(r, [-61, -60.5], tmp_path / "a")
+    m.extract_range(r, [-60.5, -60], tmp_path / "b")
+    result = m.join_ranges([tmp_path / "b", tmp_path / "a"], tmp_path / "joined")
+    assert result["faces"] > 0 and result["recipe"]["ray_support"] == "root"
+    assert canonical(tmp_path / "direct") == canonical(tmp_path / "joined")
+    with pytest.raises(ValueError, match="recipe"):
+        m.join_ranges([tmp_path / "a", tmp_path / "all"], tmp_path / "mixed")
+    assert not (tmp_path / "mixed").exists()
+
+
+def test_cli_ray_support_flag_matches_recipe_key(tmp_path):
+    from winding_field.cli import main
+
+    r = recipe(tmp_path, mask=ring_mask())
+    config = tmp_path / "recipe.json"
+    config.write_text(json.dumps(r))
+    keyed = tmp_path / "keyed.json"
+    keyed.write_text(json.dumps(dict(r, ray_support="root")))
+    for name, source, flags in [
+        ("default", config, []),
+        ("all", config, ["--ray-support", "all"]),
+        ("flag", config, ["--ray-support", "root"]),
+        ("key", keyed, []),
+    ]:
+        command = ["extract-range", "--config", str(source), "--w-range", "-61", "-60"]
+        assert main([*command, "--output", str(tmp_path / name), *flags]) == 0
+    assert canonical(tmp_path / "default") == canonical(tmp_path / "all")
+    assert canonical(tmp_path / "flag") == canonical(tmp_path / "key")
+    assert canonical(tmp_path / "flag")["faces"] and not canonical(tmp_path / "all")["faces"]

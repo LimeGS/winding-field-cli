@@ -779,6 +779,12 @@ def main(argv=None):
     group.add_argument("--theta-ref", type=float)
     group.add_argument("--samples-per-w", type=int)
     group.add_argument("--max-edge-world", type=auto_float)
+    group.add_argument(
+        "--ray-support",
+        choices=("all", "root"),
+        help="all (default): any unsupported cell on the ray rejects the node; "
+        "root: unsupported cells are skipped, for a scroll mask",
+    )
     p.add_argument(
         "--w-range",
         nargs=2,

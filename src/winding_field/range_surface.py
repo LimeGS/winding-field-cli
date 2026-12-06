@@ -52,6 +52,7 @@ def _recipe(request, source):
         "theta_ref",
         "samples_per_w",
         "max_edge_world",
+        "ray_support",
     }
     if not isinstance(request, dict) or set(request) - allowed:
         raise ValueError("unknown range recipe fields")
@@ -76,6 +77,9 @@ def _recipe(request, source):
         type(edge) not in (int, float) or not math.isfinite(edge) or edge <= 0
     ):
         raise ValueError("max_edge_world must be finite and positive")
+    ray_support = request.get("ray_support", "all")
+    if ray_support not in ("all", "root"):
+        raise ValueError("ray_support must be 'all' or 'root'")
     field = dict(request["field"])
     field.pop("path", None)
     if "mask" in field:
@@ -106,6 +110,10 @@ def _recipe(request, source):
     )
     if field.get("kind") == "zarr-v2":
         result["numeric_contract"]["remote_source_identity"] = source.identity
+    if ray_support != "all":
+        # Only a non-default policy enters the identity; "all" recipes are unchanged.
+        result["ray_support"] = ray_support
+        result["numeric_contract"]["policy"] = dict(POLICY, support="root-cell-corners")
     return result
 
 
@@ -244,23 +252,24 @@ def _coefficients(source, plane, p, v, shape, cuts, target, iz):
         yield from zip(lo, hi, support, a, b, c)
 
 
-def _node(source, recipe, tick, iz, cache=None):
+def _ray(source, recipe, tick, iz, cache=None):
+    """State, roots, XYZ and the number of unsupported segments the ray crossed."""
     z = float(source.origin[2] + iz * source.spacing[2])
     cp = np.asarray(recipe["umbilicus"])
     if z < cp[0, 2] or z > cp[-1, 2]:
-        return "center_unsupported", [], None
+        return "center_unsupported", [], None, 0
     center = np.array([np.interp(z, cp[:, 2], cp[:, i]) for i in range(2)])
     p = (center - source.origin[:2]) / source.spacing[:2]
     shape = np.array(source.shape[:0:-1]) - 1
     if np.any(p < 0) or np.any(p > shape):
-        return "center_unsupported", [], None
+        return "center_unsupported", [], None, 0
     direction = _direction(tick, recipe)
     v = direction / source.spacing[:2]
     far = min(
         (float((n - q) / d) if d > 0 else float(-q / d)) for q, d, n in zip(p, v, shape) if d != 0
     )
     if far <= 0:
-        return "no_root", [], None
+        return "no_root", [], None, 0
     cuts = [0.0, far]
     for q, d, n in zip(p, v, shape):
         if d:
@@ -268,20 +277,27 @@ def _node(source, recipe, tick, iz, cache=None):
     cuts = sorted(set(cuts))
     roots = []
     degenerate = False
-    unsupported = False
+    gaps = 0
+    supported = False
+    after_gap = False
     last_slope = None
     target = (tick / recipe["samples_per_w"]) * source.sheet_step
     tolerance = recipe["numeric_contract"]["policy"]["root_relative_tolerance"] * max(1.0, far)
     plane = cache.get(iz) if cache is not None else None
     for lo, hi, support, a, b, c in _coefficients(source, plane, p, v, shape, cuts, target, iz):
         if not support:
-            unsupported = True
+            gaps += 1
+            # A root on the edge of a skipped segment cannot be told from a touch.
+            degenerate |= bool(roots) and lo - roots[-1] <= tolerance
+            after_gap = True
             continue
+        supported = True
         candidates, bad = quadratic_roots(a, b, c)
         degenerate |= bad
         for u in candidates:
             radius = lo + u * (hi - lo)
             slope = 2 * a * u + b
+            degenerate |= after_gap and radius - lo <= tolerance
             if roots and abs(radius - roots[-1]) <= tolerance:
                 # Proximity cannot prove equality: two roots can straddle a
                 # cell boundary. Only the exact shared endpoint is deduplicated.
@@ -293,9 +309,11 @@ def _node(source, recipe, tick, iz, cache=None):
                 degenerate = True
             roots.append(radius)
             last_slope = slope
+        after_gap = False
+    # "root" skips unsupported segments; "all" lets any of them reject the node.
     state = (
         "unsupported"
-        if unsupported
+        if gaps and (not supported or "ray_support" not in recipe)
         else "degenerate"
         if degenerate or (roots and roots[0] <= tolerance)
         else "no_root"
@@ -305,7 +323,11 @@ def _node(source, recipe, tick, iz, cache=None):
         else "unique"
     )
     xyz = (*map(float, center + direction * roots[0]), z) if state == "unique" else None
-    return state, roots, xyz
+    return state, roots, xyz, gaps
+
+
+def _node(source, recipe, tick, iz, cache=None):
+    return _ray(source, recipe, tick, iz, cache)[:3]
 
 
 def _key(recipe_sha, tick, z):
@@ -357,8 +379,12 @@ class RangeDB(MeshDB):
         # Base initialization holds the writer lock, including its resume callback.
         if self.lock is None or self.lock.closed:
             raise ValueError("range schema requires writer lock")
+        # "root" rows also record how many unsupported segments the ray crossed.
+        gaps = ",gaps INTEGER" if "ray_support" in self.binding["identity"]["recipe"] else ""
         schema = {
-            "range_nodes": "CREATE TABLE range_nodes(tick_w INTEGER,tick_z INTEGER,key TEXT UNIQUE,state TEXT,roots TEXT,x REAL,y REAL,z REAL,PRIMARY KEY(tick_w,tick_z))",
+            "range_nodes": "CREATE TABLE range_nodes(tick_w INTEGER,tick_z INTEGER,key TEXT UNIQUE,state TEXT,roots TEXT,x REAL,y REAL,z REAL"
+            + gaps
+            + ",PRIMARY KEY(tick_w,tick_z))",
             "range_cells": "CREATE TABLE range_cells(tick_w INTEGER,tick_z INTEGER,key TEXT UNIQUE,state TEXT,triangles TEXT,PRIMARY KEY(tick_w,tick_z))",
             "range_audit": "CREATE TABLE range_audit(tick_w INTEGER PRIMARY KEY,sha256 TEXT)",
         }
@@ -398,7 +424,7 @@ class RangeDB(MeshDB):
 
     def column(self, tick, nodes, cells):
         for row in nodes:
-            self.db.execute("INSERT INTO range_nodes VALUES(?,?,?,?,?,?,?,?)", row)
+            self.db.execute("INSERT INTO range_nodes VALUES(" + ",".join("?" * len(row)) + ")", row)
             if row[3] == "unique":
                 self.add(0, [row[2]], np.array([row[5:8]]), np.empty((0, 3), int))
         for row in cells:
@@ -543,7 +569,7 @@ def extract_range(
                     for tick in range(start, min(start + block_ticks, ticks[1] + 1)):
                         nodes = []
                         for z in range(nz):
-                            state, roots, xyz = _node(source, normalized, tick, z, cache)
+                            state, roots, xyz, gaps = _ray(source, normalized, tick, z, cache)
                             nodes.append(
                                 (
                                     tick,
@@ -552,6 +578,7 @@ def extract_range(
                                     state,
                                     _json(roots),
                                     *(xyz or (None, None, None)),
+                                    *([gaps] if "ray_support" in normalized else []),
                                 )
                             )
                         cells = (
@@ -630,7 +657,7 @@ class RangeReader:
                 raise ValueError("range actual geometry inventory differs")
         n = 0
         for tick, z, key, state, roots, x, y, zz in self.db.execute(
-            "SELECT * FROM range_nodes ORDER BY tick_w,tick_z"
+            "SELECT tick_w,tick_z,key,state,roots,x,y,z FROM range_nodes ORDER BY tick_w,tick_z"
         ):
             vertex = self.db.execute(
                 "SELECT x,y,z FROM vertices WHERE level=0 AND key=?", (key,)
