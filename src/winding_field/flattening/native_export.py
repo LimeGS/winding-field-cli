@@ -145,8 +145,107 @@ def short(result):
     return "; ".join(reasons) or None
 
 
+def _export_range(args, request, out, source, kind):
+    """A continuous range through the same route, one ``render-ct`` output per piece.
+
+    ``kind`` is ``"range"`` (a complete RANGE wrapper: validated and cut with the
+    ``cut-range`` defaults into ``<output>/pieces``) or ``"pieces"`` (a ``cut-range``
+    output, taken as it is). A piece is a single-level bundle like any other; nothing in
+    the route knows it came from a range. Its level value 0.0 is a storage slot, not W.
+    """
+    from ..range_pieces import cut_range, open_pieces
+    from ..scroll import _parser, render_ct
+    from ..workflow import implementation_sha
+
+    out.mkdir(parents=True, exist_ok=bool(args.resume))
+    with (out / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if kind == "range":
+            cut = out / "pieces"
+            pieces = cut_range(source, cut, resume=cut.exists())
+        else:
+            cut = source
+            pieces = open_pieces(cut)
+        pieces_sha = file_sha(cut / "PIECES.json")
+        _check_frame(request.get("output_frame"), pieces["geometry"])
+        identity = dict(
+            schema=SCHEMA,
+            route=ROUTE,
+            mesh=str(source),
+            mesh_sha256=pieces["range"]["receipt_sha256"] if kind == "range" else pieces_sha,
+            field=None,
+            levels=None,
+            ct_source=args.source,
+            ct_level=args.level or 0,
+            ct_voxel_um=args.voxel_um,
+            settings={k: v for k, v in request.items() if k not in ("cache_dir", "workers")},
+            **(
+                {}
+                if args.surface_time_limit is None
+                else {"surface_time_limit_s": float(args.surface_time_limit)}
+            ),
+            # Only range exports carry this key; level-bundle identities are unchanged.
+            range_pieces=dict(source=kind, pieces_sha256=pieces_sha),
+            implementation_sha256=implementation_sha(),
+        )
+        if (out / "EXPORT.json").exists():
+            if json.loads((out / "EXPORT.json").read_text()) != identity:
+                raise ValueError(
+                    "export identity changed: this output was made with other inputs, settings "
+                    "or flattening route"
+                )
+        else:
+            atomic_json(out / "EXPORT.json", identity)
+        todo = [piece for piece in pieces["pieces"] if piece["bundle"] is not None]
+        if not todo:
+            raise ValueError("the range has no accepted faces to flatten")
+        pitch = request.get("pitch_um") or float(min(pieces["geometry"]["spacing_xyz"]))
+        if not (math.isfinite(pitch) and pitch > 0):
+            raise ValueError("pitch_um must be a positive number")
+        parser = _parser()
+        levels = {}
+        for piece in todo:
+            target = out / piece["name"]
+            result = render_ct(
+                parser.parse_args(_render_argv(args, request, cut / piece["bundle"], target, pitch))
+            )
+            keys = ("column", "ticks", "core_ticks", "z", "w", "core_w", "faces", "core_faces")
+            levels[piece["name"]] = dict(result, piece={k: piece[k] for k in keys})
+        if file_sha(cut / "PIECES.json") != pieces_sha:
+            raise ValueError("range pieces changed during the export")
+        complete = all(r.get("status") != "PAUSED" for r in levels.values())
+        receipt = dict(
+            status="SHEETS_READY" if complete else "PAUSED",
+            schema=SCHEMA,
+            route=ROUTE,
+            identity_sha256=file_sha(out / "EXPORT.json"),
+            pitch_um=pitch,
+            levels=levels,
+            level_receipts={
+                name: file_sha(out / name / "LEVEL.json")
+                for name in levels
+                if (out / name / "LEVEL.json").is_file()
+            },
+            range=dict(
+                pieces["range"],
+                pieces=str(cut),
+                pieces_sha256=pieces_sha,
+                limits=pieces["limits"],
+                empty_pieces=[p["name"] for p in pieces["pieces"] if p["bundle"] is None],
+            ),
+            physical_acceptance=False,
+            self_intersection="UNMEASURED",
+        )
+        atomic_json(out / "SHEETS.json", receipt)
+        return receipt
+
+
 def export_existing(args):
-    """Flatten and render every level of a mesh (or field) source with ``render-ct``."""
+    """Flatten and render every level of a mesh (or field) source with ``render-ct``.
+
+    A ``--mesh-bundle`` that is a continuous RANGE wrapper or a ``cut-range`` output goes
+    piece by piece through the same route (:func:`_export_range`).
+    """
     from ..scroll import _parser, render_ct
     from ..surface_mesh import MeshReader
     from ..workflow import implementation_sha
@@ -182,6 +281,13 @@ def export_existing(args):
     mesh = Path(args.mesh_bundle).expanduser().resolve() if args.mesh_bundle else out / "meshes"
     if args.mesh_bundle and (out == mesh or out in mesh.parents or mesh in out.parents):
         raise ValueError("export output must be separate from the source mesh")
+    if args.mesh_bundle:
+        from ..range_pieces import source_kind
+
+        # Refuses a range's detached inner mesh and an unfinished range by name.
+        kind = source_kind(mesh)
+        if kind != "bundle":
+            return _export_range(args, request, out, mesh, kind)
     mesh_sha = None
     if args.mesh_bundle:
         with MeshReader(mesh) as reader:
