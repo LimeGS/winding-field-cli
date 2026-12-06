@@ -55,6 +55,8 @@ VARIABLE = set(EXECUTION) | {
     "maxiter",
     "rtol",
     "fibre_weight",
+    "fibre_long_lags_um",
+    "fibre_long_weight",
     "nonconvergence_policy",
     # Execution only: how CT bytes are reached, not which bytes. An offline reuse still checks
     # every pinned chunk against the copied ledger, and a cache miss fails instead of fetching.

@@ -486,6 +486,22 @@ def main(argv=None):
             help="field solver fibre constraint weight (default: 1)",
         )
         p.add_argument(
+            "--fibre-long-lags-um",
+            nargs="+",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="experimental: arclength lags in micrometres (e.g. 2000 5000) of extra pairs "
+            "between two points of the same fitted fibre, started every half lag; needs "
+            "--field-pair-scope global (the default with --field-coarse-factor); changes the "
+            "field (default: none)",
+        )
+        p.add_argument(
+            "--fibre-long-weight",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="experimental: weight of the --fibre-long-lags-um pairs (default: --fibre-weight)",
+        )
+        p.add_argument(
             "--levels",
             nargs="+",
             type=float,
