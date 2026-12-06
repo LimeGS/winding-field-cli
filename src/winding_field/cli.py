@@ -801,6 +801,20 @@ def main(argv=None):
         help="all (default): any unsupported cell on the ray rejects the node; "
         "root: unsupported cells are skipped, for a scroll mask",
     )
+    group.add_argument(
+        "--calibrated-sheet-step",
+        type=float,
+        help="recipe key sheet_step: raw field units per sheet used for the range target "
+        "when the source embeds an uncalibrated value; geometry (--sheet-step) must still "
+        "equal the embedded one. Part of the range identity",
+    )
+    p.add_argument(
+        "--cache-bytes",
+        type=int,
+        help="source-plane cache in bytes, 0..1073741824 (default: one plane, "
+        "ny*nx*9+512, or 32 MiB if that is larger; 32 MiB when one plane exceeds the "
+        "limit). Never changes results",
+    )
     p.add_argument(
         "--w-range",
         nargs=2,
@@ -896,6 +910,42 @@ def main(argv=None):
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
     p.add_argument("--output", required=True)
+    p = sub.add_parser(
+        "cut-range",
+        help="cut a complete continuous range into flattenable piece bundles",
+        description="Cut a complete RANGE wrapper into lattice windows (W ticks x Z samples), "
+        "each a single-level mesh bundle the default export-sheets route takes, and write "
+        "PIECES.json. Every accepted face is owned by exactly one piece; vertices and faces "
+        "are the range's own. Three turns is the only piece size measured on the default "
+        "flattening route.",
+    )
+    p.add_argument("range", help="complete RANGE wrapper (extract-range or join-ranges output)")
+    p.add_argument("--output", required=True, help="new directory for PIECES.json and piece-NNNN")
+    p.add_argument(
+        "--max-turns",
+        type=str,
+        default="3",
+        help="largest W extent of a piece, overlap included, in turns (default: 3, the "
+        "measured size); must be a whole number of lattice ticks",
+    )
+    p.add_argument(
+        "--z-samples",
+        type=int,
+        help="largest Z extent of a piece in field Z samples (default: the full height)",
+    )
+    p.add_argument(
+        "--overlap-ticks",
+        type=int,
+        default=0,
+        help="cells of the neighbouring pieces each piece also carries on both W sides, "
+        "in lattice ticks (default: 0); they are not owned by it",
+    )
+    p.add_argument(
+        "--columns",
+        help="JSON file: list of [w_min, w_max] decimal W intervals inside the range, in "
+        "increasing order; pieces then follow these intervals instead of the whole range",
+    )
+    p.add_argument("--resume", action="store_true", help="continue an interrupted identical cut")
     p = sub.add_parser(
         "export-sheets",
         help="flatten and render sheets (default: the scroll render-ct sheet route); "
@@ -1307,7 +1357,14 @@ def main(argv=None):
             from .export_settings import range_request
 
             result = extract_range(
-                range_request(args), args.w_range, args.output, resume=args.resume
+                range_request(args),
+                args.w_range,
+                args.output,
+                resume=args.resume,
+                cache_bytes=args.cache_bytes,
+                # CORRECTION HOOK: the one place to pass a drift-correction sidecar
+                # (range_surface.Correction) once field_correction and its flag land.
+                correction=None,
             )
         elif args.command == "export-spiral-crossings":
             from .spiral_crossings import export as export_crossings
@@ -1352,6 +1409,25 @@ def main(argv=None):
             from .range_surface import join_ranges
 
             result = join_ranges(args.inputs, args.output)
+        elif args.command == "cut-range":
+            from .range_pieces import cut_range, read_columns
+
+            result = cut_range(
+                args.range,
+                args.output,
+                max_turns=args.max_turns,
+                z_samples=args.z_samples,
+                overlap_ticks=args.overlap_ticks,
+                columns=read_columns(args.columns) if args.columns else None,
+                resume=args.resume,
+            )
+            # The piece list can be long; the file has it.
+            result = dict(
+                {k: v for k, v in result.items() if k != "pieces"},
+                pieces=len(result["pieces"]),
+                pieces_with_geometry=sum(p["bundle"] is not None for p in result["pieces"]),
+                pieces_file=str(Path(args.output).expanduser().absolute() / "PIECES.json"),
+            )
         elif args.command == "export-sheets":
             stages = getattr(args, "stages", "all")
             if stages != "all" and args.run:

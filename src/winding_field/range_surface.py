@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import platform
 import sys
+from typing import Protocol
 
 import numpy as np
 import field_store
@@ -42,7 +43,62 @@ def _integer(value, name, low=1, high=1000000):
     return value
 
 
-def _recipe(request, source):
+class Correction(Protocol):
+    """Optional drift correction of the field, in sheets, applied at extraction.
+
+    ``sha256`` identifies the correction (64 lowercase hex characters) and enters the
+    recipe. ``values(z, y, x)`` takes GLOBAL node indices of the source grid as integer
+    arrays that broadcast against each other (ZYX order) and returns ``c`` in sheets,
+    broadcastable to their common shape. It must be a pure elementwise function of the
+    node index, so a node gets the same value from a whole plane and from a 2 x 2 crop.
+    """
+
+    sha256: str
+
+    def values(self, z, y, x): ...
+
+
+class _CorrectedSource:
+    """Thin view of a FieldSource that returns ``W + sheet_step * c`` for every read.
+
+    Geometry, identity and validation are the wrapped source's; only values change.
+    ``c`` is evaluated from global node indices, never from the crop, and the two
+    operations (one multiply, one add) are elementwise, so the result for a node does
+    not depend on which read returned it. Support is unchanged; a nonfinite ``c`` on a
+    supported node is refused.
+    """
+
+    def __init__(self, source, correction, sheet_step):
+        self._source, self._correction, self._step = source, correction, float(sheet_step)
+        self.shape, self.origin, self.spacing = source.shape, source.origin, source.spacing
+        self.sheet_step, self.identity = source.sheet_step, source.identity
+
+    def validate(self, *, hashes=False):
+        return self._source.validate(hashes=hashes)
+
+    def validate_region(self, lo, hi):
+        return self._source.validate_region(lo, hi)
+
+    def read(self, lo, hi):
+        values, valid = self._source.read(lo, hi)
+        z, y, x = (np.arange(int(a), int(b)) for a, b in zip(lo, hi))
+        c = np.asarray(
+            self._correction.values(z[:, None, None], y[None, :, None], x[None, None, :]),
+            dtype=np.float64,
+        )
+        try:
+            c = np.broadcast_to(c, values.shape)
+        except ValueError as error:
+            raise ValueError("correction values do not match the node crop") from error
+        if not np.isfinite(c[valid]).all():
+            raise ValueError("correction is not finite on a supported node")
+        with np.errstate(over="ignore", invalid="ignore"):
+            # A new array: the wrapped source may hand out a read-only crop.
+            values = values + self._step * c
+        return values, valid
+
+
+def _recipe(request, source, correction=None):
     allowed = {
         "field",
         "geometry",
@@ -53,6 +109,7 @@ def _recipe(request, source):
         "samples_per_w",
         "max_edge_world",
         "ray_support",
+        "sheet_step",
     }
     if not isinstance(request, dict) or set(request) - allowed:
         raise ValueError("unknown range recipe fields")
@@ -80,6 +137,20 @@ def _recipe(request, source):
     ray_support = request.get("ray_support", "all")
     if ray_support not in ("all", "root"):
         raise ValueError("ray_support must be 'all' or 'root'")
+    step = request.get("sheet_step")
+    if step is not None and (
+        type(step) not in (int, float) or not math.isfinite(step) or step <= 0
+    ):
+        raise ValueError("sheet_step must be finite and positive")
+    if correction is not None:
+        code = getattr(correction, "sha256", None)
+        if (
+            type(code) is not str
+            or len(code) != 64
+            or set(code) - set("0123456789abcdef")
+            or not callable(getattr(correction, "values", None))
+        ):
+            raise ValueError("correction requires a sha256 and a values(z, y, x) method")
     field = dict(request["field"])
     field.pop("path", None)
     if "mask" in field:
@@ -114,6 +185,16 @@ def _recipe(request, source):
         # Only a non-default policy enters the identity; "all" recipes are unchanged.
         result["ray_support"] = ray_support
         result["numeric_contract"]["policy"] = dict(POLICY, support="root-cell-corners")
+    if step is not None:
+        # Calibrated raw field units per sheet for the target. Geometry keeps the value
+        # embedded in the source, so the source still matches. Absent: recipe unchanged.
+        result["sheet_step"] = float(step)
+    if correction is not None:
+        result["correction"] = dict(
+            sha256=correction.sha256,
+            application="W + sheet_step * c(global node index zyx)",
+            wrapper_sha256=sha(Path(__file__)),
+        )
     return result
 
 
@@ -281,7 +362,7 @@ def _ray(source, recipe, tick, iz, cache=None):
     supported = False
     after_gap = False
     last_slope = None
-    target = (tick / recipe["samples_per_w"]) * source.sheet_step
+    target = (tick / recipe["samples_per_w"]) * recipe.get("sheet_step", source.sheet_step)
     tolerance = recipe["numeric_contract"]["policy"]["root_relative_tolerance"] * max(1.0, far)
     plane = cache.get(iz) if cache is not None else None
     for lo, hi, support, a, b, c in _coefficients(source, plane, p, v, shape, cuts, target, iz):
@@ -527,19 +608,36 @@ def _finish(store, output):
 
 
 def extract_range(
-    recipe, w_range, output, resume=False, *, block_ticks=16, cache_bytes=32 * 1024**2
+    recipe,
+    w_range,
+    output,
+    resume=False,
+    *,
+    block_ticks=16,
+    cache_bytes=None,
+    correction=None,
 ):
     """Extract inclusive node bounds and half-open cell ownership; resume atomically.
 
     block_ticks controls transaction grouping only, never geometry or identity.
-    Memory holds two Z columns, a bounded source-plane cache and at most 256
-    cells of coefficient workspace (under 128 KiB of arrays). Slabs that
-    exceed cache_bytes use the original cell reads; zero disables caching.
+    Inside one block the loop runs over Z outside and ticks inside, so one cached
+    source plane serves every tick of the block; columns are then committed in
+    tick order. Memory holds block_ticks Z columns of node records, a bounded
+    source-plane cache and at most 256 cells of coefficient workspace (under
+    128 KiB of arrays). cache_bytes never changes results: None asks for one
+    plane (ny * nx * 9 + 512 bytes) or 32 MiB, whichever is larger, and falls
+    back to 32 MiB when one plane exceeds the 1 GiB cap. Slabs that exceed
+    cache_bytes use the original cell reads; zero disables caching.
     Cache hits validate source identity, and source.validate before each commit
     still rejects any source mutation during cached numerical processing.
+
+    correction is an optional ``Correction``: every value read becomes
+    ``W + sheet_step * c`` with the effective sheet_step (the recipe key, else
+    the source's). It is recipe identity; None leaves the recipe as it is.
     """
     _integer(block_ticks, "block_ticks", 1, 256)
-    _integer(cache_bytes, "cache_bytes", 0, 1024**3)
+    if cache_bytes is not None:
+        _integer(cache_bytes, "cache_bytes", 0, 1024**3)
     if type(resume) is not bool:
         raise ValueError("resume must be boolean")
     if not isinstance(recipe, dict) or not {"field", "geometry"} <= recipe.keys():
@@ -547,8 +645,15 @@ def extract_range(
     with FieldSource(recipe["field"], recipe["geometry"]) as source:
         if resume and recipe["field"].get("kind") == "zarr-v2":
             source.validate(hashes=True)
+        normalized = _recipe(recipe, source, correction)
+        if correction is not None:
+            source = _CorrectedSource(
+                source, correction, normalized.get("sheet_step", source.sheet_step)
+            )
+        if cache_bytes is None:
+            plane = source.shape[1] * source.shape[2] * 9 + 512
+            cache_bytes = max(plane, 32 * 1024**2) if plane <= 1024**3 else 32 * 1024**2
         cache = _PlaneCache(source, cache_bytes)
-        normalized = _recipe(recipe, source)
         ticks = _bounds(w_range, normalized["samples_per_w"])
         identity = _identity(normalized, ticks)
         output = Path(output)
@@ -565,10 +670,12 @@ def extract_range(
             )
             for start in range(first, ticks[1] + 1, block_ticks):
                 store.check()
+                block = range(start, min(start + block_ticks, ticks[1] + 1))
                 with store.db:
-                    for tick in range(start, min(start + block_ticks, ticks[1] + 1)):
-                        nodes = []
-                        for z in range(nz):
+                    # Z outside, ticks inside: each plane is fetched once per block.
+                    columns = [[] for _ in block]
+                    for z in range(nz):
+                        for tick, nodes in zip(block, columns):
                             state, roots, xyz, gaps = _ray(source, normalized, tick, z, cache)
                             nodes.append(
                                 (
@@ -581,6 +688,7 @@ def extract_range(
                                     *([gaps] if "ray_support" in normalized else []),
                                 )
                             )
+                    for tick, nodes in zip(block, columns):
                         cells = (
                             []
                             if not previous

@@ -168,6 +168,7 @@ def range_request(args):
         ("samples_per_w", "samples_per_w"),
         ("max_edge_world", "max_edge_world"),
         ("ray_support", "ray_support"),
+        ("calibrated_sheet_step", "sheet_step"),
     ):
         if flag in vars(args):
             request[key] = vars(args)[flag]

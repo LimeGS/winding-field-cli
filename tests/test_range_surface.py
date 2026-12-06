@@ -902,3 +902,485 @@ def test_cli_ray_support_flag_matches_recipe_key(tmp_path):
     assert canonical(tmp_path / "default") == canonical(tmp_path / "all")
     assert canonical(tmp_path / "flag") == canonical(tmp_path / "key")
     assert canonical(tmp_path / "flag")["faces"] and not canonical(tmp_path / "all")["faces"]
+
+
+# --- z-outer extraction loop, recipe sheet_step and the correction hook -------------------
+
+FROZEN_SHA256 = "5c140eb61ae5e0b13276433e9e2a8b6bb866fd2a702b8a5889cb8bbbe10bda51"
+
+
+@pytest.fixture(scope="module")
+def frozen(tmp_path_factory):
+    """range_surface.py as it was at acc4692, loaded beside the live package modules.
+
+    ``tests/range_surface_frozen.py`` is that file plus a two-line header. Its ``_recipe``
+    hashes the files next to it, so it is placed in a directory with the live
+    ``surface_sources.py`` and ``surface_mesh.py``: recipes differ from the live module only
+    in the hash of ``range_surface.py`` itself.
+    """
+    import hashlib
+    import winding_field
+
+    text = Path(__file__).with_name("range_surface_frozen.py").read_text().split("\n", 2)[2]
+    assert hashlib.sha256(text.encode()).hexdigest() == FROZEN_SHA256
+    root = tmp_path_factory.mktemp("acc4692")
+    (root / "range_surface.py").write_text(text)
+    package = Path(winding_field.__file__).parent
+    for name in ("surface_sources.py", "surface_mesh.py"):
+        (root / name).write_bytes((package / name).read_bytes())
+    spec = importlib.util.spec_from_file_location(
+        "winding_field._range_surface_acc4692", root / "range_surface.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def rows(path):
+    """Every node, cell, vertex and face record with the recipe sha taken out of the keys."""
+    recipe_sha = json.loads((path / "RANGE.json").read_text())["recipe_sha256"]
+    return repr(canonical(path)).replace(recipe_sha, "R")
+
+
+def bumpy(tmp_path):
+    # Anisotropic, non-square grid with a wavy field: no_root, multiple and degenerate rays,
+    # a masked patch and long-edge rejections all occur.
+    r = recipe(tmp_path)
+    z, y, x = np.indices((4, 12, 11)).astype(float)
+    radius = np.hypot(x - 5.2, (y - 5.6) * 1.5)
+    values = (radius + 0.9 * np.sin(1.7 * x + 0.3 * z) * np.cos(1.1 * y) - 62.0) * 2.0
+    path = Path(r["field"]["path"])
+    np.save(path, values)
+    r["field"]["sha256"] = file_sha(path)
+    mask = np.ones(values.shape, bool)
+    mask[1:3, 9:, 8:] = False
+    path = tmp_path / "mask.npy"
+    np.save(path, mask)
+    r["field"]["mask"] = dict(path=str(path), sha256=file_sha(path))
+    r["geometry"]["shape_zyx"] = [4, 12, 11]
+    r["umbilicus"] = [[21.3, 9.9, 19.0], [21.5, 9.6, 34.0]]
+    r["max_edge_world"] = 6.0
+    return r, [-61, -59]
+
+
+def hole(tmp_path):
+    mask = np.ones((3, 9, 9), bool)
+    mask[1, 4, 6] = False
+    return recipe(tmp_path, mask=mask), [-61, -59]
+
+
+FIXTURES = {
+    "plain": lambda path: (recipe(path), [-61, -59]),
+    "thousand": lambda path: (recipe(path, samples=1000), ["-60.012", "-59.995"]),
+    "empty": lambda path: (recipe(path, empty=True), [-61, -60]),
+    "ring": lambda path: (recipe(path, mask=ring_mask()), [-61, -59]),
+    "hole": hole,
+    "bumpy": bumpy,
+}
+
+
+@pytest.mark.parametrize("policy", ["all", "root"])
+@pytest.mark.parametrize("fixture", sorted(FIXTURES))
+def test_z_outer_loop_rows_equal_the_tick_outer_implementation(tmp_path, frozen, fixture, policy):
+    r, bounds = FIXTURES[fixture](tmp_path)
+    r["ray_support"] = policy
+    m = api()
+    old = frozen.extract_range(r, bounds, tmp_path / "old")
+    expected = rows(tmp_path / "old")
+    plane = r["geometry"]["shape_zyx"][1] * r["geometry"]["shape_zyx"][2] * 9 + 512
+    # Default budget, no cache (2 x 2 cell reads), exactly one plane, every plane; one
+    # column per transaction, several, and the whole range in one block.
+    for name, options in {
+        "default": {},
+        "b1-c0": dict(block_ticks=1, cache_bytes=0),
+        "b3-plane": dict(block_ticks=3, cache_bytes=plane),
+        "b16-c0": dict(block_ticks=16, cache_bytes=0),
+        "b256-many": dict(block_ticks=256, cache_bytes=1 << 20),
+        "b256-plane": dict(block_ticks=256, cache_bytes=plane),
+    }.items():
+        new = m.extract_range(r, bounds, tmp_path / name, **options)
+        assert rows(tmp_path / name) == expected, name
+        for key in ("status", "ticks", "vertices", "faces", "area_world2", "node_states"):
+            assert new[key] == old[key], (name, key)
+        assert new["cell_states"] == old["cell_states"], name
+    if fixture == "bumpy":
+        # The fixture must exercise the states it was built for.
+        want = {"unique", "multiple"} if policy == "root" else {"unique", "unsupported"}
+        assert want <= set(old["node_states"]) and "long_edge" in old["cell_states"]
+
+
+def test_each_plane_is_read_once_per_block_with_a_one_plane_cache(tmp_path, frozen, monkeypatch):
+    from winding_field.surface_sources import FieldSource
+
+    r = recipe(tmp_path)
+    read = FieldSource.read
+    calls = []
+
+    def counted(self, lo, hi):
+        calls.append((tuple(lo), tuple(hi)))
+        return read(self, lo, hi)
+
+    monkeypatch.setattr(FieldSource, "read", counted)
+    one_plane = 9 * 9 * 9 + 512
+    # 17 columns in blocks of 8, 8 and 1; three planes.
+    api().extract_range(r, [-61, -59], tmp_path / "new", block_ticks=8, cache_bytes=one_plane)
+    assert sorted(calls) == sorted([((z, 0, 0), (z + 1, 9, 9)) for z in range(3)] * 3)
+    calls.clear()
+    # The tick-outer loop evicted the plane at every ray: once per plane per column.
+    frozen.extract_range(r, [-61, -59], tmp_path / "old", block_ticks=8, cache_bytes=one_plane)
+    assert len(calls) == 17 * 3
+    assert rows(tmp_path / "new") == rows(tmp_path / "old")
+
+
+def test_default_cache_budget_holds_one_plane(tmp_path, monkeypatch):
+    m = api()
+    budgets = []
+    cache = m._PlaneCache
+
+    def recorded(source, budget):
+        budgets.append(budget)
+        return cache(source, budget)
+
+    monkeypatch.setattr(m, "_PlaneCache", recorded)
+    m.extract_range(recipe(tmp_path), [-61, -60], tmp_path / "small")
+    assert budgets == [32 * 1024**2]
+    r = recipe(tmp_path)
+    values = np.zeros((2, 2100, 2100), np.float32)
+    path = Path(r["field"]["path"])
+    np.save(path, values)
+    r["field"]["sha256"] = file_sha(path)
+    r["geometry"]["shape_zyx"] = [2, 2100, 2100]
+    # 2100 x 2100 x 9 + 512 bytes is above 32 MiB: the default grows to one plane.
+    m.extract_range(r, ["-60", "-59.875"], tmp_path / "large", block_ticks=2)
+    assert budgets[1] == 2100 * 2100 * 9 + 512 > 32 * 1024**2
+    for value in (-1, 1024**3 + 1, 1.5, True):
+        with pytest.raises(ValueError, match="cache_bytes"):
+            m.extract_range(r, [-61, -60], tmp_path / "bad", cache_bytes=value)
+    assert not (tmp_path / "bad").exists()
+
+
+def test_failure_inside_a_block_rolls_back_the_whole_block_and_resumes(tmp_path, monkeypatch):
+    r = recipe(tmp_path)
+    m = api()
+    column = m.RangeDB.column
+
+    def fail_on_third(self, tick, nodes, cells):
+        column(self, tick, nodes, cells)
+        if tick == -488 + 6:
+            raise RuntimeError("stop inside the second block")
+
+    monkeypatch.setattr(m.RangeDB, "column", fail_on_third)
+    with pytest.raises(RuntimeError, match="second block"):
+        m.extract_range(r, [-61, -59], tmp_path / "out", block_ticks=4)
+    monkeypatch.setattr(m.RangeDB, "column", column)
+    with sqlite3.connect(tmp_path / "out/mesh/mesh.sqlite") as db:
+        # The first block of four columns is committed; nothing of the second one is.
+        assert (
+            json.loads(db.execute('SELECT value FROM meta WHERE key="next_tile"').fetchone()[0])
+            == 4
+        )
+        assert db.execute("SELECT COUNT(*) FROM range_nodes").fetchone()[0] == 4 * 3
+        assert db.execute("SELECT COUNT(*) FROM range_cells").fetchone()[0] == 3 * 2
+    assert not (tmp_path / "out/RANGE.json").exists()
+    m.extract_range(r, [-61, -59], tmp_path / "out", resume=True, block_ticks=5)
+    m.extract_range(r, [-61, -59], tmp_path / "direct", block_ticks=2)
+    assert canonical(tmp_path / "out") == canonical(tmp_path / "direct")
+
+
+def test_source_mutation_inside_a_multi_tick_block_commits_nothing(tmp_path, monkeypatch):
+    from winding_field.surface_sources import FieldSource
+
+    r = recipe(tmp_path)
+    validate = FieldSource.validate_region
+
+    def mutate_after_check(self, low, high):
+        # Called on a cache hit: the second tick of the block at the last plane.
+        validate(self, low, high)
+        if low[0] == 2:
+            path = Path(r["field"]["path"])
+            replacement = tmp_path / "changed.npy"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+
+    monkeypatch.setattr(FieldSource, "validate_region", mutate_after_check)
+    with pytest.raises(ValueError, match="changed"):
+        api().extract_range(r, [-61, -60], tmp_path / "out", cache_bytes=1 << 20, block_ticks=4)
+    with sqlite3.connect(tmp_path / "out/mesh/mesh.sqlite") as db:
+        assert (
+            json.loads(db.execute('SELECT value FROM meta WHERE key="next_tile"').fetchone()[0])
+            == 0
+        )
+        assert db.execute("SELECT COUNT(*) FROM range_nodes").fetchone()[0] == 0
+    assert not (tmp_path / "out/RANGE.json").exists()
+
+
+def uncalibrated(tmp_path, *, step=2.0):
+    # The field of ``recipe`` (raw units = step * W) with the embedded sheet_step of a
+    # published field that carries no calibration: 1.0.
+    r = recipe(tmp_path, step=step)
+    r["geometry"]["sheet_step"] = 1.0
+    return r
+
+
+@pytest.mark.parametrize("policy", ["all", "root"])
+def test_absent_sheet_step_keeps_the_recipe_document(tmp_path, frozen, policy):
+    from winding_field.surface_sources import FieldSource
+
+    m = api()
+    r = dict(recipe(tmp_path, mask=ring_mask()), ray_support=policy, max_edge_world=7)
+    with FieldSource(r["field"], r["geometry"]) as source:
+        new, old = m._recipe(r, source), frozen._recipe(r, source)
+        keyed = m._recipe(dict(r, sheet_step=2), source)
+    assert "sheet_step" not in new and "correction" not in new
+    # Same document, key order included; only the hash of range_surface.py itself moved.
+    assert list(new) == list(old)
+    assert new["numeric_contract"]["code"].pop("range_surface.py") != old["numeric_contract"][
+        "code"
+    ].pop("range_surface.py")
+    assert json.dumps(new) == json.dumps(old)
+    assert keyed.pop("sheet_step") == 2.0 and type(keyed["numeric_contract"]) is dict
+    keyed["numeric_contract"]["code"].pop("range_surface.py")
+    assert keyed == new and keyed["geometry"]["sheet_step"] == 2.0
+
+
+@pytest.mark.parametrize("value", [0, -1.0, float("nan"), float("inf"), "2.0", True, [2.0]])
+def test_reject_invalid_sheet_step_before_output(tmp_path, value):
+    r = dict(recipe(tmp_path), sheet_step=value)
+    with pytest.raises(ValueError, match="sheet_step"):
+        api().extract_range(r, [-61, -60], tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_recipe_sheet_step_sets_the_target_and_geometry_keeps_the_embedded_value(tmp_path):
+    m = api()
+    (tmp_path / "a").mkdir()
+    m.extract_range(recipe(tmp_path / "a"), [-61, -59], tmp_path / "reference")
+    r = uncalibrated(tmp_path)
+    plain = m.extract_range(r, [-61, -59], tmp_path / "embedded")
+    result = m.extract_range(dict(r, sheet_step=2.0), [-61, -59], tmp_path / "keyed")
+    assert result["recipe"]["sheet_step"] == 2.0
+    assert result["recipe"]["geometry"]["sheet_step"] == 1.0
+    assert "sheet_step" not in plain["recipe"]
+    # The calibrated target reproduces the surface of the field with a true embedded step;
+    # the embedded 1.0 solves field = W instead and gives another surface.
+    assert unkeyed(tmp_path / "keyed") == unkeyed(tmp_path / "reference")
+    assert unkeyed(tmp_path / "embedded") != unkeyed(tmp_path / "reference")
+    assert result["faces"] > 0 and result["node_states"] == {"unique": 51}
+    # Closed form of the L1 field: |dx| + |dy| = W + 63 in grid units along the ray.
+    for tick, z, state, roots, x, y, world_z in unkeyed(tmp_path / "keyed"):
+        angle = 2 * np.pi * (tick / 8)
+        radius = (tick / 8 + 63) / (abs(np.cos(angle)) / 2 + abs(np.sin(angle)) / 3)
+        np.testing.assert_allclose(
+            [x, y, world_z],
+            [19 + radius * np.cos(angle), 5 + radius * np.sin(angle), 19 + 5 * z],
+            rtol=0,
+            atol=1e-9,
+        )
+
+
+def test_sheet_step_is_identity_for_resume_and_join(tmp_path):
+    m = api()
+    r = uncalibrated(tmp_path)
+    left = m.extract_range(dict(r, sheet_step=2.0), [-61, -60], tmp_path / "left")
+    m.extract_range(dict(r, sheet_step=2.0), [-60, -59], tmp_path / "right")
+    m.extract_range(dict(r, sheet_step=2.5), [-60, -59], tmp_path / "other")
+    m.extract_range(r, [-60, -59], tmp_path / "absent")
+    for name in ("other", "absent"):
+        with pytest.raises(ValueError, match="incompatible range recipe"):
+            m.join_ranges([tmp_path / "left", tmp_path / name], tmp_path / ("join-" + name))
+        assert not (tmp_path / ("join-" + name)).exists()
+    joined = m.join_ranges([tmp_path / "right", tmp_path / "left"], tmp_path / "joined")
+    assert joined["recipe"] == left["recipe"] and joined["recipe"]["sheet_step"] == 2.0
+    m.extract_range(dict(r, sheet_step=2.0), [-61, -59], tmp_path / "direct")
+    assert canonical(tmp_path / "joined") == canonical(tmp_path / "direct")
+    for changed in (r, dict(r, sheet_step=2.5)):
+        with pytest.raises(ValueError):
+            m.extract_range(changed, [-61, -60], tmp_path / "left", resume=True)
+    assert m.extract_range(dict(r, sheet_step=2.0), [-61, -60], tmp_path / "left", resume=True)
+
+
+def test_cli_calibrated_sheet_step_and_cache_bytes(tmp_path):
+    from winding_field.cli import main
+
+    r = uncalibrated(tmp_path)
+    config = tmp_path / "recipe.json"
+    config.write_text(json.dumps(r))
+    keyed = tmp_path / "keyed.json"
+    keyed.write_text(json.dumps(dict(r, sheet_step=2.0)))
+    for name, source, flags in [
+        ("default", config, []),
+        ("no-cache", config, ["--cache-bytes", "0"]),
+        ("flag", config, ["--calibrated-sheet-step", "2.0"]),
+        ("key", keyed, ["--cache-bytes", "1241"]),
+    ]:
+        command = ["extract-range", "--config", str(source), "--w-range", "-61", "-60"]
+        assert main([*command, "--output", str(tmp_path / name), *flags]) == 0
+    assert canonical(tmp_path / "default") == canonical(tmp_path / "no-cache")
+    assert canonical(tmp_path / "flag") == canonical(tmp_path / "key")
+    assert unkeyed(tmp_path / "flag") != unkeyed(tmp_path / "default")
+    receipt = json.loads((tmp_path / "flag/RANGE.json").read_text())
+    assert receipt["recipe"]["sheet_step"] == 2.0
+    assert receipt["recipe"]["geometry"]["sheet_step"] == 1.0
+    assert "correction" not in receipt["recipe"]
+    # --sheet-step stays the geometry flag: it must equal what the source embeds.
+    assert "sheet_step" not in json.loads((tmp_path / "default/RANGE.json").read_text())["recipe"]
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "extract-range",
+                "--config",
+                str(config),
+                "--w-range",
+                "-61",
+                "-60",
+                "--output",
+                str(tmp_path / "bad"),
+                "--cache-bytes",
+                "x",
+            ]
+        )
+    assert not (tmp_path / "bad").exists()
+
+
+class Drift:
+    """c = a + kz * z + ky * y + kx * x in sheets, from global node indices, elementwise."""
+
+    def __init__(self, a=0.0, kz=0.0, ky=0.0, kx=0.0, sha256="c" * 64):
+        self.a, self.kz, self.ky, self.kx, self.sha256 = a, kz, ky, kx, sha256
+        self.shapes = set()
+
+    def values(self, z, y, x):
+        self.shapes.add(np.broadcast_shapes(z.shape, y.shape, x.shape))
+        return ((self.a + self.kz * z) + self.ky * y) + self.kx * x
+
+
+def test_constant_correction_shifts_the_surface_by_exactly_that_many_sheets(tmp_path):
+    m = api()
+    r = recipe(tmp_path)
+    m.extract_range(r, [-61, -60], tmp_path / "plain")
+    result = m.extract_range(r, [-60, -59], tmp_path / "shifted", correction=Drift(a=1.0))
+    # W + sheet_step * 1 = sheet_step * w  <=>  W = sheet_step * (w - 1): the corrected
+    # surface at w is the uncorrected one at w - 1, one whole turn (8 ticks) earlier.
+    assert result["faces"] > 0
+    assert [(tick - 8, *rest) for tick, *rest in unkeyed(tmp_path / "shifted")] == unkeyed(
+        tmp_path / "plain"
+    )
+    assert unkeyed(tmp_path / "shifted") != unkeyed(tmp_path / "plain")
+
+
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_z_linear_correction_removes_an_injected_z_linear_drift(tmp_path, calibrated):
+    m = api()
+    (tmp_path / "a").mkdir()
+    m.extract_range(recipe(tmp_path / "a"), [-61, -59], tmp_path / "reference")
+    # Inject a drift of -0.25 sheets per z node (raw units: sheet_step 2.0 per sheet).
+    r = uncalibrated(tmp_path) if calibrated else recipe(tmp_path)
+    if calibrated:
+        r["sheet_step"] = 2.0
+    path = Path(r["field"]["path"])
+    values = np.load(path)
+    values -= 2.0 * 0.25 * np.arange(3)[:, None, None]
+    np.save(path, values)
+    r["field"]["sha256"] = file_sha(path)
+    m.extract_range(r, [-61, -59], tmp_path / "drifted")
+    assert unkeyed(tmp_path / "drifted") != unkeyed(tmp_path / "reference")
+    result = m.extract_range(r, [-61, -59], tmp_path / "corrected", correction=Drift(kz=0.25))
+    assert result["faces"] > 0
+    assert unkeyed(tmp_path / "corrected") == unkeyed(tmp_path / "reference")
+
+
+def test_correction_is_recipe_identity_only_when_passed(tmp_path):
+    from winding_field.surface_sources import FieldSource
+
+    m = api()
+    r = recipe(tmp_path)
+    plain = m.extract_range(r, [-61, -60], tmp_path / "plain")
+    assert "correction" not in plain["recipe"]
+    first = m.extract_range(r, [-61, -60], tmp_path / "first", correction=Drift(kz=0.25))
+    assert first["recipe"]["correction"] == dict(
+        sha256="c" * 64,
+        application="W + sheet_step * c(global node index zyx)",
+        wrapper_sha256=file_sha(m.__file__),
+    )
+    with FieldSource(r["field"], r["geometry"]) as source:
+        without = m._recipe(r, source)
+    assert {k: v for k, v in first["recipe"].items() if k != "correction"} == without
+    m.extract_range(r, [-61, -60], tmp_path / "second", correction=Drift(kz=0.25, sha256="d" * 64))
+    for other in ("plain", "second"):
+        with pytest.raises(ValueError, match="incompatible range recipe"):
+            m.join_ranges([tmp_path / "first", tmp_path / other], tmp_path / ("join-" + other))
+    # Resume needs the same correction: none, or another sha, is another recipe.
+    for correction in (None, Drift(kz=0.25, sha256="d" * 64)):
+        with pytest.raises(ValueError):
+            m.extract_range(r, [-61, -60], tmp_path / "first", resume=True, correction=correction)
+    assert (
+        m.extract_range(r, [-61, -60], tmp_path / "first", resume=True, correction=Drift(kz=0.25))
+        == first
+    )
+
+
+def test_corrected_values_do_not_depend_on_block_or_crop(tmp_path):
+    m = api()
+    r, bounds = bumpy(tmp_path)
+    r["ray_support"] = "root"
+    plane = 12 * 11 * 9 + 512
+    seen = {}
+    for name, options in {
+        "cells-b1": dict(block_ticks=1, cache_bytes=0),
+        "cells-b7": dict(block_ticks=7, cache_bytes=0),
+        "plane-b5": dict(block_ticks=5, cache_bytes=plane),
+        "planes-b256": dict(block_ticks=256, cache_bytes=1 << 20),
+    }.items():
+        correction = Drift(a=0.3, kz=0.11, ky=-0.07, kx=0.013)
+        result = m.extract_range(r, bounds, tmp_path / name, correction=correction, **options)
+        seen[name] = canonical(tmp_path / name)
+        # Whole planes with a cache, 2 x 2 cell crops without one.
+        assert correction.shapes == ({(1, 2, 2)} if options["cache_bytes"] == 0 else {(1, 12, 11)})
+        assert result["faces"] > 0
+    assert all(value == seen["cells-b1"] for value in seen.values())
+    m.extract_range(r, bounds, tmp_path / "plain")
+    assert unkeyed(tmp_path / "plain") != [row[:2] + row[3:8] for row in seen["cells-b1"]["nodes"]]
+
+
+def test_reject_invalid_correction(tmp_path):
+    m = api()
+    r = recipe(tmp_path)
+
+    class NoValues:
+        sha256 = "c" * 64
+
+    for bad in (Drift(sha256="C" * 64), Drift(sha256="c" * 63), Drift(sha256=None), NoValues()):
+        with pytest.raises(ValueError, match="correction requires"):
+            m.extract_range(r, [-61, -60], tmp_path / "bad", correction=bad)
+        assert not (tmp_path / "bad").exists()
+    with pytest.raises(ValueError, match="not finite"):
+        m.extract_range(r, [-61, -60], tmp_path / "nan", correction=Drift(a=float("nan")))
+    wrong = Drift()
+    wrong.values = lambda z, y, x: np.zeros((2, 3))
+    with pytest.raises(ValueError, match="do not match"):
+        m.extract_range(r, [-61, -60], tmp_path / "shape", correction=wrong)
+    for name in ("nan", "shape"):
+        assert not (tmp_path / name / "RANGE.json").exists()
+
+
+def test_ranges_of_the_earlier_implementation_open_and_join_but_do_not_mix(tmp_path, frozen):
+    m = api()
+    r = recipe(tmp_path)
+    frozen.extract_range(r, [-61, -60], tmp_path / "old-left")
+    frozen.extract_range(r, [-60, -59], tmp_path / "old-right")
+    m.extract_range(r, [-60, -59], tmp_path / "new-right")
+    with m.RangeReader(tmp_path / "old-left") as reader:
+        assert reader.receipt["complete"] is True
+    joined = m.join_ranges([tmp_path / "old-right", tmp_path / "old-left"], tmp_path / "joined")
+    frozen.extract_range(r, [-61, -59], tmp_path / "old-direct")
+    assert joined["faces"] > 0
+    assert canonical(tmp_path / "joined") == canonical(tmp_path / "old-direct")
+    # The hash of range_surface.py is recipe identity: no join and no resume across it.
+    with pytest.raises(ValueError, match="incompatible range recipe"):
+        m.join_ranges([tmp_path / "old-left", tmp_path / "new-right"], tmp_path / "mixed")
+    before = canonical(tmp_path / "old-left")
+    receipt = (tmp_path / "old-left/RANGE.json").read_bytes()
+    with pytest.raises(ValueError):
+        m.extract_range(r, [-61, -60], tmp_path / "old-left", resume=True)
+    assert canonical(tmp_path / "old-left") == before
+    assert (tmp_path / "old-left/RANGE.json").read_bytes() == receipt
