@@ -85,7 +85,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import hashlib
 import io
 import json
@@ -98,7 +98,6 @@ import numpy as np
 from numpy.typing import NDArray
 import scipy
 from scipy import ndimage, sparse
-from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
 
 from .util import atomic_bytes, digest, file_sha
