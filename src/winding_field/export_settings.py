@@ -167,6 +167,7 @@ def range_request(args):
         ("theta_ref", "theta_ref"),
         ("samples_per_w", "samples_per_w"),
         ("max_edge_world", "max_edge_world"),
+        ("ray_support", "ray_support"),
     ):
         if flag in vars(args):
             request[key] = vars(args)[flag]
