@@ -94,6 +94,34 @@ C contains each global trilinear pair-difference row once, with fixed weight
 prior (including unsupported-node regularization weights). No robust reweighting
 or physical acceptance is added.
 
+**Experimental, ordinary `run` fields only (not `field-converge`):** long same-fibre
+pairs. The rows above join consecutive samples of a fibre at most one grid step apart, so
+a fibre of N links resists an end-to-end change of phi only with stiffness
+`fibre_weight / N`, and a small systematic bias in the edge targets can accumulate along
+a sheet. `--fibre-long-lags-um L1 L2 ...` (setting `fibre_long_lags_um`) adds, for each
+fitted fibre and each lag L in micrometres of arclength, the rows
+`phi(x(t)) - phi(x(t + L)) = 0` for `t = 0, L/2, L, ...` (rule
+`same-fibre-arclength-lag-v1`, stride `long_pairs.LONG_STRIDE_FRACTION = 0.5`), with weight
+`--fibre-long-weight` (default: the fibre weight). They enter the same sum with their own
+`lambda_i`. Curve points are WORLD XYZ micrometres, the frame of the field grid. A fibre is
+the chain of `curves` rows with one `source_id`, ordered by `(source_block, id)` and joined
+where the first point of a row is within `long_pairs.JOIN_ATOL_UM = 1e-6` um of the last
+point of the chain on every axis (the importer's clipper can leave the two copies of a
+block junction one ulp apart); gaps are not bridged.
+A pair is used only when both endpoints lie inside the solved grid and are at least one
+grid spacing apart; nothing is clipped. The pairs live in `RUN/field-long-pairs`, indexed
+by both endpoints, and need the global pair scope: every block receives the pairs with an
+endpoint stencil in its crop, the other endpoint is read as an exterior value, and the
+coarse residual counts each pair once. The lags, stride, weight and the catalog's hash are
+part of the field identity, so a run cannot resume with other pairs. Refused: block pair
+scope, `--field-scope supported`, bounded preparation, `field-converge` (also from a source
+run that used them), fibres without a spatial index, and a setting that yields no pair
+(the error names the longest chain). There is no robust loss: a fitted fibre that changes
+sheet within a lag pulls two sheets together with the full long weight. Nearly every long
+pair is cut by block faces, so sweeps can converge more slowly, and each pair adds up to
+about 128 entries to the coarse operator; the solve logs the counts per lag and that
+estimate before it starts.
+
 F are all free nodes. K contains the origin node with mathematical gauge
 `c_K=0`; global outer faces are natural boundaries, not artificial fixed faces.
 Local solve box faces condition a block update, not the global verifier.

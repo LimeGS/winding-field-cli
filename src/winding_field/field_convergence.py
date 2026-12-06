@@ -730,6 +730,10 @@ def _admit(source, max_sweeps, global_rtol, config):
             entry = state.get("stages", {}).get(stage, {})
             if entry.get("receipt") != name or entry.get("sha256") != file_sha(source / name):
                 raise ValueError("completed prepared/fibres receipt required")
+        if state["config"].get("fibre_long_lags_um") is not None:
+            raise ValueError(
+                "source run uses fibre_long_lags_um; field-converge would drop the long fibre pairs"
+            )
         effective = dict(DEFAULTS, **{k: v for k, v in state["config"].items() if k in CONFIG_KEYS})
         effective.update(config)
         effective["sweeps"] = settings["max_sweeps"]

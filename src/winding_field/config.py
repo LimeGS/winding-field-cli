@@ -77,6 +77,55 @@ def field_geometry(meta, spacing_um=None):
     return geometry
 
 
+def fibre_long_pairs(config):
+    """``(lags_um, weight)`` of the experimental long same-fibre pairs, or None when off.
+
+    Refuses every combination that would drop or misread a long pair, here (before any
+    stage runs) and again in ``field.solve``. Values are floats so that 2000 and 2000.0
+    name the same pairs.
+    """
+    lags = config.get("fibre_long_lags_um")
+    weight = config.get("fibre_long_weight")
+    if lags is None:
+        if weight is not None:
+            raise ValueError("fibre_long_weight requires fibre_long_lags_um")
+        return None
+    if (
+        not isinstance(lags, (list, tuple))
+        or not lags
+        or not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in lags)
+        or any(b <= a for a, b in zip(lags, lags[1:]))
+    ):
+        raise ValueError(
+            "fibre_long_lags_um must be a nonempty strictly increasing list of positive "
+            "finite micrometres"
+        )
+    if weight is None:
+        weight = config.get("fibre_weight", 1.0)
+        if weight == 0:
+            raise ValueError("fibre_long_weight is required when fibre_weight is 0")
+    if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0:
+        raise ValueError("fibre_long_weight must be a positive finite number")
+    scope = config.get(
+        "field_pair_scope", "global" if config.get("field_coarse_factor") else "block"
+    )
+    if scope != "global":
+        raise ValueError(
+            "fibre_long_lags_um requires field_pair_scope global: block-sampled pairs are "
+            "clipped to each block crop and cannot hold a pair that spans blocks"
+        )
+    if config.get("field_scope", "all") == "supported":
+        raise ValueError(
+            "fibre_long_lags_um cannot be combined with field_scope supported: an endpoint "
+            "in an unsolved chunk would be read as a fixed value"
+        )
+    if config.get("bounded_preparation"):
+        raise ValueError(
+            "fibre_long_lags_um is not supported with bounded preparation or field-converge"
+        )
+    return [float(v) for v in lags], float(weight)
+
+
 LASAGNA_DOWNSAMPLE = {"cos": 2, "grad_mag": 4, "nx": 4, "ny": 4}
 
 
@@ -157,6 +206,7 @@ def validate_config(config):
         raise ValueError("disk_estimate_fraction must be a number in (0, 1]")
     if config.get("field_pair_scope", "block") not in ("block", "global"):
         raise ValueError("field_pair_scope must be block or global")
+    fibre_long_pairs(config)
     if config.get("field_memory", "auto") not in ("auto", "disk", "field", "all"):
         raise ValueError("field_memory must be auto, disk, field or all")
     if config.get("field_observation_disk", "auto") not in ("auto", "off"):

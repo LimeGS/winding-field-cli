@@ -121,6 +121,8 @@ preconditioner: jacobi # Opciones: jacobi | amg (multigrid algebraico: requiere 
 field_kernel: eager # Opciones: eager | fused (kernels Triton en GPU, solo CUDA; ~2x más rápido con Jacobi en una GTX 1660; mismo sistema y criterio de parada; fuera de CUDA vuelve a eager y lo anota en el recibo).
 seed_stride: 8 # Opciones: entero >=1; separación de semillas de fibras en muestras de observaciones.
 fibre_weight: 1.0 # Opciones: número finito >=0; peso de restricciones de fibras.
+# fibre_long_lags_um: [2000.0, 5000.0] # Opciones: (experimental) lista no vacía y estrictamente creciente de números finitos > 0, en µm | null/omitir para no usarlos; agrega pares entre dos puntos de la MISMA fibra ajustada separados por esa longitud de arco, uno cada medio lag; requiere field_pair_scope global (el default con field_coarse_factor) y fibras importadas o qual-v2; incompatible con bounded_preparation, field_scope supported y field-converge; cambia el campo y su identidad.
+# fibre_long_weight: 1.0 # Opciones: (experimental) número finito > 0 | null/omitir para usar fibre_weight; peso de los pares de fibre_long_lags_um; requiere fibre_long_lags_um.
 
 # ── Superficies y salida ──────────────────────────────────────────────────────
 # levels: [-31.0] # Opciones: lista NO vacía de isovalores raw phi finitos, únicos; NO W nominal ni nivel CT. Omitir para selección existente.
