@@ -78,10 +78,15 @@ not a calibration for another scroll: measure `h`, the umbilicus, `sheet_step` a
   +X. The tail of `k` and the head of `k+h` now have the **same** level `k+h+phase`.
   Only one continuous contour may cross the gap. It must match the four consecutive
   original XYZ on **each** flank within one output voxel (set `--output-voxel-um` to
-  the CT voxel size for that tolerance). Only missing columns are written. A proposed
-  join is also rejected if the field-grid box of any new face between rows contains
-  an unobserved node. Interpolated rows never supply anchors. Single-turn exports,
-  the outer ends of a range, and `stored`-policy exports receive no cut additions.
+  the CT voxel size for that tolerance). Competing crossings, including a possible
+  crossing in the cell containing the axis, and ambiguous exact-level contacts leave
+  the cut open. Only missing columns are written.
+- Each new triangle or quad between rows needs a fully observed field-grid box. On
+  both Z planes the level must be bracketed in X, with a strictly rising or strictly
+  falling field across the box in the same direction. This ensures one connected
+  sheet between the rows; two valid endpoints alone do not. If this test fails, the
+  affected rows are not repaired. Interpolated rows never supply anchors. Single-turn
+  exports, the outer ends of a range, and `stored`-policy exports receive no cut additions.
   For NPY fields, support means finite values inside the supplied mask; supply a
   mask if extrapolated values are also finite.
 - `--workers N` runs N jobs at once (separate processes, each with its own field
