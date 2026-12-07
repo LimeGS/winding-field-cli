@@ -38,12 +38,14 @@ winding-field extract-spiral --config calib/recipe.json --turns K0 K1 --phase 0.
   point of the axis. Low or high W is chosen once, by which core is more compact in most
   planes. Only enclosed cores count (one touching the edge of the field box is left
   out). A plane whose centroid lies more than 3 mm from the median of its neighbours
-  (+-5 planes) is dropped. The centroids are smoothed along Z (`--smooth-um`, 10 mm
-  FWHM) and the ends are extended linearly from the last five planes to the field's Z
-  range. The report lists every plane (Z, core size, kept), the measured Z range, the
-  distance of the centroids to the polyline and the polyline's distance to a straight
-  line. When the ends were not measured, the report says so: check them, or pass a
-  measured polyline to `extract-spiral` with `--umbilicus-point`.
+  (+-3 planes) is dropped. The centroids are smoothed along Z (`--smooth-um`, 10 mm
+  FWHM). The report lists every plane (Z, core size, kept) and the measured Z range;
+  beyond it `extract-spiral` holds the end points. When much of the field's height was
+  not measured, the report says so.
+  The estimate is only as good as the core: where the innermost turns are missing (the
+  bottom of 175A) it can be 5-10 mm off. A measured axis passed with
+  `--umbilicus-point` (or `umbilicus` in `--config`) is used instead and goes into the
+  recipe unchanged; so does `--handedness` when fibres do not determine `h`.
 - **h and field units per turn** (`--fibres-afv`, H fibres by default): on every fibre
   piece that goes at least `--min-turn` (a quarter) of a turn around the axis, the slope
   of W against turns. `h` is the sign of the weighted median over fibres; the report gives
@@ -57,7 +59,7 @@ Measured on PHerc 175A and 483A (reference: the turns we extracted and checked o
 
 | | 175A | 483A |
 |---|---|---|
-| Umbilicus vs reference axis | 0.3-1.2 mm (planes that jump > 3 mm from their neighbours are dropped) | 0.2-1.5 mm |
+| Umbilicus vs reference axis | 0.3-1.2 mm over Z 35-99 mm; 3-11 mm below (no core there) | 0.6-1.5 mm |
 | h from fibres | undetermined (fibres split 50/50) | +1, 58 % of fibres |
 | Field units per turn, fibres | not usable (interval crosses 0) | 2.3 (wrong: 3.3 sheets) |
 | Field units per sheet, CT | 0.70-0.93 (reference 1.0) | 0.59-0.67 (reference ~0.75) |

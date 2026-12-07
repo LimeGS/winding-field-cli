@@ -958,6 +958,18 @@ def main(argv=None):
     )
     p.add_argument("--config", help="field/geometry JSON (extract-spiral --config format)")
     field_arguments(p)
+    given = p.add_argument_group("known values", argument_default=argparse.SUPPRESS)
+    given.add_argument(
+        "--umbilicus-point",
+        nargs=3,
+        type=float,
+        action="append",
+        help="WORLD XYZ in increasing Z; a measured axis is used instead of the field estimate",
+    )
+    given.add_argument("--handedness", type=int, choices=(-1, 1), help="kept unless fibres say")
+    given.add_argument(
+        "--calibrated-sheet-step", type=float, help="field units per sheet for the recipe"
+    )
     p.add_argument("--fibres-afv", help="AFV fibres: handedness and field units per turn")
     p.add_argument(
         "--fibres-afv-geometry",

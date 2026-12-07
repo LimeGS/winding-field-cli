@@ -122,7 +122,6 @@ def test_a_plane_whose_core_jumps_is_dropped(tmp_path):
         polyline, report = umbilicus_from_field(source, dict(SETTINGS, max_jump_um=3 * UM))
     assert report["planes_dropped_jump"] >= 1
     assert sum(not plane["kept"] for plane in report["planes"]) == report["planes_dropped_jump"]
-    assert report["extrapolated_ends"] >= 1
     cx, cy = centre(polyline[:, 2])
     assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 1.0
 
@@ -259,3 +258,19 @@ def test_cli_calibrate_spiral_without_fibres_or_ct(tmp_path, capsys):
     recipe = json.loads((tmp_path / "c/recipe.json").read_text())
     assert report["sheet_step"]["source"] == "geometry" and "h" not in recipe
     assert report["h"]["value"] is None and len(recipe["umbilicus"]) >= 2
+
+
+def test_cli_calibrate_spiral_keeps_a_given_axis_and_handedness(tmp_path, capsys):
+    from winding_field.cli import main
+
+    r = request(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps(r))
+    axis = [[1.0, 2.0, 0.0], [1.5, 2.5, 50.0]]
+    argv = ["calibrate-spiral", "--config", str(tmp_path / "config.json"), "--handedness", "-1",
+            "--umbilicus-point", *map(str, axis[0]), "--umbilicus-point", *map(str, axis[1]),
+            "--output", str(tmp_path / "c")]  # fmt: skip
+    assert main(argv) == 0, capsys.readouterr().err
+    report = json.loads((tmp_path / "c/SPIRAL-CALIBRATION.json").read_text())
+    recipe = json.loads((tmp_path / "c/recipe.json").read_text())
+    assert recipe["umbilicus"] == axis and report["umbilicus"]["method"] == "given"
+    assert recipe["h"] == -1 and report["h"]["source"] == "request"
