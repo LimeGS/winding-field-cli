@@ -949,7 +949,7 @@ def main(argv=None):
     p.add_argument("--resume", action="store_true")
     p = sub.add_parser(
         "calibrate-spiral",
-        help="measure the umbilicus, handedness and field units per sheet for extract-spiral",
+        help="measure the umbilicus; estimate handedness and field units per sheet for extract-spiral",
         description="Measure what extract-spiral needs: the umbilicus from the field (core "
         "centroid per plane, smoothed in Z), the handedness and field units per turn from "
         "fibres (optional), and field units per sheet from CT pitch along radial rays "

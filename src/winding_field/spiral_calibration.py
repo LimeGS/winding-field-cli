@@ -558,12 +558,16 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
         note="estimates only: extract a few turns with each candidate and check on CT that "
         "consecutive turns are one sheet apart, then pass --calibrated-sheet-step",
     )
+    # Fibres are not calibration either: on 175A with the measured axis they gave -0.52
+    # units per turn (CI -0.71 to -0.18) where the turns are +1.0 apart. The recipe takes
+    # h only from --handedness; the fibre estimate is reported.
+    given = request.get("h")
     report["h"] = dict(
-        value=h,
-        source="fibres" if h is not None else ("request" if request.get("h") else None),
-        note=None
-        if h is not None
-        else "not determined: no usable fibres (see fibres); pass --handedness to extract-spiral",
+        value=given,
+        source="request" if given is not None else None,
+        fibres_estimate=h,
+        note="estimate only: extract a few turns with each sign and check on CT that "
+        "consecutive turns are one sheet apart, then pass --handedness",
     )
     report["phase"] = dict(
         value=None,
@@ -572,10 +576,8 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
     recipe = {k: v for k, v in request.items() if k not in ("umbilicus", "h")}
     recipe["umbilicus"] = [[round(float(v), 4) for v in p] for p in umbilicus]
     recipe.setdefault("sheet_step", chosen)
-    if h is not None:
-        recipe["h"] = h
-    elif request.get("h") is not None:
-        recipe["h"] = request["h"]
+    if given is not None:
+        recipe["h"] = given
     atomic_json(output / "recipe.json", recipe)
     report["recipe"] = "recipe.json"
     atomic_json(output / "SPIRAL-CALIBRATION.json", report)

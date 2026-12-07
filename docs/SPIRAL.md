@@ -23,7 +23,7 @@ follows one physical sheet; check that on the CT before using a turn.
 
 ## Calibration (`calibrate-spiral`)
 
-`calibrate-spiral` measures the umbilicus, `h` and `sheet_step` and writes them as
+`calibrate-spiral` measures the umbilicus and estimates `h` and `sheet_step`; it writes
 `OUTPUT/recipe.json`, a `--config` for `extract-spiral`, with every estimate and
 its spread in `OUTPUT/SPIRAL-CALIBRATION.json`:
 
@@ -45,7 +45,7 @@ winding-field extract-spiral --config calib/recipe.json --turns K0 K1 --phase 0.
   The estimate is only as good as the core: where the innermost turns are missing (the
   bottom of 175A) it can be 5-10 mm off. A measured axis passed with
   `--umbilicus-point` (or `umbilicus` in `--config`) is used instead and goes into the
-  recipe unchanged; so does `--handedness` when fibres do not determine `h`.
+  recipe unchanged; so do `--handedness` and `--calibrated-sheet-step`.
 - **h and field units per turn** (`--fibres-afv`, H fibres by default): on every fibre
   piece that goes at least `--min-turn` (a quarter) of a turn around the axis, the slope
   of W against turns. `h` is the sign of the weighted median over fibres; the report gives
@@ -60,7 +60,7 @@ Measured on PHerc 175A and 483A (reference: the turns we extracted and checked o
 | | 175A | 483A |
 |---|---|---|
 | Umbilicus vs reference axis | 0.3-1.2 mm over Z 56-99 mm; 3.7 mm at 35 mm, 10-12 mm below (no core there) | 1.0-1.8 mm over Z 35-102 mm; 3-4 mm at the ends |
-| h from fibres | undetermined (fibres split 50/50) | +1, 58 % of fibres |
+| h from fibres | wrong sign with the measured axis (-0.52 units per turn, 55 % support; reference +1.0) | +1, 58 % of fibres |
 | Field units per turn, fibres | not usable (interval crosses 0) | 2.3 (wrong: 3.3 sheets) |
 | Field units per sheet, CT | 0.70-0.93 (reference 1.0) | 0.59-0.67 (reference ~0.75) |
 
@@ -69,8 +69,8 @@ sheet can show more than one bright layer (on 175A, ~1.6 bright peaks per sheet)
 the CT pitch is ambiguous by that factor. Before a whole-scroll run, extract a few
 turns and check on CT that consecutive turns are one sheet apart.
 
-So `recipe.json` keeps the given (or geometry) `sheet_step` and leaves `h` out when the
-fibres do not determine it; the CT and fibre values are in the report as candidates.
+So `recipe.json` keeps the given (or geometry) `sheet_step` and writes `h` only from
+`--handedness`; the CT and fibre values are in the report as candidates.
 The phase is not measured either: no CT test without ink told phases apart. Before a
 whole-scroll run, extract a few turns for each candidate step and phase, check on CT
 that consecutive turns are one sheet apart, and choose the phase with ink.
