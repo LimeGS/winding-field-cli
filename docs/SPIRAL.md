@@ -59,7 +59,7 @@ Measured on PHerc 175A and 483A (reference: the turns we extracted and checked o
 
 | | 175A | 483A |
 |---|---|---|
-| Umbilicus vs reference axis | 0.3-1.2 mm over Z 35-99 mm; 3-11 mm below (no core there) | 0.6-1.5 mm |
+| Umbilicus vs reference axis | 0.3-1.2 mm over Z 56-99 mm; 3.7 mm at 35 mm, 10-12 mm below (no core there) | 1.0-1.8 mm over Z 35-102 mm; 3-4 mm at the ends |
 | h from fibres | undetermined (fibres split 50/50) | +1, 58 % of fibres |
 | Field units per turn, fibres | not usable (interval crosses 0) | 2.3 (wrong: 3.3 sheets) |
 | Field units per sheet, CT | 0.70-0.93 (reference 1.0) | 0.59-0.67 (reference ~0.75) |
