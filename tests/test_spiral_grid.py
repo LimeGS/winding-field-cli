@@ -77,6 +77,9 @@ def test_turns_follow_the_analytic_spiral(tmp_path, h):
         )
         expected = PITCH * (k + 0.5 + h * theta / (2 * np.pi))
         np.testing.assert_allclose(np.hypot(p[:, 0] - cx, p[:, 1] - cy), expected, atol=0.05)
+    for turn in result["per_turn"]:
+        # A single analytic sheet: hits on shared edges only, never far apart.
+        assert turn["multi_hit"]["multi_hit_sep_gt80um"] == 0
     for pair in result["pairs"]:
         assert pair["crossing_share"] == 0
         np.testing.assert_allclose(pair["gap_um_p10_p50_p90"], [PITCH * 4.0] * 3, atol=0.5)

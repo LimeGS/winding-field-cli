@@ -63,14 +63,20 @@ not a calibration for another scroll: measure `h`, the umbilicus, `sheet_step` a
   tolerance).
 - Folds: when several triangles cover one node, the hit closest to a smooth
   reference radius (Gaussian, 1 mm, built from single-hit nodes) wins; ties go to
-  the larger component. `meta.json` counts multi-hit nodes by radial spread.
+  the larger component. `SPIRAL.json` counts multi-hit nodes per turn by radial
+  spread. Where several sheets of the level set cross one node far apart, the
+  kept one is a choice: on PHerc 175A about half the nodes of some slabs had
+  candidates more than 80 um apart, and the 1e-4 tolerance alone changed the
+  kept sheet on 1-17 % of the nodes of a slab (mm-scale jumps). Check
+  `sep_gt80um_share` before trusting a turn.
 - Stitching joins the slabs of each turn (a later slab wins on the shared row). An
   empty row between two filled rows is filled by the 3D average of its neighbours
   and recorded in `seam_rows_interpolated` and `interp_mask.tif`; it is a safety net
   and is expected to stay at zero.
 - `--workers N` runs N jobs at once (separate processes, each with its own field
   reader). Each job holds one slab of the field and its mesh in memory, so
-  measure one job before choosing N. Results do not depend on N.
+  measure one job before choosing N (PHerc 175A at 34.56 um, 4 turns per job:
+  124-301 s and about 2.7 GB RSS per job). Results do not depend on N.
 - Resume: a job is skipped when its marker in `jobs/` exists and its pieces are
   still there. The recipe (code hashes included) must be identical.
 

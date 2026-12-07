@@ -627,6 +627,20 @@ def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_piec
         shutil.rmtree(output / "pieces", ignore_errors=True)
     shutil.rmtree(output / "work", ignore_errors=True)
     stats = [t for r in results for t in r["turns"].values()]
+    # Multi-hit nodes: several isosurface sheets cross one (theta, z) node and the
+    # rasteriser keeps one. Where their radial spread is large, the kept sheet is a
+    # choice that small tolerance changes can flip; report it per turn.
+    folds = ("nodes", "multi_hit_nodes", "multi_hit_sep_lt10um")
+    folds += ("multi_hit_sep_10_80um", "multi_hit_sep_gt80um")
+    for turn in stitched:
+        parts = [r["turns"][str(turn["turn"])] for r in results if str(turn["turn"]) in r["turns"]]
+        counts = {f: sum(p[f] for p in parts) for f in folds}
+        total = max(counts["nodes"], 1)
+        turn["multi_hit"] = dict(
+            counts,
+            share=round(counts["multi_hit_nodes"] / total, 4),
+            sep_gt80um_share=round(counts["multi_hit_sep_gt80um"] / total, 4),
+        )
     result = dict(
         status="SPIRAL_READY" if stitched else "EMPTY",
         version=VERSION,
