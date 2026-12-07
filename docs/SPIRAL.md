@@ -16,7 +16,8 @@ interpolated in Z), `h` is the handedness, and `sheet_step` is the number of raw
 field units per turn. `s` jumps by exactly `h` across the half-plane theta = 0, so
 field nodes within 1.5 Y spacings of it are marked inadmissible and the surface
 never closes across the jump. Each turn is an open sheet from theta = 0 to 2*pi;
-turn `k` continues into turn `k + h` at the seam.
+turn `k` continues into turn `k + h` at the seam. When both turns are requested,
+`extract-spiral` can recover the missing native columns at this cut.
 
 This imposes an angular hypothesis on the field. It does **not** show that a turn
 follows one physical sheet; check that on the CT before using a turn.
@@ -73,6 +74,16 @@ not a calibration for another scroll: measure `h`, the umbilicus, `sheet_step` a
   empty row between two filled rows is filled by the 3D average of its neighbours
   and recorded in `seam_rows_interpolated` and `interp_mask.tif`; it is a safety net
   and is expected to stay at zero.
+- Cut recovery reads the original field on the native Z plane using signed theta about
+  +X. The tail of `k` and the head of `k+h` now have the **same** level `k+h+phase`.
+  Only one continuous contour may cross the gap. It must match the four consecutive
+  original XYZ on **each** flank within one output voxel (set `--output-voxel-um` to
+  the CT voxel size for that tolerance). Only missing columns are written. A proposed
+  join is also rejected if the field-grid box of any new face between rows contains
+  an unobserved node. Interpolated rows never supply anchors. Single-turn exports,
+  the outer ends of a range, and `stored`-policy exports receive no cut additions.
+  For NPY fields, support means finite values inside the supplied mask; supply a
+  mask if extrapolated values are also finite.
 - `--workers N` runs N jobs at once (separate processes, each with its own field
   reader). Each job holds one slab of the field and its mesh in memory, so
   measure one job before choosing N (PHerc 175A at 34.56 um, 4 turns per job:
@@ -87,7 +98,7 @@ spiral/
   SPIRAL_RECIPE.json      run identity (no paths)
   SPIRAL.json             receipt, written last: per-turn files and QC, pair gaps
   jobs/<job>.json         job markers
-  turns/turn_<k>/x.tif y.tif z.tif meta.json [interp_mask.tif]
+  turns/turn_<k>/x.tif y.tif z.tif meta.json cut_recovered.tif [interp_mask.tif]
 ```
 
 XYZ are float32 in output voxels (`world * voxel_um / output_voxel_um`), `-1` for
@@ -98,12 +109,19 @@ and empty interior rows. `SPIRAL.json` adds, for consecutive turns, the radial g
 on shared nodes and the share of nodes where the order is reversed. None of these
 is an on-sheet test.
 
+`cut_recovered.tif` is uint8 on the same grid: `1` only at newly extracted XYZ,
+`0` elsewhere. `cut_recovered_nodes` counts these in the turn metadata and receipt.
+It is separate from `interp_mask.tif`; the field, all previously valid XYZ and the
+original tifxyz `scale` (based on the pre-recovery median radius) are preserved.
+
 ## Limits
 
 - The grid is a cylindrical unwrap, not a flattening: on PHerc 175A most of the
   area is stretched or sheared by more than 10 %. Letter shapes need a flattening
   step (not part of this command yet).
-- Turns very close to the umbilicus lose nodes near the seam, where the masked
-  half-plane is wide in theta.
+- The local search uses 24 columns per flank at `nth=6400` (at least 24 at coarser
+  resolutions where the positive-X quadrant permits; proportionally more at finer
+  ones). A gap too wide to anchor, a fold with ambiguous crossings or missing
+  support leaves the cut open.
 - A whole scroll is large: PHerc 175A (147 turns, 2500 Z rows, 6400 columns) wrote
   9.5 GB of tifxyz; jobs need scratch space for one mesh store each.
