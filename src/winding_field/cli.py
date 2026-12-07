@@ -909,6 +909,44 @@ def main(argv=None):
         "the store is the same as without it",
     )
     p.add_argument("--output", required=True)
+    p = sub.add_parser(
+        "extract-spiral",
+        help="extract whole spiral turns as one tifxyz per turn (isosurface, theta x z grid)",
+        description="Extract the level sets s = W/sheet_step - h*theta/2pi = k + phase for turns "
+        "K0..K1, theta about the umbilicus. Each turn is written as tifxyz on a cylindrical grid "
+        "(columns = theta, rows = field Z nodes); it is an unwrap, not a flattening. This "
+        "imposes an angular hypothesis and does not establish that a turn follows one sheet.",
+    )
+    p.add_argument("--config", help="field/geometry/umbilicus recipe JSON (extract-range format)")
+    field_arguments(p)
+    group = p.add_argument_group("spiral settings", argument_default=argparse.SUPPRESS)
+    group.add_argument(
+        "--umbilicus-point", nargs=3, type=float, action="append", help="WORLD XYZ in increasing Z"
+    )
+    group.add_argument("--handedness", type=int, choices=(-1, 1))
+    group.add_argument(
+        "--calibrated-sheet-step",
+        type=float,
+        help="raw field units per turn of the spiral (default: geometry sheet_step)",
+    )
+    group.add_argument("--phase", type=float, help="level offset in [0,1): s = k + phase (0.5)")
+    group.add_argument("--nth", type=int, help="theta columns per turn (6400)")
+    group.add_argument(
+        "--min-area-mm2", type=float, help="drop isosurface components smaller than this (1.0)"
+    )
+    group.add_argument("--slab", type=int, help="field Z nodes per job (128)")
+    group.add_argument("--turns-per-job", type=int, help="turns extracted together (12)")
+    group.add_argument(
+        "--output-voxel-um",
+        type=float,
+        help="voxel size of the written XYZ in micrometres, e.g. the CT voxel "
+        "(default: geometry voxel_um, i.e. world units)",
+    )
+    p.add_argument("--turns", nargs=2, type=int, required=True, metavar=("K0", "K1"))
+    p.add_argument("--workers", type=int, default=1, help="parallel jobs (processes)")
+    p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
+    p.add_argument("--output", required=True)
+    p.add_argument("--resume", action="store_true")
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
     p.add_argument("--output", required=True)
@@ -1407,6 +1445,31 @@ def main(argv=None):
                     )
                 },
             )
+        elif args.command == "extract-spiral":
+            from .spiral_grid import extract_spiral
+            from .export_settings import range_request
+
+            request = range_request(args)
+            for key in (
+                "phase",
+                "nth",
+                "min_area_mm2",
+                "slab",
+                "turns_per_job",
+                "output_voxel_um",
+            ):
+                if key in vars(args):
+                    request[key] = vars(args)[key]
+            result = extract_spiral(
+                request,
+                args.turns,
+                args.output,
+                workers=args.workers,
+                resume=args.resume,
+                keep_pieces=args.keep_pieces,
+            )
+            # Per-turn details are in SPIRAL.json.
+            result = {k: v for k, v in result.items() if k not in ("per_turn", "pairs")}
         elif args.command == "join-ranges":
             from .range_surface import join_ranges
 
