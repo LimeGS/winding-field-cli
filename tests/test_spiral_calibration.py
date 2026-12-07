@@ -115,7 +115,7 @@ def test_a_plane_whose_core_jumps_is_dropped(tmp_path):
     values = np.load(r["field"]["path"])
     # Planes 0-3: a deeper enclosed basin 20 units from the axis.
     basin = np.hypot(np.indices(values.shape[1:])[1] - 50.0, np.indices(values.shape[1:])[0] - 20.0)
-    values[:4] = np.minimum(values[:4], basin[None] * 0.5 - 3.0)
+    values[:8] = np.minimum(values[:8], basin[None] * 0.5 - 3.0)
     np.save(r["field"]["path"], values)
     r["field"]["sha256"] = file_sha(r["field"]["path"])
     with FieldSource(r["field"], r["geometry"]) as source:
