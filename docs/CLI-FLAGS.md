@@ -71,6 +71,7 @@ The corresponding family tests must compare maximal file and flag requests.
 | `prepared render` | `surface_workflow._render_settings` | Mesh path, output, dimensions, views, triangle batch, levels, reserve |
 | `export-sheets` | `flattening.original_pipeline.settings`, `flattening.patches.settings`, `flattening.matrix.settings` | Run/field/mesh exclusivity, levels, CT and selected level, output frame, mode-specific pitch, budgets, cache/workers, backend/native settings, centerline/reference controls, TIFF and resume |
 | `extract-range` | `range_surface._recipe`, `_bounds` | Field+geometry, repeated umbilicus points, handedness, W/theta reference, samples per W, maximum edge, ray support, calibrated sheet step, plane cache bytes, exact decimal W bounds |
+| `extract-spiral` | `spiral_grid.spiral_recipe` | Field+geometry, repeated umbilicus points, handedness, calibrated sheet step, phase, theta columns, minimum component area, slab and turn grouping, output voxel size, turn bounds, workers, resume |
 | `join-ranges` | `range_surface` | Actual input range artifacts and output; no extra settings recipe |
 | `export-uvw` | `uvw_pipeline`, field descriptors | Field+geometry, reference-sheet data, levels, CT/calibration/selected level, canvas, workers, cache, output and resume |
 | `tifxyz`, `verify-tifxyz` | `tifxyz_contract.validate_request`, `config.tifxyz_settings` | Full direct request or saved output; verification remains read-only |

@@ -32,6 +32,7 @@ ROOT_COMMANDS = {
     "extract-range",
     "join-ranges",
     "cut-range",
+    "extract-spiral",
     "export-sheets",
     "export-spiral-crossings",
     "export-uvw",
