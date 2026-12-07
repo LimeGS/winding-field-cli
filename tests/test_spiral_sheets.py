@@ -141,6 +141,8 @@ def test_export_sheets_flattens_each_spiral_turn(tmp_path, monkeypatch, capsys, 
     args = recorder.calls[0]["args"]
     # Default pitch: the field spacing (1 world unit) in micrometres.
     assert args.render_pitch_um == 4.0 and args.flattening_method == "slim"
+    # A turn is one sheet: only its largest piece is flattened unless asked otherwise.
+    assert args.main_sheet_only is True
     sheets = json.loads((out / "SHEETS.json").read_text())
     assert sheets["status"] == "SHEETS_READY" and sorted(sheets["levels"]) == ["turn_2", "turn_3"]
     assert sheets["levels"]["turn_2"]["piece"]["decimation"]["factor"] == 4
@@ -148,6 +150,7 @@ def test_export_sheets_flattens_each_spiral_turn(tmp_path, monkeypatch, capsys, 
     identity = json.loads((out / "EXPORT.json").read_text())
     assert identity["spiral_turns"]["turns"] == [2, 3]
     assert identity["spiral_turns"]["fill_holes_max_nodes"] == 10
+    assert identity["spiral_turns"]["main_sheet_only"] is True
     assert pieces["identity"]["decimate"] == 4
     # Resume gives the same receipt; another decimation is refused.
     assert main([*argv, "--resume"]) == 0
