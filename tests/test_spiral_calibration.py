@@ -110,6 +110,21 @@ def test_extreme_w_in_a_corner_of_the_box_is_not_the_core(tmp_path):
     assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 0.3
 
 
+def test_a_plane_whose_core_jumps_is_dropped(tmp_path):
+    r = request(tmp_path)
+    values = np.load(r["field"]["path"])
+    # Planes 0-3: a deeper enclosed basin 20 units from the axis.
+    basin = np.hypot(np.indices(values.shape[1:])[1] - 50.0, np.indices(values.shape[1:])[0] - 20.0)
+    values[:4] = np.minimum(values[:4], basin[None] * 0.5 - 3.0)
+    np.save(r["field"]["path"], values)
+    r["field"]["sha256"] = file_sha(r["field"]["path"])
+    with FieldSource(r["field"], r["geometry"]) as source:
+        polyline, report = umbilicus_from_field(source, dict(SETTINGS, max_jump_um=3 * UM))
+    assert report["planes_dropped_jump"] >= 1
+    cx, cy = centre(polyline[:, 2])
+    assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 1.0
+
+
 @pytest.mark.parametrize("h", [1, -1])
 def test_fibres_give_handedness_and_field_units_per_turn(tmp_path, h):
     r = request(tmp_path)
@@ -216,8 +231,10 @@ def test_calibration_writes_an_extract_spiral_recipe(tmp_path):
     )
     recipe = json.loads((tmp_path / "calib/recipe.json").read_text())
     assert recipe["h"] == -1 and recipe["phase"] == 0.625
-    assert recipe["sheet_step"] == pytest.approx(STEP, rel=0.03)
-    assert report["sheet_step"]["source"] == "ct" and not report["sheet_step"]["fibres_ct_disagree"]
+    # Estimates are reported, not used: the recipe keeps the geometry's sheet_step.
+    assert recipe["sheet_step"] == STEP and report["sheet_step"]["source"] == "geometry"
+    assert report["sheet_step"]["ct_estimate"] == pytest.approx(STEP, rel=0.03)
+    assert report["sheet_step"]["fibres_estimate"] == pytest.approx(STEP, rel=0.03)
     assert report["phase"]["value"] is None
     saved = json.loads((tmp_path / "calib/SPIRAL-CALIBRATION.json").read_text())
     assert saved["umbilicus"]["core"] == "low W" and saved["fibres"]["h"] == -1
