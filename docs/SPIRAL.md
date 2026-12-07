@@ -36,8 +36,14 @@ winding-field extract-spiral --config calib/recipe.json --turns K0 K1 --phase 0.
 - **Umbilicus** (field only): in one plane every `--slab-um` (2 mm), the nodes within
   `--inner-w` (3 sheet steps) of the plane's extreme W are the core; their centroid is a
   point of the axis. Low or high W is chosen once, by which core is more compact in most
-  planes. The centroids are smoothed along Z (`--smooth-um`, 10 mm FWHM). The report
-  gives their distance to the polyline and the polyline's distance to a straight line.
+  planes. Only enclosed cores count (one touching the edge of the field box is left
+  out). A plane whose centroid lies more than 3 mm from the median of its neighbours
+  (+-5 planes) is dropped. The centroids are smoothed along Z (`--smooth-um`, 10 mm
+  FWHM) and the ends are extended linearly from the last five planes to the field's Z
+  range. The report lists every plane (Z, core size, kept), the measured Z range, the
+  distance of the centroids to the polyline and the polyline's distance to a straight
+  line. When the ends were not measured, the report says so: check them, or pass a
+  measured polyline to `extract-spiral` with `--umbilicus-point`.
 - **h and field units per turn** (`--fibres-afv`, H fibres by default): on every fibre
   piece that goes at least `--min-turn` (a quarter) of a turn around the axis, the slope
   of W against turns. `h` is the sign of the weighted median over fibres; the report gives
