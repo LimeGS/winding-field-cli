@@ -85,3 +85,40 @@ def test_merge_refuses_a_tampered_source(tmp_path):
     with pytest.raises(SystemExit, match="checksum"):
         merge.main([str(a), str(b), "--output", str(tmp_path / "m")])
     assert not (tmp_path / "m").exists()
+
+
+def test_load_reads_every_shard_of_a_merged_store(tmp_path):
+    rays_a = [np.float32([1, 2, 3]), np.float32([4, 5, 6, 7])]
+    rays_b = [np.float32([8, 9, 10]), np.float32([11, 12, 13, 14, 15])]
+    a, b = store(tmp_path / "a", rays_a), store(tmp_path / "b", rays_b)
+    out = tmp_path / "m"
+    merge.main([str(a), str(b), "--output", str(out)])
+    got = sc.load(out)
+    assert len(got["ray_origin_zyx"]) == 4 and len(got["seed_winding"]) == 4
+    assert got["crossing_offsets"].tolist() == [0, 3, 7, 10, 15]
+    assert np.array_equal(got["crossing_t"], np.concatenate(rays_a + rays_b))
+
+
+def test_merge_refuses_the_same_store_twice(tmp_path):
+    a = store(tmp_path / "a", [np.float32([1, 2, 3])])
+    with pytest.raises(SystemExit, match="given twice"):
+        merge.main([str(a), str(a), "--labels", "x", "y", "--output", str(tmp_path / "m")])
+
+
+def _with_voxel(root, um):
+    man = json.loads((root / "manifest.json").read_text())
+    man["source_attributes"] = dict(fit_voxel_um=um)
+    man["fingerprint"] = sc.manifest_fingerprint(man)
+    (root / "manifest.json").write_text(json.dumps(man))
+    return root
+
+
+def test_merge_carries_one_voxel_size_and_refuses_two(tmp_path):
+    a = _with_voxel(store(tmp_path / "a", [np.float32([1, 2, 3])]), 8.64)
+    b = _with_voxel(store(tmp_path / "b", [np.float32([4, 5, 6])]), 8.64)
+    c = _with_voxel(store(tmp_path / "c", [np.float32([7, 8, 9])]), 9.6)
+    merge.main([str(a), str(b), "--output", str(tmp_path / "ab")])
+    assert sc.load(tmp_path / "ab")["manifest"]["source_attributes"]["fit_voxel_um"] == 8.64
+    with pytest.raises(SystemExit, match="different fit voxel sizes"):
+        merge.main([str(a), str(c), "--output", str(tmp_path / "ac")])
+    assert not (tmp_path / "ac.partial").exists()
