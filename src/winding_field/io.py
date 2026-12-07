@@ -722,6 +722,12 @@ class Volume:
             raise FileNotFoundError(f"missing local CT chunk (not known air): {key}")
         return self._record(key, self._native_bytes(key, self._ledger_pin(key)))
 
+    def keep_cached(self, keys):
+        """Protect the cached encoded chunks of ``keys`` from eviction by later fetches."""
+        if self._native is not None:
+            with self._transport_lock, self._lock():
+                self._native.keep(self.source + "/" + key for key in keys)
+
     def _native_bytes(self, key, pinned=UNPINNED):
         with self._transport_lock:
             with self._lock():

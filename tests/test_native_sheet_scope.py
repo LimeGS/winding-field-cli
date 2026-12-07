@@ -211,6 +211,94 @@ def test_a_distorted_holed_map_is_solved_unrolled_and_then_as_a_disk(
     assert summary["coverage_fraction"] == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("median", "better"),
+        ("median", "raises"),
+        ("median", "no nearer"),
+        ("median", "does not unroll"),
+        ("tails", "better"),
+        ("tails", "no nearer"),
+    ],
+)
+def test_an_unconverged_lscm_map_off_scale_is_solved_again_unrolled(
+    tmp_path,
+    monkeypatch,
+    flatboi_app,  # noqa: F811
+    first,
+    second,
+):
+    # 175A W -41, W -48, W -95: LSCM seed, 200 steps without converging, median edge 0.80 to
+    # 0.96, all inside the stretch gate, and the level's picture came out off scale. W -61
+    # re-extracted: median 0.985 but edges from 0.72 to 1.32, and the picture uneven.
+    off = dict(p50=0.88) if first == "median" else dict(p01=0.72, p50=0.985, p99=1.32)
+    from winding_field.flattening import flatboi, native_global
+
+    vertices, faces = curved_sheet()
+    vertices, faces = punch(vertices, faces, [20 * 60 + 28], 3.5)
+    stats, solve, calls, solves = native_global._stats, flatboi.solve_batch, [], []
+
+    def drifted_stats(*args):
+        result = stats(*args)
+        calls.append(1)
+        if len(calls) == 1:
+            result["edge_stretch"].update(off)
+        elif second == "no nearer":
+            result["edge_stretch"]["p50"] = 1.2
+        return result
+
+    def out_of_steps(items, *args, **kwargs):
+        if len(items[0][1]) == 2:  # the smoke test of the runtime
+            return solve(items, *args, **kwargs)
+        solves.append(1)
+        if len(solves) == 2 and second == "raises":
+            raise RuntimeError("Flatboi reported a negative diagonal term")
+        uvs, solver = solve(items, *args, **kwargs)
+        return uvs, dict(solver, converged=len(solves) > 1)
+
+    monkeypatch.setattr(native_global, "_stats", drifted_stats)
+    monkeypatch.setattr(flatboi, "solve_batch", out_of_steps)
+    if second == "does not unroll":
+        monkeypatch.setattr(native_global, "_unrolled_seed", lambda *args, **kwargs: None)
+    receipt, _, summary, _, _, _, _ = flatten(tmp_path, bundle(tmp_path, vertices, faces))
+    piece = receipt["pieces"][0]
+    assert receipt["fallback"] == [] and piece["holes"] == 1
+    if second == "better":
+        assert piece["initialization"] == "unroll" and piece["converged"]
+        assert piece["scale_retry"]["kept"] == "unroll"
+    else:
+        # The first map is the one that stays: never worse than before the second solve.
+        assert piece["initialization"] == "LSCM" and not piece["converged"]
+        assert piece["scale_retry"]["kept"] == "LSCM"
+        assert len(solves) == (1 if second == "does not unroll" else 2)
+    assert piece["scale_retry"]["edge_stretch_p50"] == off["p50"]
+    assert sorted(piece["scale_retry"]) == [
+        "edge_stretch_p01",
+        "edge_stretch_p50",
+        "edge_stretch_p99",
+        "kept",
+    ]
+    assert summary["coverage_fraction"] == pytest.approx(1.0)
+
+
+def test_a_converged_or_in_scale_lscm_map_is_not_solved_again(tmp_path, monkeypatch, flatboi_app):  # noqa: F811
+    from winding_field.flattening import flatboi
+
+    vertices, faces = curved_sheet()
+    vertices, faces = punch(vertices, faces, [20 * 60 + 28], 3.5)
+    solve, solves = flatboi.solve_batch, []
+
+    def out_of_steps(items, *args, **kwargs):
+        solves.append(len(items[0][1]) > 2)
+        uvs, solver = solve(items, *args, **kwargs)
+        return uvs, dict(solver, converged=False)
+
+    monkeypatch.setattr(flatboi, "solve_batch", out_of_steps)
+    receipt, _, _, _, _, _, _ = flatten(tmp_path, bundle(tmp_path, vertices, faces))
+    assert sum(solves) == 1 and "scale_retry" not in receipt["pieces"][0]
+
+
 @pytest.mark.parametrize("collapsed", [False, True])
 def test_a_disk_map_made_because_the_holes_failed_is_gated_and_names_the_error(
     tmp_path,
