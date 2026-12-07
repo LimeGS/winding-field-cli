@@ -90,13 +90,15 @@ def _weighted_median(values, weights):
 # --- umbilicus ---------------------------------------------------------------------------
 
 
-def _basin(values, ok, inner_w, sign):
-    """Core of one plane on one side (sign +1: low W, -1: high W), or None.
+def _basins(values, ok, inner_w, sign):
+    """Candidate cores of one plane on one side (sign +1: low W, -1: high W), deepest first.
 
-    The core is the region within ``inner_w`` of the most extreme W of the plane that is
-    enclosed by the plane: regions that touch the edge of the field box are left out, so
-    unconstrained low or high W in a corner or along an edge (PHerc 175A) cannot win. The
-    extreme is searched in the lowest 20, 10, 5, 2 and 1 % of W in turn.
+    A candidate is the region within ``inner_w`` of the extreme W of one enclosed basin:
+    regions that touch the edge of the field box are left out, so unconstrained low or
+    high W in a corner or along an edge (PHerc 175A) cannot be a core. Basins are the
+    enclosed components of the lowest 20 % of W (10, 5, 2, 1 % when none is enclosed).
+    A plane can hold more than one (175A: a second basin 10 mm from the axis in the
+    lowest planes); the caller chooses with the other planes.
     """
     from scipy import ndimage
 
@@ -115,27 +117,40 @@ def _basin(values, ok, inner_w, sign):
     for percent in (20, 10, 5, 2, 1):
         labels, keep = enclosed(ok & (v <= np.percentile(finite, percent)))
         if keep.any():
-            inside = keep[labels]
             break
     else:
-        return None
-    seed = np.unravel_index(np.argmin(np.where(inside, v, np.inf)), v.shape)
-    labels, keep = enclosed(ok & (v <= v[seed] + inner_w))
-    if not keep[labels[seed]]:
-        return None  # the core reaches the edge of the box
-    return labels == labels[seed]
+        return []
+    seeds = []
+    for label in np.flatnonzero(keep):
+        inside = labels == label
+        seeds.append(np.unravel_index(np.argmin(np.where(inside, v, np.inf)), v.shape))
+    seeds.sort(key=lambda seed: v[seed])
+    candidates, taken = [], np.zeros(v.shape, bool)
+    for seed in seeds[:8]:
+        if taken[seed]:
+            continue
+        grown, open_ = enclosed(ok & (v <= v[seed] + inner_w))
+        if not open_[grown[seed]]:
+            continue  # this core reaches the edge of the box
+        mask = grown == grown[seed]
+        taken |= mask
+        candidates.append(mask)
+    return candidates
 
 
 def _core(values, ok, inner_w):
-    """Low-W and high-W cores of one plane (a mask or None each), or None."""
+    """Candidate low-W and high-W cores of one plane (two lists), or None."""
     if ok.sum() < 16:
         return None
-    cores = tuple(_basin(values, ok, inner_w, sign) for sign in (1, -1))
-    return None if all(c is None for c in cores) else cores
+    cores = tuple(_basins(values, ok, inner_w, sign) for sign in (1, -1))
+    return None if not any(cores) else cores
 
 
-def _spread(mask, xy):
-    if mask is None or mask.sum() < 2:
+def _spread(candidates, xy):
+    if not candidates or candidates[0].sum() < 2:
+        return math.inf
+    mask = candidates[0]
+    if mask.sum() < 2:
         return math.inf
     points = xy[mask]
     return float(np.sqrt(((points - points.mean(0)) ** 2).sum(1).mean()))
@@ -165,52 +180,86 @@ def umbilicus_from_field(source, settings):
         raise ValueError("no field plane has enough valid nodes for the umbilicus")
     votes = sum(1 if a < b else -1 for _, _, (a, b) in planes)
     side = 0 if votes >= 0 else 1  # 0: low W is the core
-    z_world, centres, counts = [], [], []
+    # Pass 1: the deepest candidate of every plane. A robust quadratic in Z through those
+    # is the reference axis; it may bend (483A: 7.5 mm from a straight line).
+    found = []
     for z, cores, _ in planes:
-        mask = cores[side]
-        if mask is None or mask.sum() < settings["min_core_nodes"]:
-            continue
-        z_world.append(origin[2] + z * spacing[2])
-        centres.append(xy[mask].mean(0))
-        counts.append(int(mask.sum()))
-    if len(z_world) < 2:
+        options = [
+            (xy[m].mean(0), int(m.sum()))
+            for m in cores[side]
+            if m.sum() >= settings["min_core_nodes"]
+        ]
+        if options:
+            found.append((origin[2] + z * spacing[2], options))
+    if len(found) < 2:
         raise ValueError("fewer than two planes have a core of min_core_nodes nodes")
+    z_all = np.asarray([z for z, _ in found])
+    first = np.asarray([options[0][0] for _, options in found])
+    t = (z_all - z_all.mean()) / max(np.ptp(z_all), 1e-12)
+    basis = np.column_stack([t**0, t, t**2][: min(3, len(z_all))])
+    # Start from the middle half of the planes, then refit on every plane within twice
+    # max_jump_um of the current curve: a cluster of wrong cores at one end (175A) cannot
+    # bend a fit that starts without it.
+    delta = settings["max_jump_um"] / um
+    quarter = len(z_all) // 4
+    keep = np.zeros(len(z_all), bool)
+    keep[quarter : len(z_all) - quarter] = True
+    for _ in range(10):
+        coef = np.linalg.lstsq(basis[keep], first[keep], rcond=None)[0]
+        error = np.linalg.norm(first - basis @ coef, axis=1)
+        new = error <= 2 * delta
+        if new.sum() < basis.shape[1] or np.array_equal(new, keep):
+            break
+        keep = new
+    reference = basis @ coef
+    # Pass 2: in every plane the candidate nearest the reference; a plane with none within
+    # max_jump_um is dropped.
+    z_world, centres, counts, switched, dropped = [], [], [], 0, 0
+    for (z, options), ref in zip(found, reference):
+        distance = [np.linalg.norm(c - ref) for c, _ in options]
+        best = int(np.argmin(distance))
+        if distance[best] > delta:
+            dropped += 1
+            continue
+        switched += best != 0
+        z_world.append(z)
+        centres.append(options[best][0])
+        counts.append(options[best][1])
+    if len(z_world) < 2:
+        raise ValueError("fewer than two planes have a core near the reference axis")
     z_world, centres, counts = np.asarray(z_world), np.asarray(centres), np.asarray(counts)
-    # A plane whose core sits away from the axis found another enclosed basin (PHerc 175A:
-    # 10 mm off over the lowest planes, consistent among themselves). Cores are compared
-    # with a straight line fitted to the middle third of the planes, refitted on the kept
-    # cores, and dropped beyond max_jump_um, the ends included.
-    jumped = np.zeros(len(z_world), bool)
-    if len(z_world) >= 6:
-        third = len(z_world) // 3
-        keep = np.zeros(len(z_world), bool)
-        keep[third : len(z_world) - third] = True
-        for _ in range(3):
-            design = np.column_stack([np.ones(keep.sum()), z_world[keep]])
-            coef = np.linalg.lstsq(design, centres[keep], rcond=None)[0]
-            fitted = np.column_stack([np.ones_like(z_world), z_world]) @ coef
-            jumped = np.linalg.norm(centres - fitted, axis=1) * um > settings["max_jump_um"]
-            keep = ~jumped
-            if keep.sum() < 2:
-                jumped[:] = False
-                break
-        if (~jumped).sum() >= 2:
-            z_world, centres, counts = z_world[~jumped], centres[~jumped], counts[~jumped]
     sigma = settings["smooth_um"] / um / 2.3548  # FWHM -> sigma, world units
     gap = z_world[:, None] - z_world[None, :]
     kernel = np.exp(-0.5 * (gap / sigma) ** 2) * counts[None, :]
     smooth = kernel @ centres / kernel.sum(1, keepdims=True)
     polyline = np.column_stack([smooth, z_world])
+    # extract-spiral holds the end points beyond the polyline; extend it linearly, from the
+    # last kept planes, to the field's Z range instead.
+    z_lo, z_hi = origin[2], origin[2] + (nz - 1) * spacing[2]
+    ends = []
+    for part, z_end in ((slice(None, 5), z_lo), (slice(-5, None), z_hi)):
+        if (z_end < z_world[0]) if part.start is None else (z_end > z_world[-1]):
+            zs, xy_end = z_world[part], smooth[part]
+            fit = np.polyfit(zs, xy_end, 1) if len(zs) >= 2 else None
+            if fit is not None:
+                ends.append(np.r_[fit[0] * z_end + fit[1], z_end])
+    measured = [float(z_world[0] * um), float(z_world[-1] * um)]
+    for end in ends:
+        polyline = np.vstack([polyline, end])
+    polyline = polyline[np.argsort(polyline[:, 2])]
     residual = np.linalg.norm(centres - smooth, axis=1) * um
     design = np.column_stack([np.ones_like(z_world), z_world])
     line = design @ np.linalg.lstsq(design, smooth, rcond=None)[0]
     report = dict(
-        method="enclosed-core-centroid-per-plane-v2",
+        method="enclosed-core-centroid-per-plane-v3",
         core="low W" if side == 0 else "high W",
         core_votes=dict(low=sum(a < b for _, _, (a, b) in planes), planes=len(planes)),
         inner_w=inner_w,
         planes_used=len(z_world),
-        planes_dropped_jump=int(jumped.sum()),
+        planes_dropped_far=dropped,
+        planes_other_basin=int(switched),
+        measured_z_um=measured,
+        extrapolated_ends=len(ends),
         plane_every_nodes=every,
         core_nodes_p50=int(np.median(counts)),
         centroid_to_polyline_um=dict(
