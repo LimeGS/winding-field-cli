@@ -70,7 +70,7 @@ The corresponding family tests must compare maximal file and flag requests.
 | `prepared mesh/surfaces` | `surface_workflow.load_surface_config` | Field or mesh descriptor; field geometry; raw levels; extraction execution; render settings; parallel levels; resume |
 | `prepared render` | `surface_workflow._render_settings` | Mesh path, output, dimensions, views, triangle batch, levels, reserve |
 | `export-sheets` | `flattening.original_pipeline.settings`, `flattening.patches.settings`, `flattening.matrix.settings` | Run/field/mesh exclusivity, levels, CT and selected level, output frame, mode-specific pitch, budgets, cache/workers, backend/native settings, centerline/reference controls, TIFF and resume |
-| `extract-range` | `range_surface._recipe`, `_bounds` | Field+geometry, repeated umbilicus points, handedness, W/theta reference, samples per W, maximum edge, exact decimal W bounds |
+| `extract-range` | `range_surface._recipe`, `_bounds` | Field+geometry, repeated umbilicus points, handedness, W/theta reference, samples per W, maximum edge, ray support, calibrated sheet step, plane cache bytes, exact decimal W bounds |
 | `join-ranges` | `range_surface` | Actual input range artifacts and output; no extra settings recipe |
 | `export-uvw` | `uvw_pipeline`, field descriptors | Field+geometry, reference-sheet data, levels, CT/calibration/selected level, canvas, workers, cache, output and resume |
 | `tifxyz`, `verify-tifxyz` | `tifxyz_contract.validate_request`, `config.tifxyz_settings` | Full direct request or saved output; verification remains read-only |
@@ -96,6 +96,15 @@ The corresponding family tests must compare maximal file and flag requests.
 `constraint_cache_bytes`. Explicit flags override file defaults. On resume every
 provided value must equal the saved setting; omission reuses it. See
 [automatic convergence](FIELD-CONVERGENCE.md) for units, defaults and limits.
+
+`run`/`plan` settings `fibre_long_lags_um` (flag `--fibre-long-lags-um L...`: a nonempty,
+strictly increasing list of positive finite arclength lags in µm; a flag list replaces the
+file list) and `fibre_long_weight` (`--fibre-long-weight W`: positive finite, default the
+resolved `fibre_weight`) are experimental and absent by default: omission leaves the
+request, `RUN.json` and every identity unchanged, and `null` in a file means off. They are part of the run identity
+(`resume --set` refuses them; `--reuse-from` may change them) and are not `field-converge`
+overrides. Validation refuses them with block pair scope, `field_scope supported` and
+`bounded_preparation` before any stage runs.
 
 | Settings object | Accepted leaves to cover | Mapping/type contract |
 |---|---|---|
@@ -223,7 +232,16 @@ while output-frame flags may override its original-mapping defaults.
 
 `extract-range` accepts optional native `--config` plus field/geometry flags,
 repeated `--umbilicus-point X Y Z`, `--handedness -1|1`, `--w-ref`,
-`--theta-ref`, `--samples-per-w`, `--max-edge-world NUMBER|auto`.
+`--theta-ref`, `--samples-per-w`, `--max-edge-world NUMBER|auto`,
+`--ray-support all|root` and `--calibrated-sheet-step NUMBER` (see
+[RANGES](RANGES.md#determinism-and-supported-domain)). `--calibrated-sheet-step`
+sets the recipe key `sheet_step`, the raw field units per sheet used for the
+range target; the geometry flag `--sheet-step` keeps its meaning and must still
+equal the value the source embeds. It is part of the range identity.
+`--cache-bytes N` (0 to 1073741824) sizes the source-plane cache and never
+changes results; the default holds one plane (`ny*nx*9+512` bytes, at least
+32 MiB). Ranges made before these flags existed do not resume or join with
+later ones (see [RANGES](RANGES.md#artifacts-crash-recovery-and-joining)).
 `--w-range A B` preserves exact decimal text on the established W lattice;
 it is not the scalar mesh `--levels` option. `join-ranges` still takes actual
 range artifacts, not a recipe.

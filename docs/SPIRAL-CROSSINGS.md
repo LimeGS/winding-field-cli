@@ -36,8 +36,9 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
    decrease above `--retreat-tolerance` (`retreat`, default 0.05), two integers in one step
    (`skip`), or a gap between crossings outside `1 ± --gap-tolerance` of the ray's median
    gap (`gap`, default 0.25). Then `--edge-trim` crossings are dropped at each end
-   (default 2). With `--w-range`, only the longest run of crossings whose level lies in a
-   band (inclusive) is kept; bands select crossings after the trim and never act as
+   (default 2). With `--w-range`, each run of consecutive crossings whose level lies in a
+   band (inclusive) becomes its own ray, so a seed whose ray passes through two bands gives
+   two rays; bands select crossings after the trim and never act as
    support, so a band edge is not trimmed like a field edge. Rays with fewer than
    `--min-crossings` (default 3) are dropped, and at most `--max-crossings` (default 32)
    around the seed are kept.
@@ -45,6 +46,21 @@ select `dense_spacing_mode = winding_model` (see villa `spiral-fitting/README.md
    is dropped: its crossings are closer than any sheet pitch the scroll has, so the field
    counts more levels than there are sheets. On PHercParis4 CT shows this in tight coarse-field
    rays (gap ~90 µm vs ~180 µm pitch), and their adjacent errors are almost all +1.
+
+A field can be defined beyond the papyrus: a coarse field whose valid mask fills the whole
+volume, or a fine field read with its stored instead of its observed support. There W is
+extrapolation, often decreasing outward, and rays that run into it give crossings where no
+sheet is. `--support-mask FILE.npy` adds a scroll mask as extra support: a ZYX array in the
+spiral fit frame, nonzero inside the scroll. A seed or a ray sample is supported only if the
+field supports it and the mask voxel that contains it is nonzero (outside the array counts as
+outside), so rays end at the papyrus border as `support`, and `--edge-trim`, the gap check and
+`--min-crossings` act on the part inside, as at a field border. `--edge-margin` still counts
+field nodes only. `--support-mask-voxels S` (default 1) is the edge of one mask voxel in fit
+voxels: mask voxel `(i, j, k)` covers fit voxels `[i*S, (i+1)*S)` per axis, with the mask origin
+at fit voxel 0. Build the mask from the scan's masked CT at a coarse level (`> 0`, saved with
+`np.save`); for a fit in level-2 voxels and a level-5 mask, `S` is 8. The manifest records the
+mask's sha256, shape and voxel size under `settings.support_mask`; without the flag nothing is
+recorded and the store is the same as before.
 
 `seed_winding` is `round(W)` at the seed. The spiral uses level differences only and
 orients rays that run toward the umbilicus itself.
@@ -85,6 +101,31 @@ store counts correctly. `tools/snap_spiral_store.py STORE --cache CT_CACHE --out
 into the cache) and moves each ray rigidly, by at most 0.3 of its median gap, onto the CT
 intensity peaks. Levels, order and spacing are kept, and a ray without an interior optimum stays.
 Without `--phase` each crossing moves on its own (experimental: it lowered the exact rate).
+When the store is in finer voxels than the CT level you read (a store in a scan's level-0
+voxels against its level 1), pass `--ct-scale 2` with that level's `--ct-url`: rays are sampled in
+CT voxels and the moved crossings are written back in store voxels.
+
+`--device cuda` (or `cpu`) samples the CT with torch instead of numpy, in both the snap tool and
+`export-spiral-crossings` (where it samples the field along the rays). Every sample goes through
+the same float64 operations, so the store is byte-identical to the numpy run; only the time
+changes. Both paths now sample many rays per call, which alone made the snap step about 4x faster
+on CPU.
+
+Rays point toward W + 1, which is outward only where W grows away from the umbilicus. villa's
+reader flips a ray when the fit has an umbilicus and the ray's radius falls by more than half its
+crossing span; rays that run inward more obliquely keep the wrong sign, and a held-out scorer
+that does not know the umbilicus sees every inward ray reversed. `tools/orient_spiral_store.py
+STORE --umbilicus umbilicus.json --output OUT` reverses every inward ray onto the same crossing
+points (step, t and levels negated), so the store no longer depends on that flip;
+`--drop-ambiguous 0.5` also drops rays that run along the sheets' tangent. Run it after the snap.
+On the full PHercParis4 store 13.6% of the rays run inward (2.0% by less than villa's threshold);
+on the PHerc0175A store 11.9% (5.3%), mostly where that field is folded in its outer wraps.
+
+Long snaps with `--no-cache --workers N` should pass `--checkpoint DIR`: each finished spatial
+block is written there, and a rerun with the same store and options skips those blocks, so a
+stopped or restarted run (to change `--workers` or free memory) resumes instead of starting over.
+Workers read the store from the forked parent and receive only ray indices, so memory grows with
+the number of workers, not with the number of blocks.
 
 On PHercParis4 (coarse 307.2 µm field; `--step-um 20 --gap-tolerance 0.5 --subnode-seeds
 --seed-spacing 15 --block-nodes 16`, rays with median gap under 150 µm dropped, `--phase

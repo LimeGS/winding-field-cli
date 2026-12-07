@@ -18,7 +18,7 @@ from field_constraints import pair_constraints
 from field_store import BlockStore
 from .surface_sources import FieldSource, chunk_cache_floor
 from .artifacts import Tiles
-from .config import field_geometry, validate_field_cpu
+from .config import fibre_long_pairs, field_geometry, validate_field_cpu
 from .util import atomic_json, file_sha
 
 
@@ -487,6 +487,86 @@ def pair_index_bytes(count, available=None):
     return need
 
 
+def _report_long_pairs(summary, *, coarse, block_checkpoints, available=None):
+    """Log what the long same-fibre pairs are and refuse a run that has none.
+
+    A run whose chains are all shorter than the smallest lag would be the short-pair run
+    under an identity that claims long pairs, and an experiment on it would show nothing.
+    """
+    from field_memory import available_memory
+
+    from .long_pairs import COARSE_BYTES_PER_PAIR
+
+    def say(text):
+        print(f"[field] {text}", file=sys.stderr, flush=True)
+
+    lengths = summary["chain_length_um"]
+    if not summary["count"]:
+        raise ValueError(
+            "fibre_long_lags_um produced no pairs: longest chain is "
+            f"{lengths['max']:.6g} um ({summary['chains']} chains, "
+            f"{sum(summary['dropped_outside'])} pairs outside the grid, "
+            f"{sum(summary['dropped_short_chord'])} with a chord below the grid spacing)"
+        )
+    say(
+        f"long fibre pairs: {summary['count']} from {summary['chains']} chains "
+        f"(length max {lengths['max']:.6g} um, median {lengths['median']:.6g} um)"
+    )
+    for i, lag in enumerate(summary["lags_um"]):
+        say(
+            f"long fibre pairs, lag {lag:g} um: {summary['count_by_lag'][i]} pairs, "
+            f"{summary['chains_reaching_lag'][i]} chains reach it, "
+            f"{summary['dropped_outside'][i]} outside the grid, "
+            f"{summary['dropped_short_chord'][i]} short chords"
+        )
+        if not summary["count_by_lag"][i]:
+            say(f"WARNING: lag {lag:g} um produced no long fibre pairs")
+    if coarse:
+        need = summary["count"] * COARSE_BYTES_PER_PAIR
+        if available is None:
+            available = available_memory()[0]
+        say(f"long fibre pairs may add about {need >> 20} MiB to the coarse operator")
+        if available is not None and need > available // 4:
+            say(
+                "WARNING: the coarse operator with long fibre pairs may not fit in memory; "
+                "use fewer lags"
+            )
+    if block_checkpoints:
+        say(
+            "WARNING: long fibre pairs with block checkpoints read far chunks from disk at "
+            "every block; slow, not wrong"
+        )
+
+
+def _long_pairs_pinned(run, identity):
+    """Whether a field checkpoint pins the long pairs; refuse one made with other pairs.
+
+    Called before the catalog is built or opened, so a refused resume writes nothing into
+    the run and never meets the catalog's own "remove" advice, which would have a valid
+    run's catalog deleted.
+    """
+    path = run / "field/CHECKPOINT.json"
+    if not path.exists():
+        return False
+    saved = json.loads(path.read_bytes())["identity"].get("source_identity", {})
+    grid = ("origin_xyz", "spacing_xyz", "shape_zyx")
+    asked = json.loads(json.dumps(identity, allow_nan=False))
+    found = dict(saved.get("fibre_long_pairs") or {})
+    found.pop("catalog_sha256", None)
+    if (
+        found != asked["fibre_long_pairs"]
+        or saved.get("fibres") != asked["fibres"]
+        or any(saved.get("geometry", {}).get(k) != asked["geometry"][k] for k in grid)
+    ):
+        raise ValueError(
+            "checkpoint identity differs: this run's field was solved with "
+            + (f"long fibre pairs {found}" if found else "no long fibre pairs")
+            + f", not {asked['fibre_long_pairs']}, or with other fibres or another grid; "
+            "use the run's own settings or a new run directory"
+        )
+    return True
+
+
 def _pair_points(db, meta, fibres, geometry, maps, lo, hi, *, max_pairs=None, stop=None):
     """Fibre pair endpoints (XYZ) sampled inside the box ``lo..hi``, or None."""
     block_origin = np.asarray(geometry["origin_xyz"]) + lo[::-1] * geometry["spacing_xyz"]
@@ -671,6 +751,24 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
     )
     if inherited is not None:
         identity["calibration_source"] = dict(kind="field_prior", sha256=inherited)
+    # Experimental long same-fibre pairs: absent unless asked for, so other runs keep their
+    # identity. Everything that would drop or misread such a pair is refused here.
+    long_spec = fibre_long_pairs(config)
+    if long_spec is not None:
+        from . import long_pairs
+
+        if bounded or convergence is not None:
+            raise ValueError(
+                "fibre_long_lags_um is not supported with bounded preparation or field-converge"
+            )
+        if fibres.get("coordinates") != "XYZ micrometres":
+            raise ValueError("fibre_long_lags_um requires fibres recorded in XYZ micrometres")
+        if not _global_pair_catalog(meta, fibres):
+            raise ValueError(
+                "fibre_long_lags_um requires imported or qual-v2 fibres (spatial index)"
+            )
+        identity["fibre_long_pairs"] = long_pairs.field_identity(*long_spec)
+        long_pinned = _long_pairs_pinned(run, identity)
     orientation = config.get("field_orientation", "radial")
     orientation_sheet = None
     if orientation not in FIELD_ORIENTATIONS:
@@ -1161,7 +1259,13 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             return max(1, share - share // 2), max(1, share // 2)
         return share, share
 
-    if pair_scope == "global" and pair_provider is None and len(options["order"]) > 1:
+    if long_spec is not None and pair_scope != "global":
+        raise ValueError("fibre_long_lags_um requires field_pair_scope global")
+    if (
+        pair_scope == "global"
+        and pair_provider is None
+        and (len(options["order"]) > 1 or long_spec is not None)
+    ):
         # Several blocks: one global pair set, restricted per crop with exterior terms.
         if _global_pair_catalog(meta, fibres):
             # The same rows from a catalog on disk: the in-memory set does not fit a scroll.
@@ -1181,12 +1285,44 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             if status == "PAUSED":
                 maps.close()
                 return dict(status="PAUSED")
+            long = {}
+            if long_spec is not None:
+                started = time.perf_counter()
+                status = long_pairs.build(
+                    run / "field-long-pairs",
+                    run / "fibres/fibres.sqlite",
+                    fibres["sha256"],
+                    geometry,
+                    shape,
+                    long_spec[0],
+                    stop=stop,
+                    pinned=long_pinned,
+                )
+                setup_seconds["long_pair_catalog"] = time.perf_counter() - started
+                if status == "PAUSED":
+                    maps.close()
+                    db.close()
+                    return dict(status="PAUSED")
+                # The main process checks the arrays against the manifest; workers do not.
+                long_summary = long_pairs.LongPairs(
+                    run / "field-long-pairs", geometry, shape, verify=True
+                )
+                # The checkpoint pins the pairs actually used, not only the rule's name.
+                identity["fibre_long_pairs"]["catalog_sha256"] = long_summary.digest
+                long_summary = long_summary.summary()
+                _report_long_pairs(
+                    long_summary,
+                    coarse=bool(coarse_factor) and len(options["order"]) > 1,
+                    block_checkpoints=memory["checkpoint"] == "block",
+                )
+                long = dict(long=(run / "field-long-pairs", long_spec[1]))
             rows = global_pairs.GlobalPairs(
                 run / "field-pairs",
                 geometry,
                 shape,
                 identity["fibre_weight"],
                 cache_bytes=constraint_budget,
+                **long,
             )
             if len(rows):
                 boxes = []
@@ -1422,6 +1558,8 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
                 observation_workers["pool"].stats, workers=observation_workers["pool"].workers
             )
         receipt["setup_seconds"] = setup_seconds
+        if long_spec is not None:
+            receipt["fibre_long_pairs"] = dict(identity["fibre_long_pairs"], **long_summary)
         if bounded:
             from .global_residual import verify
 

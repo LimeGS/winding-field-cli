@@ -31,6 +31,7 @@ ROOT_COMMANDS = {
     "verify-tifxyz",
     "extract-range",
     "join-ranges",
+    "cut-range",
     "export-sheets",
     "export-spiral-crossings",
     "export-uvw",

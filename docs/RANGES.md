@@ -96,6 +96,43 @@ with RangeReader("joined") as reader:
 - A missing/nonfinite source cell anywhere on a ray makes uniqueness
   `unsupported`, even if another supported portion contains one root. This
   conservative rule avoids claiming uniqueness through a masked gap.
+- Optional recipe key `ray_support` (`--ray-support`) chooses that rule. `"all"`
+  is the default and is the rule above; it is not written to the recipe, so an
+  absent key and `"all"` give the same recipe. (Ranges extracted by an earlier
+  version still do not resume or join: the implementation file hashes above
+  changed.) `"root"` is for a scroll or observed-support mask, where every ray
+  from the umbilicus leaves the papyrus (empty core, air outside): unsupported
+  segments are skipped, no root is taken from them, and the state is decided
+  among the roots in supported cells. A ray with no supported segment stays
+  `unsupported`. Under `"root"`, `unique` means unique among supported cells;
+  it is **not** a claim about the field inside masked gaps. A root on the edge
+  of a skipped segment is `degenerate`: from the supported side alone a
+  crossing cannot be told from a touch, so a sheet that passes exactly through
+  a sample on the mask edge loses that node. `"root"` is part of the recipe
+  identity, records
+  `policy.support = "root-cell-corners"`, and adds a `gaps` column to
+  `range_nodes` with the number of unsupported segments each ray crossed.
+  Ranges with different `ray_support` do not join.
+- Optional recipe key `sheet_step` (`--calibrated-sheet-step`; finite, positive)
+  is the calibrated number of raw field units per sheet. When present, the ray
+  target is `sheet_step * W` with this value instead of the one in `geometry`.
+  `geometry.sheet_step` must still equal what the source embeds (a published
+  field without calibration embeds `1.0`) and is recorded unchanged, so the
+  source keeps matching. An absent key gives the recipe document of before.
+  The key is recipe identity: it survives `join-ranges`, and ranges with
+  different values, or with and without the key, do not resume or join. The
+  value belongs to one field; the recipe already binds that field's SHA256.
+- Python callers can pass `extract_range(..., correction=obj)`, an optional
+  drift correction applied at extraction (no CLI flag yet). `obj.sha256` is 64
+  lowercase hex characters; `obj.values(z, y, x)` receives **global** source
+  node indices as integer arrays that broadcast against each other and returns
+  `c` in sheets. Every value the extractor reads becomes
+  `W + sheet_step * c`, with the recipe `sheet_step` when present, else the
+  geometry one. `c` must be an elementwise function of the node index, so a
+  node gets the same value from a whole plane and from a 2 x 2 cell read;
+  support is unchanged and a nonfinite `c` on a supported node is refused. The
+  recipe gains a `correction` key (its `sha256`, the formula and the hash of
+  `range_surface.py`) only when a correction is passed; it is recipe identity.
 - Node states: `unique`, `no_root`, `multiple`, `degenerate`, `unsupported`,
   `center_unsupported`. All finite radial candidates remain in the audit.
 - Cells with four unique nodes use `(00,10,11)` and `(00,11,01)` in increasing
@@ -115,12 +152,39 @@ per-column audit hashes and the tile cursor. Each column's writes share one
 SQLite transaction; `block_ticks` groups at most 256 columns per transaction
 (default 16). Resume verifies committed geometry and audit checksums, and
 rebuilds topology using the existing MeshDB mechanism. Abrupt death rolls the
-unfinished transaction back. No full W-range array is materialized. Working
-memory holds two Z columns, root lists, SQLite's bounded cache and a source-plane
-cache (default 32 MiB). Python callers can set `cache_bytes=0` to disable that
-cache; planes larger than the allowance use bounded cell reads. Chunk sources
-also need decoded-chunk workspace. Disk use grows with the requested domain,
-including holes.
+unfinished transaction back, so a failure inside a block loses the whole block
+and resume starts at its first column. No full W-range array is materialized.
+
+Inside one block the extractor loops over Z outside and W ticks inside, then
+commits the block's columns in tick order. One cached source plane therefore
+serves every tick of the block: each plane with a supported centre is read once
+per block, not once per column. Rows are the same as with the earlier
+tick-outer loop. Working memory holds `block_ticks` Z columns of node records
+(`block_ticks x nz` rows), root lists, SQLite's bounded cache and a source-plane
+cache. `--cache-bytes` (`cache_bytes` in Python, 0 to 1 GiB) sets that cache;
+the default is one plane (`ny * nx * 9 + 512` bytes) or 32 MiB, whichever is
+larger, and 32 MiB when one plane exceeds 1 GiB. A 4081 x 4081 plane needs
+149.9 MB. `0` disables the cache; planes larger than the allowance use bounded
+2 x 2 cell reads, which is much slower on large planes. Neither `block_ticks`
+nor the cache size changes any row or the recipe. Chunk sources also need
+decoded-chunk workspace. Disk use grows with the requested domain, including
+holes.
+
+To use several cores, run separate `extract-range` processes on adjacent W
+intervals that share their endpoint column, each with its own output, then
+`join-ranges` (the commands above). There is no worker option. Each process
+holds its own plane cache.
+
+A Z window can be had by passing an umbilicus polyline cut at existing vertices
+of the full polyline: rays outside its Z span are `center_unsupported` and read
+nothing. Limits: the umbilicus is recipe identity, so two such windows do not
+join in Z; every tick still stores all `nz` node rows; and coordinates equal a
+full-polyline run only when the cut is at existing vertices.
+
+Ranges made before the Z-outer loop, `sheet_step` and the correction hook were
+added do not resume or join with later ones, whatever their recipe: the hash of
+`range_surface.py` is recipe identity and it changed. Completed older ranges
+stay readable with `RangeReader` and can still be joined with each other.
 
 Joining accepts complete, recipe-identical contiguous or overlapping ranges
 in any input order. Duplicates are idempotent. Every shared node record and
@@ -138,9 +202,30 @@ keyed node/cell/vertex/face data, **not SQLite bytes or local integer row IDs**.
 
 ## Export and limits
 
-Use the complete range wrapper as `--mesh-bundle` with
-[historical patches](PATCHES.md) or the [solver/scope matrix](FLATTENING.md).
-Do not pass its inner `mesh/` or relabel slot 0 as a winding value. The historical
+The default `export-sheets` route takes a complete range wrapper as
+`--mesh-bundle`. It cuts the range into pieces with the `cut-range` defaults
+(into `<output>/pieces`) and renders each piece through `render-ct` like a level,
+in its own `<output>/piece-NNNN`. Use `cut-range` yourself to choose the pieces,
+then pass its output directory as `--mesh-bundle`:
+
+```bash
+winding-field cut-range RANGE_DIR --output PIECES_DIR [--max-turns 3] \
+  [--z-samples N] [--overlap-ticks N] [--columns columns.json] [--resume]
+winding-field export-sheets --mesh-bundle PIECES_DIR --output SHEETS_DIR ...
+```
+
+A piece is a lattice window (W ticks × Z samples) and a single-level bundle whose
+level value 0.0 is a storage slot, not W = 0. Every accepted face belongs to exactly
+one piece (`core_faces`), and overlap cells are carried but not owned. Vertices and
+faces are the range's own, not resampled. `PIECES.json` records each piece and its
+SHA-256. A piece with no accepted faces is listed with no bundle and is skipped.
+Three turns is the only piece size measured on the default route; other sizes are
+unmeasured. A `cut-range` output made by another version of the code is refused,
+so cut again.
+
+The range wrapper also works with [historical patches](PATCHES.md) and the
+[solver/scope matrix](FLATTENING.md). Do not pass its inner `mesh/` or relabel slot
+0 as a winding value: `export-sheets` refuses both by name. The historical
 original scalar exporter rejects continuous ranges.
 
 The radial model does not prove physical continuity, freedom from
