@@ -114,13 +114,13 @@ def test_a_plane_whose_core_jumps_is_dropped(tmp_path):
     r = request(tmp_path)
     values = np.load(r["field"]["path"])
     # Planes 0-3: a deeper enclosed basin 20 units from the axis.
-    basin = np.hypot(np.indices(values.shape[1:])[1] - 50.0, np.indices(values.shape[1:])[0] - 20.0)
-    values[:8] = np.minimum(values[:8], basin[None] * 0.5 - 3.0)
+    basin = np.hypot(np.indices(values.shape[1:])[1] - 54.0, np.indices(values.shape[1:])[0] - 12.0)
+    values[:8] = np.minimum(values[:8], basin[None] - 3.0)
     np.save(r["field"]["path"], values)
     r["field"]["sha256"] = file_sha(r["field"]["path"])
     with FieldSource(r["field"], r["geometry"]) as source:
         polyline, report = umbilicus_from_field(source, dict(SETTINGS, max_jump_um=3 * UM))
-    assert report["planes_dropped_jump"] >= 1
+    assert report["planes_other_basin"] + report["planes_dropped_far"] >= 1
     cx, cy = centre(polyline[:, 2])
     assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 1.0
 
