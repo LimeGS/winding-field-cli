@@ -8,6 +8,8 @@ where ``theta`` is measured in XY about the umbilicus polyline (from +X toward +
 interpolated in Z) and ``h`` is the handedness. ``s`` jumps by exactly ``h`` across
 the half-plane theta = 0; field nodes within 1.5 Y spacings of that half-plane are
 marked inadmissible so the isosurface never closes across the jump.
+At an interior cut, a second, signed-theta section can recover missing columns
+of adjacent turns on their original grid (see ``spiral_cut``).
 
 The field is cut into jobs (a Z slab of ``slab`` field nodes plus one overlap row,
 times a group of ``turns_per_job`` turns). Each job runs the native isosurface
@@ -22,6 +24,7 @@ follows one physical sheet. The grid is a cylindrical unwrap, not a flattening.
 
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
+from importlib.metadata import version
 import json
 import math
 import os
@@ -36,7 +39,8 @@ from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from .surface_sources import FieldSource
+from .spiral_cut import cut_width, recover_cuts
+from .surface_sources import FieldSource, chunk_cache_floor
 from .util import atomic_json, file_sha
 
 VERSION = "spiral-grid-v1"
@@ -134,7 +138,11 @@ def spiral_recipe(request, source, turns):
         numeric_contract=dict(
             python=platform.python_version(),
             numpy=np.__version__,
-            code={n: file_sha(here.with_name(n)) for n in ("spiral_grid.py", "native_mesh.py")},
+            scikit_image=version("scikit-image"),
+            code={
+                n: file_sha(here.with_name(n))
+                for n in ("spiral_grid.py", "spiral_cut.py", "native_mesh.py")
+            },
         ),
     )
 
@@ -393,7 +401,14 @@ def run_job(field, geometry, recipe, job, output):
         part = target.parent / ("." + target.name + ".part")
         with open(part, "wb") as handle:
             # float32 world coordinates; empty nodes are NaN and compress away.
-            np.savez_compressed(handle, xyz=piece["xyz"].astype(np.float32))
+            xyz = piece["xyz"].astype(np.float32)
+            w = cut_width(recipe["nth"])
+            np.savez_compressed(
+                handle,
+                xyz=xyz,
+                edges=np.concatenate((xyz[:, :w], xyz[:, -w:]), axis=1),
+                occupied=np.isfinite(xyz[..., 0]).any(axis=1),
+            )
         os.replace(part, target)
         written.append(str(target.relative_to(output)))
         turns[str(k)] = dict(rows=piece["rows"], **piece["stats"])
@@ -406,13 +421,11 @@ def run_job(field, geometry, recipe, job, output):
     return result
 
 
-def _fill_seam_rows(valid, xyz):
+def _fill_seam_rows(valid, xyz, occupied=None):
     """Safety net: fill an empty row between two non-empty rows by their 3D average."""
-    rows = [
-        i
-        for i in range(1, valid.shape[0] - 1)
-        if not valid[i].any() and valid[i - 1].any() and valid[i + 1].any()
-    ]
+    if occupied is None:
+        occupied = valid.any(axis=1)
+    rows = (1 + np.flatnonzero(~occupied[1:-1] & occupied[:-2] & occupied[2:])).tolist()
     filled = np.zeros(valid.shape, bool)
     for i in rows:
         both = valid[i - 1] & valid[i + 1]
@@ -421,7 +434,7 @@ def _fill_seam_rows(valid, xyz):
     return rows, filled
 
 
-def turn_qc(xyz, valid, recipe, rows_origin):
+def turn_qc(xyz, valid, recipe, rows_origin, *, recovered=None):
     """Geometric QC of one stitched turn (world units in, micrometres out)."""
     um = recipe["geometry"]["voxel_um"]
     nth = recipe["nth"]
@@ -430,14 +443,15 @@ def turn_qc(xyz, valid, recipe, rows_origin):
     sizes = np.bincount(labels.ravel())[1:]
     cx, cy = _centre(recipe["umbilicus"], np.where(valid, xyz[..., 2], 0.0))
     radius = np.hypot(xyz[..., 0] - cx, xyz[..., 1] - cy)
-    col = np.linalg.norm(np.roll(xyz, -1, axis=1) - xyz, axis=-1)
-    col_ok = valid & np.roll(valid, -1, axis=1)
+    # A turn is open: its last column continues on another turn, not its own first column.
+    col = np.linalg.norm(xyz[:, 1:] - xyz[:, :-1], axis=-1)
+    col_ok = valid[:, :-1] & valid[:, 1:]
     arc = 2 * np.pi * radius / nth
-    stretch_theta = (col / np.maximum(arc, 1e-12))[col_ok]
+    stretch_theta = (col / np.maximum(arc[:, :-1], 1e-12))[col_ok]
     row = np.linalg.norm(xyz[1:] - xyz[:-1], axis=-1)
     row_ok = valid[1:] & valid[:-1]
     stretch_z = (row / dz)[row_ok]
-    quad = row_ok[:, :-1] & row_ok[:, 1:] & col_ok[:-1, :-1]
+    quad = row_ok[:, :-1] & row_ok[:, 1:] & col_ok[:-1]
     tu = (xyz[:-1, 1:] - xyz[:-1, :-1])[quad]
     tv = (xyz[1:, :-1] - xyz[:-1, :-1])[quad]
     rad = np.stack([xyz[:-1, :-1, 0] - cx[:-1, :-1], xyz[:-1, :-1, 1] - cy[:-1, :-1]], -1)[quad]
@@ -450,11 +464,18 @@ def turn_qc(xyz, valid, recipe, rows_origin):
     def pct(a, q):
         return np.percentile(a, q).round(3).tolist() if len(a) else None
 
+    def radius_p50(mask):
+        return round(float(np.median(radius[mask])) * um, 1) if mask.any() else None
+
+    median_radius = radius_p50(valid)
     return dict(
         fill=round(float(valid.mean()), 4),
         pieces=int(pieces),
         largest_piece_share=round(float(sizes.max() / valid.sum()), 4) if pieces else 0.0,
-        radius_um_p50=round(float(np.median(radius[valid])) * um, 1) if valid.any() else None,
+        radius_um_p50=median_radius,
+        pre_recovery_radius_um_p50=median_radius
+        if recovered is None
+        else radius_p50(valid & ~recovered),
         stretch_theta_p50_p99=pct(stretch_theta, [50, 99]),
         stretch_z_p50_p99=pct(stretch_z, [50, 99]),
         degenerate_edge_share=round(
@@ -471,46 +492,121 @@ def turn_qc(xyz, valid, recipe, rows_origin):
     )
 
 
-def stitch_turn(output, recipe, k, rows_origin):
+def _pieces(output, k):
+    for path in sorted((output / "pieces" / f"turn_{k}").glob("rows_*.npz")):
+        a, b = map(int, path.name.split("_")[1].split("-"))
+        yield path, a, b
+
+
+def _merge_rows(pieces, lo, hi, columns, key):
+    xyz = np.full((hi - lo, columns, 3), np.nan)
+    occupied = np.zeros(hi - lo, bool)
+    for path, a, b in pieces:
+        first, last = max(lo, a), min(hi, b)
+        if first >= last:
+            continue
+        src, dst = slice(first - a, last - a), slice(first - lo, last - lo)
+        with np.load(path) as data:
+            part = data[key][src]
+            if key == "edges":
+                occupied[dst] |= data["occupied"][src]
+        np.copyto(xyz[dst], part, where=np.isfinite(part[..., :1]))
+    return xyz, occupied
+
+
+def _cut_slab(field, geometry, recipe, output, start, stop):
+    """Use the same winning native flanks as stitching, including across mesh job boundaries."""
+    nz = geometry["shape_zyx"][0]
+    # One halo row for inter-row faces, one more for the legacy empty-row interpolation.
+    lo, hi = max(0, start - 2), min(nz, stop + 2)
+    w, h = cut_width(recipe["nth"]), recipe["h"]
+    k0, k1 = recipe["turns"]
+    order = range(k0, k1 + 1) if h == 1 else range(k1, k0 - 1, -1)
+    pairs, grids, native = [], [], []
+    previous = None
+    for k in order:
+        edges, occupied = _merge_rows(_pieces(output, k), lo, hi, 2 * w, "edges")
+        # Include legacy interpolations in face checks; only occupied native rows can anchor a cut.
+        _fill_seam_rows(np.isfinite(edges[..., 0]), edges, occupied)
+        if previous is not None:
+            tail, tail_native = previous
+            both = tail_native & occupied & np.isfinite(edges[:, :w, 0]).any(axis=1)
+            if both.any():
+                pairs.append((k - h, k))
+                grids.append(np.concatenate((tail, edges[:, :w]), axis=1))
+                native.append(both)
+        previous = edges[:, w:], occupied & np.isfinite(edges[:, w:, 0]).any(axis=1)
+    if not pairs:
+        return {}
+    cache = max(64 << 20, chunk_cache_floor(field, geometry))
+    with FieldSource(field, geometry, cache_bytes=cache) as source:
+        z = source.origin[2] + np.arange(lo, hi) * source.spacing[2]
+        centres = np.column_stack(_centre(recipe["umbilicus"], z))
+        grids = np.stack(grids)
+        added = recover_cuts(
+            source,
+            recipe,
+            lo,
+            centres,
+            [_level(recipe, k) for _, k in pairs],
+            grids,
+            np.stack(native),
+        )
+    core = slice(start - lo, stop - lo)
+    updates = {}
+    for i, (left, right) in enumerate(pairs):
+        for k, offset, base_col in ((left, 0, recipe["nth"] - w), (right, w, 0)):
+            row, col = np.nonzero(added[i, core, offset : offset + w])
+            if len(row):
+                updates.setdefault(k, []).append(
+                    (start + row, base_col + col, grids[i, start - lo + row, offset + col])
+                )
+    return updates
+
+
+def stitch_turn(output, recipe, k, rows_origin, cut_updates=()):
     """Join the per-slab pieces of turn ``k`` into turns/turn_<k>/ (tifxyz)."""
     import tifffile
 
     output = Path(output)
-    pieces = sorted((output / "pieces" / f"turn_{k}").glob("rows_*.npz"))
+    pieces = list(_pieces(output, k))
     if not pieces:
         return None
-    spans = [tuple(int(v) for v in p.name[5:16].split("-")) for p in pieces]
-    r0, r1 = min(a for a, _ in spans), max(b for _, b in spans)
+    r0, r1 = min(a for _, a, _ in pieces), max(b for _, _, b in pieces)
     nth = recipe["nth"]
-    xyz = np.full((r1 - r0, nth, 3), np.nan)
-    for path, (a, b) in zip(pieces, spans):
-        with np.load(path) as data:
-            part = data["xyz"].astype(np.float64)
-        target = xyz[a - r0 : b - r0]
-        sel = np.isfinite(part[..., 0])
-        target[sel] = part[sel]  # a later slab overwrites the shared overlap row
+    xyz, _ = _merge_rows(pieces, r0, r1, nth, "xyz")
     valid = np.isfinite(xyz[..., 0])
     seam_rows, interpolated = _fill_seam_rows(valid, xyz)
+    recovered = np.zeros(valid.shape, bool)
+    for rows, cols, points in cut_updates:
+        indices = (rows - r0, cols)
+        if np.isfinite(xyz[indices]).any():
+            raise ValueError("cut repair would replace an existing XYZ")
+        xyz[indices] = points
+        recovered[indices] = True
     valid = np.isfinite(xyz[..., 0])
-    qc = turn_qc(xyz, valid, recipe, rows_origin)
+    qc = turn_qc(xyz, valid, recipe, rows_origin, recovered=recovered if cut_updates else None)
     scale = recipe["geometry"]["voxel_um"] / recipe["output_voxel_um"]
     out = np.where(valid[..., None], xyz * scale, -1.0).astype(np.float32)
     folder = output / "turns" / f"turn_{k}"
     folder.mkdir(parents=True, exist_ok=True)
     for i, axis in enumerate("xyz"):
         tifffile.imwrite(folder / f"{axis}.tif", out[..., i], compression="zlib")
+    tifffile.imwrite(folder / "cut_recovered.tif", recovered.astype(np.uint8), compression="zlib")
     if interpolated.any():
         tifffile.imwrite(
             folder / "interp_mask.tif", interpolated.astype(np.uint8), compression="zlib"
         )
     row_pitch = rows_origin[1] * scale
-    col_pitch = 2 * np.pi * (qc["radius_um_p50"] or 0) / recipe["output_voxel_um"] / nth
+    col_pitch = (
+        2 * np.pi * (qc["pre_recovery_radius_um_p50"] or 0) / recipe["output_voxel_um"] / nth
+    )
     meta = dict(
         format="tifxyz",
         type="seg",
         uuid=f"spiral-turn-{k}",
         scale=[1 / col_pitch if col_pitch > 0 else 1.0, 1 / row_pitch],
-        scale_convention="[column,row] grid cells per output voxel; columns at the median radius",
+        scale_convention="[column,row] grid cells per output voxel; columns at the pre-recovery median radius",
         coordinate_units=f"output voxels of {recipe['output_voxel_um']} um",
         invalid_xyz_sentinel=-1.0,
         turn=k,
@@ -525,6 +621,7 @@ def stitch_turn(output, recipe, k, rows_origin):
             "from +X toward +Y",
         ),
         seam_rows_interpolated=[r0 + i for i in seam_rows],
+        cut_recovered_nodes=int(recovered.sum()),
         slabs=len(pieces),
         qc=qc,
         physical_acceptance=False,
@@ -533,9 +630,13 @@ def stitch_turn(output, recipe, k, rows_origin):
     return dict(
         turn=k,
         rows=[r0, r1],
-        files={n: file_sha(folder / n) for n in ("x.tif", "y.tif", "z.tif", "meta.json")},
+        files={
+            n: file_sha(folder / n)
+            for n in ("x.tif", "y.tif", "z.tif", "cut_recovered.tif", "meta.json")
+        },
         qc=qc,
         seam_rows=len(seam_rows),
+        cut_recovered_nodes=meta["cut_recovered_nodes"],
     )
 
 
@@ -610,7 +711,16 @@ def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_piec
             return [f.result() for f in [pool.submit(function, *item) for item in items]]
 
         results = each(run_job, [(field, geometry, recipe, job, output) for job in jobs])
-        turns = [(output, recipe, k, rows_origin) for k in range(k0, k1 + 1)]
+        patches = {}
+        if k0 < k1 and field.get("support_policy") != "stored":
+            slabs = [
+                (field, geometry, recipe, output, z, min(z + recipe["slab"], nz))
+                for z in range(0, nz, recipe["slab"])
+            ]
+            for updates in each(_cut_slab, slabs):
+                for k, parts in updates.items():
+                    patches.setdefault(k, []).extend(parts)
+        turns = [(output, recipe, k, rows_origin, patches.get(k, ())) for k in range(k0, k1 + 1)]
         stitched = [s for s in each(stitch_turn, turns) if s is not None]
         present = {s["turn"] for s in stitched}
         pairs = each(
@@ -652,6 +762,7 @@ def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_piec
         dropped_components=sum(s["dropped_components"] for s in stats),
         dropped_area_mm2=round(sum(s["dropped_area_mm2"] for s in stats), 3),
         seam_rows_interpolated=sum(s["seam_rows"] for s in stitched),
+        cut_recovered_nodes=sum(s["cut_recovered_nodes"] for s in stitched),
         per_turn=stitched,
         pairs=[p for p in pairs if p is not None],
         wall_s=round(time.monotonic() - started, 1),

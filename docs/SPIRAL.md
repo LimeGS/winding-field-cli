@@ -16,7 +16,8 @@ interpolated in Z), `h` is the handedness, and `sheet_step` is the number of raw
 field units per turn. `s` jumps by exactly `h` across the half-plane theta = 0, so
 field nodes within 1.5 Y spacings of it are marked inadmissible and the surface
 never closes across the jump. Each turn is an open sheet from theta = 0 to 2*pi;
-turn `k` continues into turn `k + h` at the seam.
+turn `k` continues into turn `k + h` at the seam. When both turns are requested,
+`extract-spiral` can recover the missing native columns at this cut.
 
 This imposes an angular hypothesis on the field. It does **not** show that a turn
 follows one physical sheet; check that on the CT before using a turn.
@@ -127,6 +128,21 @@ not a calibration for another scroll: measure `h`, the umbilicus, `sheet_step` a
   empty row between two filled rows is filled by the 3D average of its neighbours
   and recorded in `seam_rows_interpolated` and `interp_mask.tif`; it is a safety net
   and is expected to stay at zero.
+- Cut recovery reads the original field on the native Z plane using signed theta about
+  +X. The tail of `k` and the head of `k+h` now have the **same** level `k+h+phase`.
+  Only one continuous contour may cross the gap. It must match the four consecutive
+  original XYZ on **each** flank within one output voxel (set `--output-voxel-um` to
+  the CT voxel size for that tolerance). Competing crossings, including a possible
+  crossing in the cell containing the axis, and ambiguous exact-level contacts leave
+  the cut open. Only missing columns are written.
+- Each new triangle or quad between rows needs a fully observed field-grid box. On
+  both Z planes the level must be bracketed in X, with a strictly rising or strictly
+  falling field across the box in the same direction. This ensures one connected
+  sheet between the rows; two valid endpoints alone do not. If this test fails, the
+  affected rows are not repaired. Interpolated rows never supply anchors. Single-turn
+  exports, the outer ends of a range, and `stored`-policy exports receive no cut additions.
+  For NPY fields, support means finite values inside the supplied mask; supply a
+  mask if extrapolated values are also finite.
 - `--workers N` runs N jobs at once (separate processes, each with its own field
   reader). Each job holds one slab of the field and its mesh in memory, so
   measure one job before choosing N (PHerc 175A at 34.56 um, 4 turns per job:
@@ -141,7 +157,7 @@ spiral/
   SPIRAL_RECIPE.json      run identity (no paths)
   SPIRAL.json             receipt, written last: per-turn files and QC, pair gaps
   jobs/<job>.json         job markers
-  turns/turn_<k>/x.tif y.tif z.tif meta.json [interp_mask.tif]
+  turns/turn_<k>/x.tif y.tif z.tif meta.json cut_recovered.tif [interp_mask.tif]
 ```
 
 XYZ are float32 in output voxels (`world * voxel_um / output_voxel_um`), `-1` for
@@ -151,6 +167,11 @@ stretch along theta and Z, degenerate edges, flipped quads (normal pointing inwa
 and empty interior rows. `SPIRAL.json` adds, for consecutive turns, the radial gap
 on shared nodes and the share of nodes where the order is reversed. None of these
 is an on-sheet test.
+
+`cut_recovered.tif` is uint8 on the same grid: `1` only at newly extracted XYZ,
+`0` elsewhere. `cut_recovered_nodes` counts these in the turn metadata and receipt.
+It is separate from `interp_mask.tif`; the field, all previously valid XYZ and the
+original tifxyz `scale` (based on the pre-recovery median radius) are preserved.
 
 ## Flattening the turns
 
@@ -183,13 +204,19 @@ winding-field export-sheets --mesh-bundle spiral/turns/turn_-107 --source CT_ZAR
   most `--fill-holes-max-nodes` nodes (default 10, 0: no copy) are filled by harmonic
   interpolation. `filled_mask.tif` marks the filled nodes. The tifxyz itself is unchanged.
   On PHerc 175A turn -107.4 the ink on the filled copy matched the theta x Z grid.
-- Cost on PHerc 175A: about 2 h of one core and 12-16 GB per turn. Turn -107.4 converged
-  with 7.8 % of the area outside +-10 % (the W rings had 6-8 %); turn -60.4 had not
-  converged at 200 iterations.
+- Cost on PHerc 175A (one turn, one core for SLIM): extract-spiral 7 min; export-sheets
+  about 1.5 h and 16.5 GB peak. Turn -108 converged in 74 iterations with 7.6 % of the
+  area outside +-10 % (the theta x Z grid: 81 %; the W rings had 6-8 %); its ink
+  correlated r = 0.947 with an earlier hand-run SLIM of the same turn. Turn -61, near
+  the umbilicus, converged in 120 iterations with 65 % outside +-10 %.
 
 ## Limits
 
 - The grid is a cylindrical unwrap, not a flattening; see above.
+- The local search uses 24 columns per flank at `nth=6400` (at least 24 at coarser
+  resolutions where the positive-X quadrant permits; proportionally more at finer
+  ones). A gap too wide to anchor, a fold with ambiguous crossings or missing
+  support leaves the cut open.
 - Turns very close to the umbilicus lose nodes near the seam, where the masked
   half-plane is wide in theta.
 - A whole scroll is large: PHerc 175A (147 turns, 2500 Z rows, 6400 columns) wrote
