@@ -120,7 +120,9 @@ def test_a_plane_whose_core_jumps_is_dropped(tmp_path):
     r["field"]["sha256"] = file_sha(r["field"]["path"])
     with FieldSource(r["field"], r["geometry"]) as source:
         polyline, report = umbilicus_from_field(source, dict(SETTINGS, max_jump_um=3 * UM))
-    assert report["planes_other_basin"] + report["planes_dropped_far"] >= 1
+    assert report["planes_dropped_jump"] >= 1
+    assert sum(not plane["kept"] for plane in report["planes"]) == report["planes_dropped_jump"]
+    assert report["extrapolated_ends"] >= 1
     cx, cy = centre(polyline[:, 2])
     assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 1.0
 

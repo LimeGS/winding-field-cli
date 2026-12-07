@@ -180,85 +180,84 @@ def umbilicus_from_field(source, settings):
         raise ValueError("no field plane has enough valid nodes for the umbilicus")
     votes = sum(1 if a < b else -1 for _, _, (a, b) in planes)
     side = 0 if votes >= 0 else 1  # 0: low W is the core
-    # Pass 1: the deepest candidate of every plane. A robust quadratic in Z through those
-    # is the reference axis; it may bend (483A: 7.5 mm from a straight line).
-    found = []
+    # The deepest enclosed core of every plane (no global reference: a fitted axis let a
+    # wrong cluster at one end pull the other planes, 525a72b on PHerc 175A and 483A).
+    z_world, centres, counts = [], [], []
     for z, cores, _ in planes:
-        options = [
-            (xy[m].mean(0), int(m.sum()))
-            for m in cores[side]
-            if m.sum() >= settings["min_core_nodes"]
-        ]
-        if options:
-            found.append((origin[2] + z * spacing[2], options))
-    if len(found) < 2:
-        raise ValueError("fewer than two planes have a core of min_core_nodes nodes")
-    z_all = np.asarray([z for z, _ in found])
-    first = np.asarray([options[0][0] for _, options in found])
-    t = (z_all - z_all.mean()) / max(np.ptp(z_all), 1e-12)
-    basis = np.column_stack([t**0, t, t**2][: min(3, len(z_all))])
-    # Start from the middle half of the planes, then refit on every plane within twice
-    # max_jump_um of the current curve: a cluster of wrong cores at one end (175A) cannot
-    # bend a fit that starts without it.
-    delta = settings["max_jump_um"] / um
-    quarter = len(z_all) // 4
-    keep = np.zeros(len(z_all), bool)
-    keep[quarter : len(z_all) - quarter] = True
-    for _ in range(10):
-        coef = np.linalg.lstsq(basis[keep], first[keep], rcond=None)[0]
-        error = np.linalg.norm(first - basis @ coef, axis=1)
-        new = error <= 2 * delta
-        if new.sum() < basis.shape[1] or np.array_equal(new, keep):
-            break
-        keep = new
-    reference = basis @ coef
-    # Pass 2: in every plane the candidate nearest the reference; a plane with none within
-    # max_jump_um is dropped.
-    z_world, centres, counts, switched, dropped = [], [], [], 0, 0
-    for (z, options), ref in zip(found, reference):
-        distance = [np.linalg.norm(c - ref) for c, _ in options]
-        best = int(np.argmin(distance))
-        if distance[best] > delta:
-            dropped += 1
+        options = cores[side]
+        if not options or options[0].sum() < settings["min_core_nodes"]:
             continue
-        switched += best != 0
-        z_world.append(z)
-        centres.append(options[best][0])
-        counts.append(options[best][1])
+        z_world.append(origin[2] + z * spacing[2])
+        centres.append(xy[options[0]].mean(0))
+        counts.append(int(options[0].sum()))
     if len(z_world) < 2:
-        raise ValueError("fewer than two planes have a core near the reference axis")
+        raise ValueError("fewer than two planes have a core of min_core_nodes nodes")
     z_world, centres, counts = np.asarray(z_world), np.asarray(centres), np.asarray(counts)
+    # A plane whose core lies more than max_jump_um from the running median of its
+    # neighbours (+-5 kept planes) found another basin; drop it and repeat until stable.
+    delta = settings["max_jump_um"] / um
+    keep = np.ones(len(z_world), bool)
+    for _ in range(5):
+        index = np.flatnonzero(keep)
+        if len(index) < 5:
+            break
+        far = np.zeros(len(z_world), bool)
+        for j, i in enumerate(index):
+            near = index[max(0, j - 5) : j + 6]
+            near = near[near != i]
+            far[i] = np.linalg.norm(centres[i] - np.median(centres[near], 0)) > delta
+        if not far.any() or (keep & ~far).sum() < 2:
+            break
+        keep &= ~far
+    dropped = int((~keep).sum())
+    per_plane = [
+        dict(z_um=round(float(z * um), 1), core_nodes=int(n), kept=bool(k))
+        for z, n, k in zip(z_world, counts, keep)
+    ]
+    z_world, centres, counts = z_world[keep], centres[keep], counts[keep]
     sigma = settings["smooth_um"] / um / 2.3548  # FWHM -> sigma, world units
     gap = z_world[:, None] - z_world[None, :]
     kernel = np.exp(-0.5 * (gap / sigma) ** 2) * counts[None, :]
     smooth = kernel @ centres / kernel.sum(1, keepdims=True)
     polyline = np.column_stack([smooth, z_world])
     # extract-spiral holds the end points beyond the polyline; extend it linearly, from the
-    # last kept planes, to the field's Z range instead.
+    # last five kept planes, to the field's Z range instead.
     z_lo, z_hi = origin[2], origin[2] + (nz - 1) * spacing[2]
     ends = []
-    for part, z_end in ((slice(None, 5), z_lo), (slice(-5, None), z_hi)):
-        if (z_end < z_world[0]) if part.start is None else (z_end > z_world[-1]):
-            zs, xy_end = z_world[part], smooth[part]
-            fit = np.polyfit(zs, xy_end, 1) if len(zs) >= 2 else None
-            if fit is not None:
+    if len(z_world) >= 2:
+        for part, z_end, beyond in (
+            (slice(None, 5), z_lo, z_lo < z_world[0]),
+            (slice(-5, None), z_hi, z_hi > z_world[-1]),
+        ):
+            if beyond:
+                fit = np.polyfit(z_world[part], smooth[part], 1)
                 ends.append(np.r_[fit[0] * z_end + fit[1], z_end])
-    measured = [float(z_world[0] * um), float(z_world[-1] * um)]
     for end in ends:
         polyline = np.vstack([polyline, end])
     polyline = polyline[np.argsort(polyline[:, 2])]
     residual = np.linalg.norm(centres - smooth, axis=1) * um
     design = np.column_stack([np.ones_like(z_world), z_world])
     line = design @ np.linalg.lstsq(design, smooth, rcond=None)[0]
+    measured = [round(float(z_world[0] * um), 1), round(float(z_world[-1] * um), 1)]
+    field_z = [round(float(z_lo * um), 1), round(float(z_hi * um), 1)]
+    unmeasured = (measured[0] - field_z[0]) + (field_z[1] - measured[1])
+    note = None
+    if unmeasured > 0.1 * (field_z[1] - field_z[0]) or dropped > 0.2 * len(per_plane):
+        note = (
+            f"the core was measured only over Z {measured[0]:.0f}-{measured[1]:.0f} um of "
+            f"{field_z[0]:.0f}-{field_z[1]:.0f} um ({dropped} planes dropped); the ends are "
+            "extrapolated. Check the umbilicus, or pass a measured polyline with "
+            "--umbilicus-point to extract-spiral."
+        )
     report = dict(
-        method="enclosed-core-centroid-per-plane-v3",
+        method="enclosed-core-centroid-per-plane-v4",
         core="low W" if side == 0 else "high W",
         core_votes=dict(low=sum(a < b for _, _, (a, b) in planes), planes=len(planes)),
         inner_w=inner_w,
         planes_used=len(z_world),
-        planes_dropped_far=dropped,
-        planes_other_basin=int(switched),
+        planes_dropped_jump=dropped,
         measured_z_um=measured,
+        field_z_um=field_z,
         extrapolated_ends=len(ends),
         plane_every_nodes=every,
         core_nodes_p50=int(np.median(counts)),
@@ -268,6 +267,8 @@ def umbilicus_from_field(source, settings):
         polyline_to_straight_line_um_max=round(
             float(np.linalg.norm(smooth - line, axis=1).max() * um), 1
         ),
+        planes=per_plane,
+        note=note,
     )
     return polyline, report
 
