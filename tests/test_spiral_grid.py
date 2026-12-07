@@ -67,6 +67,9 @@ def test_turns_follow_the_analytic_spiral(tmp_path, h):
         column_theta = (np.arange(256) + 0.5) * 2 * np.pi / 256
         assert valid[:, (column_theta > 0.7) & (column_theta < 2 * np.pi - 0.7)].all()
         assert meta["qc"]["empty_interior_rows"] == 0 and meta["qc"]["flipped_quad_share"] == 0
+        assert (
+            meta["qc"]["degenerate_edge_share"] == 0
+        )  # no edge from a turn's tail to its own head
         rows, cols = np.nonzero(valid)
         p = xyz[rows, cols]
         np.testing.assert_allclose(p[:, 2], rows + r0, atol=1e-4)  # rows are field Z nodes
@@ -83,6 +86,206 @@ def test_turns_follow_the_analytic_spiral(tmp_path, h):
     for pair in result["pairs"]:
         assert pair["crossing_share"] == 0
         np.testing.assert_allclose(pair["gap_um_p10_p50_p90"], [PITCH * 4.0] * 3, atol=0.5)
+
+
+@pytest.mark.parametrize("h", [1, -1])
+def test_only_observed_cut_between_requested_turns_is_added(tmp_path, h):
+    r = recipe(tmp_path, h=h, phase=0.625, output_voxel_um=2.0)
+    r["turns_per_job"] = 1  # the flanks need not belong to the same mesh job
+    path = tmp_path / "field.npy"
+    np.save(path, np.load(path) - 5 * STEP)
+    r["field"]["sha256"] = file_sha(path)
+    result = extract_spiral(r, [-3, -2], tmp_path / "pair")
+    for index, k in enumerate((-3, -2)):
+        folder = tmp_path / f"pair/turns/turn_{k}"
+        xyz, valid, meta = load(folder)
+        side = -1 if (k + h) in (-3, -2) else 0
+        assert valid[:, side].all()
+        single = tmp_path / f"single-{k}"
+        extract_spiral(r, [k, k], single)
+        original, before, original_meta = load(single / f"turns/turn_{k}")
+        assert meta["grid"] == original_meta["grid"] and meta["scale"] == original_meta["scale"]
+        recovered = tifffile.imread(folder / "cut_recovered.tif").astype(bool)
+        np.testing.assert_array_equal(xyz[~recovered], original[~recovered])
+        np.testing.assert_array_equal(recovered, valid & ~before)
+        assert recovered[:, side].all() and not recovered[:, -1 - side].any()
+        assert result["per_turn"][index]["cut_recovered_nodes"] == recovered.sum()
+        rows, cols = np.nonzero(recovered)
+        p = xyz[recovered] / 2  # world voxels are twice the output voxel size
+        cx, cy = centre(rows)
+        radius = PITCH * (k + 5 + 0.625 + h * (cols + 0.5) / 256)
+        np.testing.assert_allclose(np.hypot(p[:, 0] - cx, p[:, 1] - cy), radius, atol=0.05)
+        np.testing.assert_allclose(p[:, 2], rows)
+
+
+def test_masked_native_and_interpolated_rows_are_not_repair_anchors(tmp_path):
+    r = recipe(tmp_path)
+    mask = np.ones((20, 64, 64), bool)
+    mask[6:9, 31:35, 45:] = False  # finite W beneath the cut but no observation
+    mask[12] = False  # the legacy exporter interpolates this empty row
+    path = tmp_path / "observed.npy"
+    np.save(path, mask)
+    r["field"]["mask"] = dict(path=str(path), sha256=file_sha(path))
+    extract_spiral(r, [2, 3], tmp_path / "out")
+    for k, col in [(2, -1), (3, 0)]:
+        p = tmp_path / f"out/turns/turn_{k}"
+        _, valid, meta = load(p)
+        added = tifffile.imread(p / "cut_recovered.tif").astype(bool)
+        assert added[2, col] and added[17, col]
+        assert not valid[6:9, col].any()
+        assert 12 in meta["seam_rows_interpolated"]
+        assert not added[12].any()
+        assert not (added & tifffile.imread(p / "interp_mask.tif").astype(bool)).any()
+
+
+def test_stored_values_without_observations_leave_the_cut_open(tmp_path):
+    from field_store import BlockStore
+
+    r = recipe(tmp_path)
+    values = np.load(r["field"]["path"])
+    root = tmp_path / "chunks"
+    with BlockStore(root, values.shape, 64, dict(geometry=r["geometry"])) as store:
+        store.commit((0, 0, 0), values, {}, None)
+    path = root / "CHECKPOINT.json"
+    r["field"] = dict(kind="chunks", path=str(path), sha256=file_sha(path), support_policy="stored")
+    result = extract_spiral(r, [2, 3], tmp_path / "out")
+    assert result["turns_written"] == 2 and result["cut_recovered_nodes"] == 0
+    for k, side in ((2, -1), (3, 0)):
+        _, valid, _ = load(tmp_path / f"out/turns/turn_{k}")
+        assert valid[:, 128].all() and not valid[:, side].any()
+
+
+@pytest.mark.parametrize("case", ["fold", "wrong flank", "missing flank"])
+def test_contour_must_be_unique_and_match_all_eight_native_anchors(case):
+    from winding_field.spiral_cut import _recover_row
+
+    y, x = np.indices((31, 42))
+    angles = np.linspace(-0.2, 0.2, 20)
+    native = np.column_stack((np.full(20, 18.5), 15 + 18.5 * np.tan(angles), np.zeros(20)))
+    native[8:12] = np.nan
+    s = x - 18.5
+    if case == "fold":
+        s = s * (x - 33.5)  # the farther crossing cannot be discarded in favour of the near one
+    elif case == "wrong flank":
+        native[15, 0] += 1.1
+    else:
+        native[4] = np.nan
+    assert (
+        _recover_row(
+            native, angles, s, np.ones_like(y, bool), 0, [0, 15], np.zeros(2), np.ones(2), 0, 1
+        )
+        is None
+    )
+
+
+def test_observed_endpoints_do_not_bridge_an_unobserved_interrow_volume(tmp_path):
+    from winding_field.spiral_cut import recover_cuts
+    from winding_field.surface_sources import FieldSource
+
+    r = recipe(tmp_path)
+    spacing, origin = np.array([1.2, 0.7, 1.7]), np.array([100.0, 200.0, 300.0])
+    r["geometry"].update(
+        origin_xyz=origin.tolist(), spacing_xyz=spacing.tolist(), shape_zyx=[2, 32, 45]
+    )
+    r.update(sheet_step=STEP, output_voxel_um=2)
+    z, y, x = np.indices((2, 32, 45)) * spacing[::-1, None, None, None]
+    cy = 11.2
+    radius = np.array([14.5, 32.5])
+    phi = STEP * (x - radius[:, None, None] + np.arctan2(y - cy, x) / (2 * np.pi))
+    path = tmp_path / "field.npy"
+    np.save(path, phi)
+    r["field"]["sha256"] = file_sha(path)
+    angles = (np.arange(-12, 12) + 0.5) * 2 * np.pi / r["nth"]
+    grid = (
+        np.array(
+            [
+                np.column_stack((np.full(24, rx), cy + rx * np.tan(angles), np.full(24, zz)))
+                for rx, zz in zip(radius, z[:, 0, 0])
+            ]
+        )
+        + origin
+    )
+    grid[:, 10:14] = np.nan
+    centres = np.tile(origin[:2] + [0, cy], (2, 1))
+
+    def recover():
+        with FieldSource(r["field"], r["geometry"]) as field:
+            return recover_cuts(
+                field, r, 0, centres, [0], grid[None].copy(), np.ones((1, 2), bool)
+            )[0]
+
+    np.testing.assert_array_equal(recover(), np.isnan(grid[..., 0]))
+    observed = np.ones_like(phi, bool)
+    observed[:, :, 20] = False  # x=24 lies strictly between the two observed contours
+    path = tmp_path / "observed.npy"
+    np.save(path, observed)
+    r["field"]["mask"] = dict(path=str(path), sha256=file_sha(path))
+    assert not recover().any()
+
+
+@pytest.mark.parametrize(
+    "case", ["disconnected", "axis cell", "plateau", "isolated contact", "regular exact crossing"]
+)
+def test_cut_requires_a_single_connected_signed_level(tmp_path, case):
+    r = recipe(tmp_path, phase=0)
+    cx, cy = (6.2, 17.5) if case == "axis cell" else (3.7, 18.5)
+    shape = (2, 40, 48)
+    z, y, x = np.indices(shape)
+    if case == "disconnected":
+        # Both native sections have a unique crossing, but S=7 everywhere halfway between them.
+        s = np.where(z == 0, x - 18.5, 32.5 - x)
+    elif case == "axis cell":
+        s = (x - 6.6) * (x - 24.7)  # one crossing in the field cell straddling the umbilicus
+    elif case == "regular exact crossing":
+        s = 18 - x
+    else:
+        s = 18.5 - x
+        if case == "plateau":
+            s[:, 18:20, 32:36] = 0
+        else:
+            s[:, 18, 33] = 0
+    path = tmp_path / "field.npy"
+    np.save(path, STEP * (s + np.arctan2(y - cy, x - cx) / (2 * np.pi)))
+    r["field"]["sha256"] = file_sha(path)
+    r["geometry"]["shape_zyx"] = list(shape)
+    r["umbilicus"] = [[cx, cy, 0], [cx, cy, 1]]
+    report = extract_spiral(r, [-1, 0], tmp_path / "out")
+    assert report["turns_written"] == 2
+    assert (report["cut_recovered_nodes"] > 0) == (case == "regular exact crossing")
+
+
+def test_cut_reads_adjacent_planes_without_refetching_the_same_remote_chunk(monkeypatch):
+    from test_remote_field import export_fixture
+
+    from winding_field.spiral_cut import recover_cuts
+    from winding_field.surface_sources import FieldSource
+
+    _, field, geometry, _, _, _, requests, *_ = export_fixture(monkeypatch, observed=True)
+    field["support_policy"] = "observed"
+    with FieldSource(field, geometry) as source:
+        recipe = dict(nth=256, sheet_step=source.sheet_step, h=1, output_voxel_um=source.voxel_um)
+        centres = np.tile(source.origin[:2], (2, 1))
+        edges = np.full((1, 2, 24, 3), np.nan)
+        requests.clear()
+        assert not recover_cuts(source, recipe, 0, centres, [1], edges, np.ones((1, 2), bool)).any()
+        assert requests and len(requests) == len(set(requests))  # includes receipts and mask
+
+
+def test_oversize_cut_plane_keeps_values_and_support_across_read_tiles(tmp_path):
+    from winding_field.spiral_cut import _field_planes
+    from winding_field.surface_sources import FieldSource
+
+    r = recipe(tmp_path)
+    field = np.load(r["field"]["path"])
+    field[7, 17:19, 21:23] = np.nan
+    np.save(r["field"]["path"], field)
+    r["field"]["sha256"] = file_sha(r["field"]["path"])
+    with FieldSource(r["field"], r["geometry"]) as source:
+        planes = list(_field_planes(source, [6, 15, 18], [9, 20, 25], max_nodes=4))
+    values, support = (np.stack(a) for a in zip(*planes))
+    expected = field[6:9, 15:20, 18:25]
+    np.testing.assert_array_equal(values, expected)
+    np.testing.assert_array_equal(support, np.isfinite(expected))
 
 
 def test_resume_parallel_and_output_units_are_consistent(tmp_path):
