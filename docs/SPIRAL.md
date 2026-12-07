@@ -98,11 +98,39 @@ and empty interior rows. `SPIRAL.json` adds, for consecutive turns, the radial g
 on shared nodes and the share of nodes where the order is reversed. None of these
 is an on-sheet test.
 
+## Flattening the turns
+
+The grid is a cylindrical unwrap, good for finding ink but not for letter shapes. On
+PHerc 175A, 74-87 % of the area is stretched or sheared by more than 10 %. `export-sheets`
+flattens every turn on the default route (native sheet, Flatboi SLIM) when it is given
+an `extract-spiral` output, or one turn folder to export that turn alone:
+
+```sh
+winding-field export-sheets --mesh-bundle spiral --source CT_ZARR --voxel-um 8.64 \
+  --output sheets
+winding-field export-sheets --mesh-bundle spiral/turns/turn_-107 --source CT_ZARR \
+  --voxel-um 8.64 --output sheets-107   # one turn; run several of these in parallel
+```
+
+- Each turn is triangulated as its grid (two outward triangles per cell with four written
+  corners), collapsed to 1/`--spiral-decimate` of its triangles (default 9) and imported
+  as a single-level bundle in `<output>/turns/turn_<k>/mesh`. The deviation from the grid
+  surface is measured and recorded per turn. Importing a PHerc 175A turn without the
+  collapse took over 40 minutes before flattening started; at 1/9 the p99 deviation was
+  2.5 um.
+- Each turn is one `render-ct` output, `<output>/turn_<k>`, like a level. The default
+  render pitch is the field spacing in micrometres; `--pitch-um` overrides it.
+- Next to each written tifxyz, `tifxyz-filled` is a copy whose enclosed holes of at
+  most `--fill-holes-max-nodes` nodes (default 10, 0: no copy) are filled by harmonic
+  interpolation. `filled_mask.tif` marks the filled nodes. The tifxyz itself is unchanged.
+  On PHerc 175A turn -107.4 the ink on the filled copy matched the theta x Z grid.
+- Cost on PHerc 175A: about 2 h of one core and 12-16 GB per turn. Turn -107.4 converged
+  with 7.8 % of the area outside +-10 % (the W rings had 6-8 %); turn -60.4 had not
+  converged at 200 iterations.
+
 ## Limits
 
-- The grid is a cylindrical unwrap, not a flattening: on PHerc 175A most of the
-  area is stretched or sheared by more than 10 %. Letter shapes need a flattening
-  step (not part of this command yet).
+- The grid is a cylindrical unwrap, not a flattening; see above.
 - Turns very close to the umbilicus lose nodes near the seam, where the masked
   half-plane is wide in theta.
 - A whole scroll is large: PHerc 175A (147 turns, 2500 Z rows, 6400 columns) wrote
