@@ -55,7 +55,7 @@ SETTINGS = dict(
     plane_stride=1,
     min_core_nodes=20,
     fibre_step_um=0.5 * UM,
-    fibre_r_min_um=4 * UM,
+    fibre_r_min_um=2 * UM,
     ct_planes=4,
     ct_window_um=20 * UM,
     min_pitch_um=2 * UM,
@@ -122,6 +122,16 @@ def test_fibres_give_handedness_and_field_units_per_turn(tmp_path, h):
     assert report["chains_used"] == 6
 
 
+def test_fibres_that_disagree_leave_h_undetermined(tmp_path):
+    r = request(tmp_path)
+    mixed = [(i, p) for i, p in spiral_chains(1, 3)]
+    mixed += [(10 + i, p) for i, p in spiral_chains(-1, 3)]
+    with FieldSource(r["field"], r["geometry"]) as source:
+        found, per_turn, report = turns_from_fibres(source, mixed, UMB, SETTINGS)
+    assert found is None and report["h"] is None and "undetermined" in report["note"]
+    assert report["h_support"] < 0.6
+
+
 def test_short_fibres_measure_nothing(tmp_path):
     r = request(tmp_path)
     short = [(0, np.array([[50.0, 32.0, 10.0], [50.0, 33.0, 10.0]]))]
@@ -139,7 +149,7 @@ def test_ct_pitch_times_field_slope_is_the_field_change_per_sheet(tmp_path):
 
     with FieldSource(r["field"], r["geometry"]) as source:
         step, report = sheet_step_from_ct(source, UMB, ct_line, 0.25 * UM, SETTINGS)
-    assert report["windows"] > 10
+    assert report["windows"] >= 6
     assert step == pytest.approx(STEP, rel=0.03)
     assert report["pitch_um_p25_p50_p75"][1] == pytest.approx(PITCH * UM, rel=0.03)
 

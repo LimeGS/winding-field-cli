@@ -47,6 +47,20 @@ winding-field extract-spiral --config calib/recipe.json --turns K0 K1 --phase 0.
   peak between `--min-pitch-um` and `--max-pitch-um`) times the slope of W; the median is
   the recipe's `sheet_step`.
 
+Measured on PHerc 175A and 483A (reference: the turns we extracted and checked on CT):
+
+| | 175A | 483A |
+|---|---|---|
+| Umbilicus vs reference axis | 0.3-1.2 mm, 10.7 mm at the lowest plane | 0.2-1.5 mm |
+| h from fibres | undetermined (fibres split 50/50) | +1, 58 % of fibres |
+| Field units per turn, fibres | not usable (interval crosses 0) | 2.3 (wrong: 3.3 sheets) |
+| Field units per sheet, CT | 0.93 (reference 1.0) | 0.67 (reference ~0.75) |
+
+Treat `h` and the CT value as estimates to check, not as calibration: in the CT a
+sheet can show more than one bright layer (on 175A, ~1.6 bright peaks per sheet), so
+the CT pitch is ambiguous by that factor. Before a whole-scroll run, extract a few
+turns and check on CT that consecutive turns are one sheet apart.
+
 `sheet_step` comes from the CT when given, else from fibres, else from the geometry. On
 PHerc 483A fibres gave 2.5 field units per turn and the CT 0.75 per sheet; extraction with
 0.75 had at most one sheet between consecutive turns on 97.5-100 % of rays, so the CT
