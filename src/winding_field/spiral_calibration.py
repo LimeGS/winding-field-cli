@@ -193,22 +193,17 @@ def umbilicus_from_field(source, settings):
     if len(z_world) < 2:
         raise ValueError("fewer than two planes have a core of min_core_nodes nodes")
     z_world, centres, counts = np.asarray(z_world), np.asarray(centres), np.asarray(counts)
-    # A plane whose core lies more than max_jump_um from the running median of its
-    # neighbours (+-5 kept planes) found another basin; drop it and repeat until stable.
+    # A plane whose core lies more than max_jump_um from the median of its neighbours
+    # (+-3 planes) found another basin (PHerc 175A: 10 mm off in the lowest planes); drop
+    # it. One pass: iterating, or a wider window, dropped most planes of the bent 483A axis.
     delta = settings["max_jump_um"] / um
     keep = np.ones(len(z_world), bool)
-    for _ in range(5):
-        index = np.flatnonzero(keep)
-        if len(index) < 5:
-            break
-        far = np.zeros(len(z_world), bool)
-        for j, i in enumerate(index):
-            near = index[max(0, j - 5) : j + 6]
-            near = near[near != i]
-            far[i] = np.linalg.norm(centres[i] - np.median(centres[near], 0)) > delta
-        if not far.any() or (keep & ~far).sum() < 2:
-            break
-        keep &= ~far
+    if len(z_world) >= 5:
+        for i in range(len(z_world)):
+            near = np.r_[max(0, i - 3) : i, i + 1 : min(len(z_world), i + 4)]
+            keep[i] = np.linalg.norm(centres[i] - np.median(centres[near], 0)) <= delta
+        if keep.sum() < 2:
+            keep[:] = True
     dropped = int((~keep).sum())
     per_plane = [
         dict(z_um=round(float(z * um), 1), core_nodes=int(n), kept=bool(k))
@@ -219,22 +214,10 @@ def umbilicus_from_field(source, settings):
     gap = z_world[:, None] - z_world[None, :]
     kernel = np.exp(-0.5 * (gap / sigma) ** 2) * counts[None, :]
     smooth = kernel @ centres / kernel.sum(1, keepdims=True)
+    # Not extended beyond the measured planes: extract-spiral holds the end points, and a
+    # linear extension from wrong end planes was worse (175A bottom 11 -> 12 mm).
     polyline = np.column_stack([smooth, z_world])
-    # extract-spiral holds the end points beyond the polyline; extend it linearly, from the
-    # last five kept planes, to the field's Z range instead.
     z_lo, z_hi = origin[2], origin[2] + (nz - 1) * spacing[2]
-    ends = []
-    if len(z_world) >= 2:
-        for part, z_end, beyond in (
-            (slice(None, 5), z_lo, z_lo < z_world[0]),
-            (slice(-5, None), z_hi, z_hi > z_world[-1]),
-        ):
-            if beyond:
-                fit = np.polyfit(z_world[part], smooth[part], 1)
-                ends.append(np.r_[fit[0] * z_end + fit[1], z_end])
-    for end in ends:
-        polyline = np.vstack([polyline, end])
-    polyline = polyline[np.argsort(polyline[:, 2])]
     residual = np.linalg.norm(centres - smooth, axis=1) * um
     design = np.column_stack([np.ones_like(z_world), z_world])
     line = design @ np.linalg.lstsq(design, smooth, rcond=None)[0]
@@ -245,12 +228,12 @@ def umbilicus_from_field(source, settings):
     if unmeasured > 0.1 * (field_z[1] - field_z[0]) or dropped > 0.2 * len(per_plane):
         note = (
             f"the core was measured only over Z {measured[0]:.0f}-{measured[1]:.0f} um of "
-            f"{field_z[0]:.0f}-{field_z[1]:.0f} um ({dropped} planes dropped); the ends are "
-            "extrapolated. Check the umbilicus, or pass a measured polyline with "
-            "--umbilicus-point to extract-spiral."
+            f"{field_z[0]:.0f}-{field_z[1]:.0f} um ({dropped} planes dropped); beyond it the "
+            "end points are held. Check the umbilicus on CT, or pass a measured polyline "
+            "with --umbilicus-point."
         )
     report = dict(
-        method="enclosed-core-centroid-per-plane-v4",
+        method="enclosed-core-centroid-per-plane-v2",
         core="low W" if side == 0 else "high W",
         core_votes=dict(low=sum(a < b for _, _, (a, b) in planes), planes=len(planes)),
         inner_w=inner_w,
@@ -258,7 +241,6 @@ def umbilicus_from_field(source, settings):
         planes_dropped_jump=dropped,
         measured_z_um=measured,
         field_z_um=field_z,
-        extrapolated_ends=len(ends),
         plane_every_nodes=every,
         core_nodes_p50=int(np.median(counts)),
         centroid_to_polyline_um=dict(
@@ -537,7 +519,13 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with FieldSource(request["field"], request["geometry"]) as source:
-        umbilicus, axis = umbilicus_from_field(source, settings)
+        if request.get("umbilicus"):
+            # A measured axis (--umbilicus-point or the config) wins over the field estimate,
+            # which can be 5-10 mm off where the innermost turns are missing.
+            umbilicus = np.asarray(request["umbilicus"], float)
+            axis = dict(method="given", points=len(umbilicus))
+        else:
+            umbilicus, axis = umbilicus_from_field(source, settings)
         report = dict(schema=SCHEMA, settings=settings, umbilicus=axis)
         h = step_fibres = None
         if fibres is not None:
@@ -572,7 +560,7 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
     )
     report["h"] = dict(
         value=h,
-        source="fibres" if h is not None else None,
+        source="fibres" if h is not None else ("request" if request.get("h") else None),
         note=None
         if h is not None
         else "not determined: no usable fibres (see fibres); pass --handedness to extract-spiral",
@@ -586,6 +574,8 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
     recipe.setdefault("sheet_step", chosen)
     if h is not None:
         recipe["h"] = h
+    elif request.get("h") is not None:
+        recipe["h"] = request["h"]
     atomic_json(output / "recipe.json", recipe)
     report["recipe"] = "recipe.json"
     atomic_json(output / "SPIRAL-CALIBRATION.json", report)
