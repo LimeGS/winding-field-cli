@@ -231,7 +231,8 @@ def test_calibration_writes_an_extract_spiral_recipe(tmp_path):
         settings=SETTINGS,
     )
     recipe = json.loads((tmp_path / "calib/recipe.json").read_text())
-    assert recipe["h"] == -1 and recipe["phase"] == 0.625
+    assert "h" not in recipe and recipe["phase"] == 0.625
+    assert report["h"]["fibres_estimate"] == -1 and report["h"]["value"] is None
     # Estimates are reported, not used: the recipe keeps the geometry's sheet_step.
     assert recipe["sheet_step"] == STEP and report["sheet_step"]["source"] == "geometry"
     assert report["sheet_step"]["ct_estimate"] == pytest.approx(STEP, rel=0.03)
@@ -242,7 +243,8 @@ def test_calibration_writes_an_extract_spiral_recipe(tmp_path):
     # The recipe runs as it is.
     from winding_field.spiral_grid import extract_spiral
 
-    done = extract_spiral(dict(recipe, nth=128, slab=20, min_area_mm2=0.0), [2, 2], tmp_path / "x")
+    run = dict(recipe, h=-1, nth=128, slab=20, min_area_mm2=0.0)
+    done = extract_spiral(run, [2, 2], tmp_path / "x")
     assert done["status"] == "SPIRAL_READY"
 
 
