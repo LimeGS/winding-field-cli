@@ -65,6 +65,10 @@ DEFAULTS = dict(
     max_pitch_um=400.0,
 )
 DISAGREEMENT = 0.25
+MIN_PROMINENCE = 0.1
+MIN_H_SUPPORT = 0.6
+FLAT_SLOPE_FRACTION = 0.25
+MAX_EMPTY_CT_SHARE = 0.05
 
 
 def _pct(values, q):
@@ -279,21 +283,34 @@ def turns_from_fibres(source, chains, umbilicus, settings):
     span = np.asarray(list(chain_span.values()))
     slope = np.asarray([chain_slope[c] for c in chain_span]) / span
     median = _weighted_median(slope, span)
-    h = 1 if median > 0 else -1
+    sign = 1 if median > 0 else -1
     rng = np.random.default_rng(settings["seed"])
     boot = [
         _weighted_median(slope[pick], span[pick])
         for pick in (rng.integers(0, len(slope), len(slope)) for _ in range(settings["bootstrap"]))
     ]
+    ci = _pct(boot, [2.5, 97.5])
+    support = float(span[np.sign(slope) == sign].sum() / span.sum())
+    # Unusable when the interval crosses zero (PHerc 175A: -0.03, CI -0.31..0.46); h needs
+    # a clear majority of fibres as well (175A gave a coin toss, 0.50).
+    usable = ci[0] * ci[1] > 0
+    h = sign if usable and support >= MIN_H_SUPPORT else None
     report.update(
         w_per_turn=round(median, 4),
-        w_per_turn_ci95=_pct(boot, [2.5, 97.5]),
+        w_per_turn_ci95=ci,
         w_per_turn_chain_p25_p75=_pct(slope, [25, 75]),
         h=h,
-        h_support=round(float(span[np.sign(slope) == h].sum() / span.sum()), 4),
+        h_majority=sign,
+        h_support=round(support, 4),
+        usable=usable,
         turns_covered=round(float(span.sum()), 1),
     )
-    return h, abs(median), report
+    if h is None:
+        report["note"] = (
+            "h undetermined: the fibre slopes' interval crosses zero or fewer than "
+            f"{MIN_H_SUPPORT:.0%} of the fibres agree; pass --handedness to extract-spiral"
+        )
+    return h, abs(median) if usable else None, report
 
 
 # --- CT ----------------------------------------------------------------------------------
@@ -317,7 +334,11 @@ def _pitch(profile, step_um, settings):
     corr = full / full[0]
     lags = np.arange(lo, hi)
     peaks = lags[(corr[lags] > corr[lags - 1]) & (corr[lags] >= corr[lags + 1])]
-    peaks = peaks[corr[peaks] > 0.1]
+    # Prominence over the lowest correlation before the peak, not an absolute level: on
+    # PHerc 175A/483A the first sheet peak often sits at corr <= 0.1 (or below zero after
+    # the detrend), and an absolute threshold jumped to the 2nd or 3rd peak.
+    prominence = np.array([corr[k] - corr[1:k].min() for k in peaks]) if len(peaks) else []
+    peaks = peaks[np.asarray(prominence) >= MIN_PROMINENCE]
     if not len(peaks):
         return None
     k = int(peaks[0])
@@ -342,7 +363,7 @@ def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
     high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
     step = ct_step_um / um
     window = max(8, int(round(settings["ct_window_um"] / ct_step_um)))
-    values, radii, pitches = [], [], []
+    slopes, radii, pitches = [], [], []
     for z in zs:
         cx, cy = np.interp(z, cp[:, 2], cp[:, 0]), np.interp(z, cp[:, 2], cp[:, 1])
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -358,19 +379,25 @@ def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
             ct = np.asarray(ct_line(xyz), float)
             for a in range(0, len(r) - window + 1, window // 2):
                 part = slice(a, a + window)
-                if not ok[part].all():
+                if not ok[part].all() or r[part].min() * um < 2 * settings["fibre_r_min_um"]:
                     continue
+                if np.mean(ct[part] == 0) > MAX_EMPTY_CT_SHARE:
+                    continue  # outside the scanned or masked volume
                 pitch = _pitch(ct[part], ct_step_um, settings)
                 if pitch is None:
                     continue
-                slope = np.polyfit(r[part] * um, w[part], 1)[0]  # W per micrometre
-                values.append(abs(slope) * pitch)
+                slopes.append(abs(np.polyfit(r[part] * um, w[part], 1)[0]))  # W per um
                 radii.append(float(r[part].mean() * um))
                 pitches.append(pitch)
-    report = dict(method="ct-pitch-times-field-slope-v1", windows=len(values))
-    if not values:
+    report = dict(method="ct-pitch-times-field-slope-v2", windows=len(slopes))
+    if not slopes:
         return None, dict(report, reason="no ray window had valid W and a CT pitch")
-    values, radii = np.asarray(values), np.asarray(radii)
+    slopes, radii, pitches = np.asarray(slopes), np.asarray(radii), np.asarray(pitches)
+    # Near-flat field (core, edge of the papyrus, gaps) says nothing about the sheet step.
+    steep = slopes >= FLAT_SLOPE_FRACTION * np.median(slopes)
+    report["flat_windows_dropped"] = int((~steep).sum())
+    slopes, radii, pitches = slopes[steep], radii[steep], pitches[steep]
+    values = slopes * pitches
     edges = np.percentile(radii, [0, 25, 50, 75, 100])
     bins = [
         dict(
@@ -468,7 +495,9 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
     report["h"] = dict(
         value=h,
         source="fibres" if h is not None else None,
-        note=None if h is not None else "not measured: pass --fibres, or set --handedness",
+        note=None
+        if h is not None
+        else "not determined: no usable fibres (see fibres); pass --handedness to extract-spiral",
     )
     report["phase"] = dict(
         value=None,
