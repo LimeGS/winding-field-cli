@@ -172,6 +172,11 @@ winding-field export-sheets --mesh-bundle spiral/turns/turn_-107 --source CT_ZAR
   surface is measured and recorded per turn. Importing a PHerc 175A turn without the
   collapse took over 40 minutes before flattening started; at 1/9 the p99 deviation was
   2.5 um.
+- Only the largest piece of each turn is flattened (`--main-sheet-only`); the other
+  pieces are left unflattened and counted in `LEVEL.json` (`sheet_flatten.skipped`).
+  On PHerc 175A turn -108 a side piece of 2.5 % of the faces fell back to 81k charts in
+  2.6k components and took the tifxyz stage from minutes to ~10 h.
+  `--spiral-all-pieces` flattens every piece.
 - Each turn is one `render-ct` output, `<output>/turn_<k>`, like a level. The default
   render pitch is the field spacing in micrometres; `--pitch-um` overrides it.
 - Next to each written tifxyz, `tifxyz-filled` is a copy whose enclosed holes of at
