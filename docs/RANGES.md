@@ -202,9 +202,30 @@ keyed node/cell/vertex/face data, **not SQLite bytes or local integer row IDs**.
 
 ## Export and limits
 
-Use the complete range wrapper as `--mesh-bundle` with
-[historical patches](PATCHES.md) or the [solver/scope matrix](FLATTENING.md).
-Do not pass its inner `mesh/` or relabel slot 0 as a winding value. The historical
+The default `export-sheets` route takes a complete range wrapper as
+`--mesh-bundle`. It cuts the range into pieces with the `cut-range` defaults
+(into `<output>/pieces`) and renders each piece through `render-ct` like a level,
+in its own `<output>/piece-NNNN`. Use `cut-range` yourself to choose the pieces,
+then pass its output directory as `--mesh-bundle`:
+
+```bash
+winding-field cut-range RANGE_DIR --output PIECES_DIR [--max-turns 3] \
+  [--z-samples N] [--overlap-ticks N] [--columns columns.json] [--resume]
+winding-field export-sheets --mesh-bundle PIECES_DIR --output SHEETS_DIR ...
+```
+
+A piece is a lattice window (W ticks × Z samples) and a single-level bundle whose
+level value 0.0 is a storage slot, not W = 0. Every accepted face belongs to exactly
+one piece (`core_faces`), and overlap cells are carried but not owned. Vertices and
+faces are the range's own, not resampled. `PIECES.json` records each piece and its
+SHA-256. A piece with no accepted faces is listed with no bundle and is skipped.
+Three turns is the only piece size measured on the default route; other sizes are
+unmeasured. A `cut-range` output made by another version of the code is refused,
+so cut again.
+
+The range wrapper also works with [historical patches](PATCHES.md) and the
+[solver/scope matrix](FLATTENING.md). Do not pass its inner `mesh/` or relabel slot
+0 as a winding value: `export-sheets` refuses both by name. The historical
 original scalar exporter rejects continuous ranges.
 
 The radial model does not prove physical continuity, freedom from
