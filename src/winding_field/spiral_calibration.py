@@ -176,16 +176,24 @@ def umbilicus_from_field(source, settings):
     if len(z_world) < 2:
         raise ValueError("fewer than two planes have a core of min_core_nodes nodes")
     z_world, centres, counts = np.asarray(z_world), np.asarray(centres), np.asarray(counts)
-    # A plane whose core jumps away from its neighbours found another enclosed basin (PHerc
-    # 175A: 10 mm off in the lowest planes); drop it before smoothing.
+    # A plane whose core sits away from the axis found another enclosed basin (PHerc 175A:
+    # 10 mm off over the lowest planes, consistent among themselves). Cores are compared
+    # with a straight line fitted to the middle third of the planes, refitted on the kept
+    # cores, and dropped beyond max_jump_um, the ends included.
     jumped = np.zeros(len(z_world), bool)
-    if len(z_world) >= 5:
-        for i in range(len(z_world)):
-            near = np.r_[max(0, i - 3) : i, i + 1 : min(len(z_world), i + 4)]
-            jumped[i] = (
-                np.linalg.norm(centres[i] - np.median(centres[near], 0)) * um
-                > settings["max_jump_um"]
-            )
+    if len(z_world) >= 6:
+        third = len(z_world) // 3
+        keep = np.zeros(len(z_world), bool)
+        keep[third : len(z_world) - third] = True
+        for _ in range(3):
+            design = np.column_stack([np.ones(keep.sum()), z_world[keep]])
+            coef = np.linalg.lstsq(design, centres[keep], rcond=None)[0]
+            fitted = np.column_stack([np.ones_like(z_world), z_world]) @ coef
+            jumped = np.linalg.norm(centres - fitted, axis=1) * um > settings["max_jump_um"]
+            keep = ~jumped
+            if keep.sum() < 2:
+                jumped[:] = False
+                break
         if (~jumped).sum() >= 2:
             z_world, centres, counts = z_world[~jumped], centres[~jumped], counts[~jumped]
     sigma = settings["smooth_um"] / um / 2.3548  # FWHM -> sigma, world units
