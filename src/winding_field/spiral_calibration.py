@@ -1,0 +1,448 @@
+"""``calibrate-spiral``: measure what ``extract-spiral`` needs from a field, fibres and CT.
+
+``extract-spiral`` takes the umbilicus, the handedness ``h``, the field units per turn
+``sheet_step`` and the level ``phase`` as given. This module measures the first three
+and writes them as an ``extract-spiral --config`` recipe, with every estimate and its
+spread in ``SPIRAL-CALIBRATION.json``. Nothing in it depends on a particular scroll.
+
+Umbilicus (field only). In each horizontal plane, one every ``slab_um``, the nodes within
+``inner_w`` of the extreme W of the plane are the core of the scroll; their centroid is a
+point of the axis. Which extreme is the core (low or high W) is decided once for the whole
+field: the one whose nodes are more compact in most planes. The centroids are smoothed
+along Z with a Gaussian of ``smooth_um`` (FWHM) and written as the polyline. The report
+gives how far the centroids sit from it and from a straight line.
+
+Handedness and W per turn (fibres, optional). A fibre lies in one sheet, and along a sheet
+of the spiral W changes by ``h * sheet_step`` per turn about the axis. Fibre chains are
+resampled, W is sampled on them (``field_correction.gather``), and on every piece that
+goes at least ``min_turn`` of a turn around the axis the slope of W against turns is
+fitted. ``h`` is the sign of the weighted median slope over chains; the report gives the
+weighted share of chains that agree, and a bootstrap interval of the median.
+
+Field units per sheet (CT, optional). Along radial CT rays the sheets repeat with the CT
+pitch; with the slope of W along the same ray, ``|dW/dr| * pitch`` is the field change
+per sheet, which is ``sheet_step`` for a spiral with one sheet per turn. The pitch of
+each window of a ray is the first autocorrelation peak of its detrended CT profile
+between ``min_pitch_um`` and ``max_pitch_um``.
+
+When CT is given its estimate is the recipe's ``sheet_step``, else the fibre estimate,
+else the geometry's. On PHerc 483A fibres gave 2.5 field units per turn and the CT 0.75
+units per sheet; extraction with the CT value had at most one sheet between consecutive
+turns on 97.5-100 % of rays, so the CT estimate wins when both are present and they
+disagree by more than 25 % (reported). The phase is not measured: no CT test without
+ink told phases apart; extract a few turns at several ``--phase`` and choose with ink.
+
+Units: positions are field world units (``geometry.voxel_um`` micrometres each); lengths
+given in ``*_um`` are micrometres.
+"""
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+from .util import atomic_json
+
+SCHEMA = "winding-spiral-calibration-v1"
+DEFAULTS = dict(
+    slab_um=2000.0,
+    smooth_um=10000.0,
+    inner_w=None,  # default: 3 * geometry sheet_step
+    plane_stride=2,
+    min_core_nodes=50,
+    fibre_step_um=100.0,
+    fibre_r_min_um=1000.0,
+    min_turn=0.25,
+    max_fibres=60000,
+    bootstrap=200,
+    seed=0,
+    ct_planes=8,
+    ct_window_um=2000.0,
+    min_pitch_um=60.0,
+    max_pitch_um=400.0,
+)
+DISAGREEMENT = 0.25
+
+
+def _pct(values, q):
+    values = np.asarray(values, float)
+    if not len(values):
+        return None
+    return [round(float(v), 4) for v in np.atleast_1d(np.percentile(values, q))]
+
+
+def _weighted_median(values, weights):
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    return float(values[order][np.searchsorted(cumulative, cumulative[-1] / 2)])
+
+
+# --- umbilicus ---------------------------------------------------------------------------
+
+
+def _core(values, ok, inner_w):
+    """Masks of the low-W and high-W cores of one plane, or None without enough nodes."""
+    w = values[ok]
+    if len(w) < 16:
+        return None
+    low, high = np.percentile(w, [0.1, 99.9])
+    return ok & (values <= low + inner_w), ok & (values >= high - inner_w)
+
+
+def _spread(mask, xy):
+    if mask.sum() < 2:
+        return math.inf
+    points = xy[mask]
+    return float(np.sqrt(((points - points.mean(0)) ** 2).sum(1).mean()))
+
+
+def umbilicus_from_field(source, settings):
+    """Smoothed core centroids per plane; returns (polyline, report)."""
+    origin = np.asarray(source.origin, float)
+    spacing = np.asarray(source.spacing, float)
+    nz, ny, nx = (int(n) for n in source.shape)
+    um = float(source.voxel_um)
+    inner_w = settings["inner_w"] or 3.0 * float(source.sheet_step)
+    stride = settings["plane_stride"]
+    every = max(1, round(settings["slab_um"] / (spacing[2] * um)))
+    yy, xx = np.mgrid[0:ny:stride, 0:nx:stride]
+    xy = np.stack([origin[0] + xx * spacing[0], origin[1] + yy * spacing[1]], -1)
+    planes = []
+    for z in range(every // 2, nz, every):
+        values, ok = source.read([z, 0, 0], [z + 1, ny, nx])
+        values = np.asarray(values)[0, ::stride, ::stride]
+        ok = np.asarray(ok, bool)[0, ::stride, ::stride] & np.isfinite(values)
+        cores = _core(values, ok, inner_w)
+        if cores is None:
+            continue
+        planes.append((z, cores, [_spread(c, xy) for c in cores]))
+    if not planes:
+        raise ValueError("no field plane has enough valid nodes for the umbilicus")
+    votes = sum(1 if a < b else -1 for _, _, (a, b) in planes)
+    side = 0 if votes >= 0 else 1  # 0: low W is the core
+    z_world, centres, counts = [], [], []
+    for z, cores, _ in planes:
+        mask = cores[side]
+        if mask.sum() < settings["min_core_nodes"]:
+            continue
+        z_world.append(origin[2] + z * spacing[2])
+        centres.append(xy[mask].mean(0))
+        counts.append(int(mask.sum()))
+    if len(z_world) < 2:
+        raise ValueError("fewer than two planes have a core of min_core_nodes nodes")
+    z_world, centres, counts = np.asarray(z_world), np.asarray(centres), np.asarray(counts)
+    sigma = settings["smooth_um"] / um / 2.3548  # FWHM -> sigma, world units
+    gap = z_world[:, None] - z_world[None, :]
+    kernel = np.exp(-0.5 * (gap / sigma) ** 2) * counts[None, :]
+    smooth = kernel @ centres / kernel.sum(1, keepdims=True)
+    polyline = np.column_stack([smooth, z_world])
+    residual = np.linalg.norm(centres - smooth, axis=1) * um
+    design = np.column_stack([np.ones_like(z_world), z_world])
+    line = design @ np.linalg.lstsq(design, smooth, rcond=None)[0]
+    report = dict(
+        method="core-centroid-per-plane-v1",
+        core="low W" if side == 0 else "high W",
+        core_votes=dict(low=sum(a < b for _, _, (a, b) in planes), planes=len(planes)),
+        inner_w=inner_w,
+        planes_used=len(z_world),
+        plane_every_nodes=every,
+        core_nodes_p50=int(np.median(counts)),
+        centroid_to_polyline_um=dict(
+            p50=_pct(residual, 50)[0], max=round(float(residual.max()), 1)
+        ),
+        polyline_to_straight_line_um_max=round(
+            float(np.linalg.norm(smooth - line, axis=1).max() * um), 1
+        ),
+    )
+    return polyline, report
+
+
+# --- fibres ------------------------------------------------------------------------------
+
+
+def afv_chains(path, geometry_path, voxel_um, settings, family="H"):
+    """``(id, world XYZ)`` of up to ``max_fibres`` AFV fibres of ``family`` (all if unknown)."""
+    from contextlib import closing
+
+    from .afv import _header, _open
+
+    with closing(_open(path)) as db:
+        header = _header(db)
+        frame = header.get("frame", {})
+        if geometry_path:
+            geometry = json.loads(Path(geometry_path).read_text())
+        elif isinstance(frame, dict) and "spacing_xyz_um" in frame:
+            geometry = frame
+        else:
+            raise ValueError("ambiguous AFV geometry; supply --fibres-geometry")
+        origin = np.asarray(geometry["origin_xyz_um"], float)
+        spacing = np.asarray(geometry["spacing_xyz_um"], float)
+        columns = {r[1] for r in db.execute("PRAGMA table_info(fibers)")}
+        rows = db.execute(
+            f"SELECT id,{'family' if 'family' in columns else 'NULL'},annotation FROM fibers"
+        ).fetchall()
+        ids = []
+        for fid, fam, annotation in rows:
+            if fam is None:
+                note = json.loads(annotation) if annotation else {}
+                tag = (note.get("hv_classification") or {}) if isinstance(note, dict) else {}
+                fam = tag.get("manual_tag") if isinstance(tag, dict) else None
+            if family in (None, "all") or fam in (family, None):
+                ids.append(fid)
+        rng = np.random.default_rng(settings["seed"])
+        if len(ids) > settings["max_fibres"]:
+            ids = sorted(rng.choice(ids, settings["max_fibres"], replace=False).tolist())
+        for fid in ids:
+            parts = [
+                np.frombuffer(raw, "<f8").reshape(-1, 3)
+                for (raw,) in db.execute(
+                    "SELECT points FROM blocks WHERE fiber_id=? ORDER BY first_segment", (fid,)
+                )
+            ]
+            if not parts:
+                continue
+            points = np.concatenate([parts[0], *[p[1:] for p in parts[1:]]])
+            yield int(fid), (points * spacing + origin) / voxel_um
+
+
+def turns_from_fibres(source, chains, umbilicus, settings):
+    """Weighted median W per turn over chains, ``h`` and its support; report dict."""
+    from .field_correction import gather, sample_field, theta_radius, unwrap
+
+    um = float(source.voxel_um)
+    origin = np.asarray(source.origin, float)
+    high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
+    samples = gather(
+        chains,
+        umbilicus=umbilicus,
+        h=1,
+        sheet_step=1.0,
+        sample=lambda p: sample_field(source, p)[:2],
+        step=settings["fibre_step_um"] / um,
+        r_min=settings["fibre_r_min_um"] / um,
+        box=(origin, high),
+    )
+    theta, _, _ = theta_radius(samples.points, umbilicus)
+    starts = np.flatnonzero(np.r_[True, samples.piece[1:] != samples.piece[:-1], True])
+    chain_slope, chain_span = {}, {}
+    for a, b in zip(starts[:-1], starts[1:]):
+        turns = unwrap(theta[a:b]) / (2 * math.pi)
+        span = float(turns.max() - turns.min())
+        if span < settings["min_turn"]:
+            continue
+        w = samples.s[a:b] + turns  # gather's S = W - theta_unwrapped / 2pi (h=1, step=1)
+        slope = float(np.polyfit(turns, w, 1)[0])
+        c = int(samples.chain[a])
+        chain_slope[c] = chain_slope.get(c, 0.0) + slope * span
+        chain_span[c] = chain_span.get(c, 0.0) + span
+    report = dict(method="fibre-w-per-turn-v1", counts=samples.counts, chains_used=len(chain_span))
+    if not chain_span:
+        return None, None, dict(report, reason="no fibre piece goes min_turn around the axis")
+    span = np.asarray(list(chain_span.values()))
+    slope = np.asarray([chain_slope[c] for c in chain_span]) / span
+    median = _weighted_median(slope, span)
+    h = 1 if median > 0 else -1
+    rng = np.random.default_rng(settings["seed"])
+    boot = [
+        _weighted_median(slope[pick], span[pick])
+        for pick in (rng.integers(0, len(slope), len(slope)) for _ in range(settings["bootstrap"]))
+    ]
+    report.update(
+        w_per_turn=round(median, 4),
+        w_per_turn_ci95=_pct(boot, [2.5, 97.5]),
+        w_per_turn_chain_p25_p75=_pct(slope, [25, 75]),
+        h=h,
+        h_support=round(float(span[np.sign(slope) == h].sum() / span.sum()), 4),
+        turns_covered=round(float(span.sum()), 1),
+    )
+    return h, abs(median), report
+
+
+# --- CT ----------------------------------------------------------------------------------
+
+
+def _pitch(profile, step_um, settings):
+    """First autocorrelation peak of a detrended profile within the pitch bounds, or None."""
+    n = len(profile)
+    width = max(3, int(round(settings["max_pitch_um"] / step_um)))
+    kernel = np.ones(width) / width
+    trend = np.convolve(np.pad(profile, width, mode="edge"), kernel, "same")[width:-width]
+    x = profile - trend
+    x = x - x.mean()
+    if not np.any(x):
+        return None
+    lo = max(1, int(math.ceil(settings["min_pitch_um"] / step_um)))
+    hi = min(n // 2, int(settings["max_pitch_um"] / step_um) + 1)
+    if hi <= lo + 1:
+        return None
+    full = np.correlate(x, x, "full")[n - 1 :]
+    corr = full / full[0]
+    lags = np.arange(lo, hi)
+    peaks = lags[(corr[lags] > corr[lags - 1]) & (corr[lags] >= corr[lags + 1])]
+    peaks = peaks[corr[peaks] > 0.1]
+    if not len(peaks):
+        return None
+    k = int(peaks[0])
+    a, b, c = corr[k - 1], corr[k], corr[k + 1]
+    shift = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) else 0.0
+    return (k + shift) * step_um
+
+
+def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
+    """Median ``|dW/dr| * CT pitch`` over ray windows; report dict.
+
+    ``ct_line(xyz_world)`` returns CT values at world points along one ray (the CLI reads a
+    small block around the ray and averages it). Rays go along +-X and +-Y from the axis.
+    """
+    from .field_correction import sample_field
+
+    um = float(source.voxel_um)
+    cp = np.asarray(umbilicus, float)
+    z_lo, z_hi = cp[0, 2], cp[-1, 2]
+    zs = z_lo + (np.arange(settings["ct_planes"]) + 0.5) / settings["ct_planes"] * (z_hi - z_lo)
+    origin = np.asarray(source.origin, float)
+    high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
+    step = ct_step_um / um
+    window = max(8, int(round(settings["ct_window_um"] / ct_step_um)))
+    values, radii, pitches = [], [], []
+    for z in zs:
+        cx, cy = np.interp(z, cp[:, 2], cp[:, 0]), np.interp(z, cp[:, 2], cp[:, 1])
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            reach = min(
+                (high[0] - cx) if dx > 0 else (cx - origin[0]) if dx < 0 else math.inf,
+                (high[1] - cy) if dy > 0 else (cy - origin[1]) if dy < 0 else math.inf,
+            )
+            r = np.arange(settings["fibre_r_min_um"] / um, reach, step)
+            if len(r) < window:
+                continue
+            xyz = np.column_stack([cx + dx * r, cy + dy * r, np.full(len(r), z)])
+            w, ok, _ = sample_field(source, xyz)
+            ct = np.asarray(ct_line(xyz), float)
+            for a in range(0, len(r) - window + 1, window // 2):
+                part = slice(a, a + window)
+                if not ok[part].all():
+                    continue
+                pitch = _pitch(ct[part], ct_step_um, settings)
+                if pitch is None:
+                    continue
+                slope = np.polyfit(r[part] * um, w[part], 1)[0]  # W per micrometre
+                values.append(abs(slope) * pitch)
+                radii.append(float(r[part].mean() * um))
+                pitches.append(pitch)
+    report = dict(method="ct-pitch-times-field-slope-v1", windows=len(values))
+    if not values:
+        return None, dict(report, reason="no ray window had valid W and a CT pitch")
+    values, radii = np.asarray(values), np.asarray(radii)
+    edges = np.percentile(radii, [0, 25, 50, 75, 100])
+    bins = [
+        dict(
+            radius_um=[round(float(lo)), round(float(hi))],
+            w_per_sheet_p50=_pct(values[(radii >= lo) & (radii <= hi)], 50)[0],
+        )
+        for lo, hi in zip(edges[:-1], edges[1:])
+    ]
+    report.update(
+        w_per_sheet_p25_p50_p75=_pct(values, [25, 50, 75]),
+        pitch_um_p25_p50_p75=_pct(pitches, [25, 50, 75]),
+        by_radius=bins,
+    )
+    return float(np.median(values)), report
+
+
+def ct_line_from_volume(volume, field_voxel_um):
+    """``(ct_line, step_um, identity)`` for :func:`sheet_step_from_ct` on a CT ``Volume``.
+
+    A ray point takes the mean of the 3 x 3 x 3 CT voxels around its nearest voxel, which
+    damps the fibre texture; rays are sampled one CT voxel apart.
+    """
+    origin = np.asarray(volume.origin_xyz, float)
+    spacing = np.asarray(volume.spacing_xyz, float)
+    shape = np.asarray(volume.shape, np.int64)  # ZYX
+
+    def ct_line(xyz):
+        index = np.rint((np.asarray(xyz, float) * field_voxel_um - origin) / spacing)
+        index = np.clip(index[:, ::-1].astype(np.int64), 1, shape - 2)  # ZYX, room for +-1
+        lo, hi = index.min(0) - 1, index.max(0) + 2
+        block = np.asarray(volume.read(lo, hi), float)
+        local = index - lo
+        total = np.zeros(len(local))
+        for dz in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    total += block[local[:, 0] + dz, local[:, 1] + dy, local[:, 2] + dx]
+        return total / 27
+
+    identity = dict(
+        source=str(getattr(volume, "source", "")),
+        origin_xyz_um=origin.tolist(),
+        spacing_xyz_um=spacing.tolist(),
+        shape_zyx=shape.tolist(),
+    )
+    return ct_line, float(spacing.min()), identity
+
+
+# --- command -----------------------------------------------------------------------------
+
+
+def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
+    """Measure umbilicus, ``h`` and ``sheet_step``; write the recipe and the report.
+
+    ``request`` has ``field`` and ``geometry`` (``extract-spiral --config`` format; other
+    keys are kept in the recipe). ``fibres`` is ``(afv_path, geometry_path or None,
+    family)``; ``ct`` is ``(ct_line, step_um, identity)``. Writes ``output/recipe.json``
+    and ``output/SPIRAL-CALIBRATION.json``.
+    """
+    from .surface_sources import FieldSource
+
+    settings = dict(DEFAULTS, **(settings or {}))
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with FieldSource(request["field"], request["geometry"]) as source:
+        umbilicus, axis = umbilicus_from_field(source, settings)
+        report = dict(schema=SCHEMA, settings=settings, umbilicus=axis)
+        h = step_fibres = None
+        if fibres is not None:
+            path, geometry_path, family = fibres
+            chains = afv_chains(path, geometry_path, float(source.voxel_um), settings, family)
+            h, step_fibres, report["fibres"] = turns_from_fibres(
+                source, chains, umbilicus, settings
+            )
+        step_ct = None
+        if ct is not None:
+            ct_line, step_um, identity = ct
+            step_ct, report["ct"] = sheet_step_from_ct(
+                source, umbilicus, ct_line, step_um, settings
+            )
+            report["ct"]["source"] = identity
+        geometry_step = float(source.sheet_step)
+    chosen = step_ct or step_fibres or geometry_step
+    origin = "ct" if step_ct else "fibres" if step_fibres else "geometry"
+    report["sheet_step"] = dict(
+        chosen=round(chosen, 4),
+        source=origin,
+        ct=None if step_ct is None else round(step_ct, 4),
+        fibres=None if step_fibres is None else round(step_fibres, 4),
+        geometry=geometry_step,
+        fibres_ct_disagree=bool(
+            step_ct and step_fibres and abs(step_fibres / step_ct - 1) > DISAGREEMENT
+        ),
+    )
+    report["h"] = dict(
+        value=h,
+        source="fibres" if h is not None else None,
+        note=None if h is not None else "not measured: pass --fibres, or set --handedness",
+    )
+    report["phase"] = dict(
+        value=None,
+        note="not measured: extract a few turns at several --phase values and choose with ink",
+    )
+    recipe = {k: v for k, v in request.items() if k not in ("umbilicus", "h", "sheet_step")}
+    recipe["umbilicus"] = [[round(float(v), 4) for v in p] for p in umbilicus]
+    recipe["sheet_step"] = round(chosen, 6)
+    if h is not None:
+        recipe["h"] = h
+    atomic_json(output / "recipe.json", recipe)
+    report["recipe"] = "recipe.json"
+    atomic_json(output / "SPIRAL-CALIBRATION.json", report)
+    return report

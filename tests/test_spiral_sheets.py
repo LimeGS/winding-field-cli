@@ -175,14 +175,15 @@ def test_a_spiral_turn_flattens_on_the_default_route_with_flatboi(
     root, _ = spiral
     z, y, x = np.indices((20, 64, 64))
     volume = Volume(
-        write_ct(tmp_path / "ct.zarr", (x + 2 * y + 3 * z).astype(np.uint8)),
+        # CT voxels of 4 um: the field's world unit, so tifxyz XYZ are world units too.
+        write_ct(tmp_path / "ct.zarr", (x + 2 * y + 3 * z).astype(np.uint8), spacing=(4.0,) * 3),
         cache=tmp_path / "cache",
     )
     monkeypatch.setattr(workflow, "open_volume", lambda config: volume)
     monkeypatch.setenv("WINDING_FLATBOI_APP_RUN", flatboi_app)
     out = tmp_path / "export"
     argv = ["export-sheets", "--mesh-bundle", str(root / "turns/turn_3"), "--source", "unused",
-            "--voxel-um", "4", "--pitch-um", "2", "--output", str(out)]  # fmt: skip
+            "--pitch-um", "2", "--output", str(out)]  # fmt: skip
     assert main(argv) == 0, capsys.readouterr().err
     sheets = json.loads((out / "SHEETS.json").read_text())
     assert sheets["status"] == "SHEETS_READY" and sorted(sheets["levels"]) == ["turn_3"]

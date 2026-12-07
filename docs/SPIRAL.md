@@ -21,6 +21,39 @@ turn `k` continues into turn `k + h` at the seam.
 This imposes an angular hypothesis on the field. It does **not** show that a turn
 follows one physical sheet; check that on the CT before using a turn.
 
+## Calibration (`calibrate-spiral`)
+
+`calibrate-spiral` measures the umbilicus, `h` and `sheet_step` and writes them as
+`OUTPUT/recipe.json`, a ready `--config` for `extract-spiral`, with every estimate and
+its spread in `OUTPUT/SPIRAL-CALIBRATION.json`:
+
+```sh
+winding-field calibrate-spiral --config field.json --fibres-afv fibres.afv \
+  --source CT_ZARR --voxel-um 8.64 --output calib
+winding-field extract-spiral --config calib/recipe.json --turns K0 K1 --phase 0.625 ...
+```
+
+- **Umbilicus** (field only): in one plane every `--slab-um` (2 mm), the nodes within
+  `--inner-w` (3 sheet steps) of the plane's extreme W are the core; their centroid is a
+  point of the axis. Low or high W is chosen once, by which core is more compact in most
+  planes. The centroids are smoothed along Z (`--smooth-um`, 10 mm FWHM). The report
+  gives their distance to the polyline and the polyline's distance to a straight line.
+- **h and field units per turn** (`--fibres-afv`, H fibres by default): on every fibre
+  piece that goes at least `--min-turn` (a quarter) of a turn around the axis, the slope
+  of W against turns. `h` is the sign of the weighted median over fibres; the report gives
+  the weighted share of fibres that agree and a bootstrap interval.
+- **Field units per sheet** (`--source`, CT): along radial rays (+-X, +-Y from the axis,
+  `--ct-planes` planes), each 2 mm window gives the CT sheet pitch (first autocorrelation
+  peak between `--min-pitch-um` and `--max-pitch-um`) times the slope of W; the median is
+  the recipe's `sheet_step`.
+
+`sheet_step` comes from the CT when given, else from fibres, else from the geometry. On
+PHerc 483A fibres gave 2.5 field units per turn and the CT 0.75 per sheet; extraction with
+0.75 had at most one sheet between consecutive turns on 97.5-100 % of rays, so the CT
+wins, and the report flags a disagreement above 25 %. Without fibres `h` is not set; pass
+`--handedness` to `extract-spiral`. The phase is not measured: no CT test without ink
+told phases apart, so extract a few turns at several `--phase` values and choose with ink.
+
 ## Recipe and command
 
 The recipe is the `extract-range` one: `field`, `geometry`, `umbilicus` (world XYZ,
