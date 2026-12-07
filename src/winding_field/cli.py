@@ -1010,7 +1010,8 @@ def main(argv=None):
     )
     inputs.add_argument(
         "--mesh-bundle",
-        help="immutable mesh bundle or verified RANGE wrapper; original mapping rejects continuous ranges",
+        help="immutable mesh bundle, verified RANGE wrapper, or extract-spiral output (or one "
+        "of its turns/turn_<k> folders); original mapping rejects continuous ranges",
     )
     field_arguments(p)
     flattening_arguments(p)
@@ -1054,6 +1055,18 @@ def main(argv=None):
         choices=list(SCOPES),
         help="experimental matrix lane: independent patches or whole connected sheets "
         "(sheet when only --flattening-solver is given)",
+    )
+    p.add_argument(
+        "--spiral-decimate",
+        type=int,
+        help="extract-spiral input only: collapse each turn's grid triangles to 1/N before "
+        "import (default 9, ~2.5 um p99 on PHerc0175A; 1 keeps the grid)",
+    )
+    p.add_argument(
+        "--fill-holes-max-nodes",
+        type=int,
+        help="extract-spiral input only: also write <tifxyz>-filled, a copy with enclosed "
+        "holes of at most N nodes filled (default 10; 0: no copy)",
     )
     # 2.0: mesh-derived float32 XYZ TIFFs and mask are always written alongside CT renders.
     p.set_defaults(export_tifxyz=True)
