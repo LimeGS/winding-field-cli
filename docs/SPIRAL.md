@@ -24,7 +24,7 @@ follows one physical sheet; check that on the CT before using a turn.
 ## Calibration (`calibrate-spiral`)
 
 `calibrate-spiral` measures the umbilicus, `h` and `sheet_step` and writes them as
-`OUTPUT/recipe.json`, a ready `--config` for `extract-spiral`, with every estimate and
+`OUTPUT/recipe.json`, a `--config` for `extract-spiral`, with every estimate and
 its spread in `OUTPUT/SPIRAL-CALIBRATION.json`:
 
 ```sh
@@ -43,30 +43,29 @@ winding-field extract-spiral --config calib/recipe.json --turns K0 K1 --phase 0.
   of W against turns. `h` is the sign of the weighted median over fibres; the report gives
   the weighted share of fibres that agree and a bootstrap interval.
 - **Field units per sheet** (`--source`, CT): along radial rays (+-X, +-Y from the axis,
-  `--ct-planes` planes), each 2 mm window gives the CT sheet pitch (first autocorrelation
-  peak between `--min-pitch-um` and `--max-pitch-um`) times the slope of W; the median is
-  the recipe's `sheet_step`.
+  `--ct-planes` planes), each 2 mm window gives the CT pitch (first autocorrelation peak
+  with prominence 0.1 between `--min-pitch-um` and `--max-pitch-um`) times the slope of
+  W. Windows with a near-flat field, CT zeros or near the axis are dropped.
 
 Measured on PHerc 175A and 483A (reference: the turns we extracted and checked on CT):
 
 | | 175A | 483A |
 |---|---|---|
-| Umbilicus vs reference axis | 0.3-1.2 mm, 10.7 mm at the lowest plane | 0.2-1.5 mm |
+| Umbilicus vs reference axis | 0.3-1.2 mm (planes that jump > 3 mm from their neighbours are dropped) | 0.2-1.5 mm |
 | h from fibres | undetermined (fibres split 50/50) | +1, 58 % of fibres |
 | Field units per turn, fibres | not usable (interval crosses 0) | 2.3 (wrong: 3.3 sheets) |
-| Field units per sheet, CT | 0.93 (reference 1.0) | 0.67 (reference ~0.75) |
+| Field units per sheet, CT | 0.70-0.93 (reference 1.0) | 0.59-0.67 (reference ~0.75) |
 
 Treat `h` and the CT value as estimates to check, not as calibration: in the CT a
 sheet can show more than one bright layer (on 175A, ~1.6 bright peaks per sheet), so
 the CT pitch is ambiguous by that factor. Before a whole-scroll run, extract a few
 turns and check on CT that consecutive turns are one sheet apart.
 
-`sheet_step` comes from the CT when given, else from fibres, else from the geometry. On
-PHerc 483A fibres gave 2.5 field units per turn and the CT 0.75 per sheet; extraction with
-0.75 had at most one sheet between consecutive turns on 97.5-100 % of rays, so the CT
-wins, and the report flags a disagreement above 25 %. Without fibres `h` is not set; pass
-`--handedness` to `extract-spiral`. The phase is not measured: no CT test without ink
-told phases apart, so extract a few turns at several `--phase` values and choose with ink.
+So `recipe.json` keeps the given (or geometry) `sheet_step` and leaves `h` out when the
+fibres do not determine it; the CT and fibre values are in the report as candidates.
+The phase is not measured either: no CT test without ink told phases apart. Before a
+whole-scroll run, extract a few turns for each candidate step and phase, check on CT
+that consecutive turns are one sheet apart, and choose the phase with ink.
 
 ## Recipe and command
 

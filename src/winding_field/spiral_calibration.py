@@ -27,12 +27,14 @@ per sheet, which is ``sheet_step`` for a spiral with one sheet per turn. The pit
 each window of a ray is the first autocorrelation peak of its detrended CT profile
 between ``min_pitch_um`` and ``max_pitch_um``.
 
-When CT is given its estimate is the recipe's ``sheet_step``, else the fibre estimate,
-else the geometry's. On PHerc 483A fibres gave 2.5 field units per turn and the CT 0.75
-units per sheet; extraction with the CT value had at most one sheet between consecutive
-turns on 97.5-100 % of rays, so the CT estimate wins when both are present and they
-disagree by more than 25 % (reported). The phase is not measured: no CT test without
-ink told phases apart; extract a few turns at several ``--phase`` and choose with ink.
+Neither estimate goes into the recipe, which keeps the request's or the geometry's
+``sheet_step``. On PHerc 175A (one sheet = 1.0 field units) the CT gave 0.70-0.93
+depending on which autocorrelation peak counts as a sheet (a sheet can show several
+bright layers), and on 483A fibres gave 2.3 units per turn where a sheet is ~0.75. Both
+are reported as candidates: extract a few turns with each and check on CT that
+consecutive turns are one sheet apart. The phase is not measured either: no CT test
+without ink told phases apart; extract a few turns at several ``--phase`` and choose
+with ink.
 
 Units: positions are field world units (``geometry.voxel_um`` micrometres each); lengths
 given in ``*_um`` are micrometres.
@@ -53,6 +55,7 @@ DEFAULTS = dict(
     inner_w=None,  # default: 3 * geometry sheet_step
     plane_stride=2,
     min_core_nodes=50,
+    max_jump_um=3000.0,
     fibre_step_um=100.0,
     fibre_r_min_um=1000.0,
     min_turn=0.25,
@@ -173,6 +176,18 @@ def umbilicus_from_field(source, settings):
     if len(z_world) < 2:
         raise ValueError("fewer than two planes have a core of min_core_nodes nodes")
     z_world, centres, counts = np.asarray(z_world), np.asarray(centres), np.asarray(counts)
+    # A plane whose core jumps away from its neighbours found another enclosed basin (PHerc
+    # 175A: 10 mm off in the lowest planes); drop it before smoothing.
+    jumped = np.zeros(len(z_world), bool)
+    if len(z_world) >= 5:
+        for i in range(len(z_world)):
+            near = np.r_[max(0, i - 3) : i, i + 1 : min(len(z_world), i + 4)]
+            jumped[i] = (
+                np.linalg.norm(centres[i] - np.median(centres[near], 0)) * um
+                > settings["max_jump_um"]
+            )
+        if (~jumped).sum() >= 2:
+            z_world, centres, counts = z_world[~jumped], centres[~jumped], counts[~jumped]
     sigma = settings["smooth_um"] / um / 2.3548  # FWHM -> sigma, world units
     gap = z_world[:, None] - z_world[None, :]
     kernel = np.exp(-0.5 * (gap / sigma) ** 2) * counts[None, :]
@@ -187,6 +202,7 @@ def umbilicus_from_field(source, settings):
         core_votes=dict(low=sum(a < b for _, _, (a, b) in planes), planes=len(planes)),
         inner_w=inner_w,
         planes_used=len(z_world),
+        planes_dropped_jump=int(jumped.sum()),
         plane_every_nodes=every,
         core_nodes_p50=int(np.median(counts)),
         centroid_to_polyline_um=dict(
@@ -480,17 +496,21 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
             )
             report["ct"]["source"] = identity
         geometry_step = float(source.sheet_step)
-    chosen = step_ct or step_fibres or geometry_step
-    origin = "ct" if step_ct else "fibres" if step_fibres else "geometry"
+    # Neither estimate is calibration: on PHerc 175A (reference 1.0 field units per sheet)
+    # the CT gave 0.70-0.93 depending on which autocorrelation peak counts as a sheet, and on
+    # 483A fibres gave 2.3 units per turn where one sheet is ~0.75. The recipe keeps the
+    # geometry's sheet_step unless --sheet-step is given; the estimates are reported.
+    chosen = float(request.get("sheet_step", geometry_step))
     report["sheet_step"] = dict(
         chosen=round(chosen, 4),
-        source=origin,
-        ct=None if step_ct is None else round(step_ct, 4),
-        fibres=None if step_fibres is None else round(step_fibres, 4),
-        geometry=geometry_step,
-        fibres_ct_disagree=bool(
-            step_ct and step_fibres and abs(step_fibres / step_ct - 1) > DISAGREEMENT
-        ),
+        source="request" if "sheet_step" in request else "geometry",
+        ct_estimate=None if step_ct is None else round(step_ct, 4),
+        ct_estimate_p25_p75=None
+        if step_ct is None
+        else [report["ct"]["w_per_sheet_p25_p50_p75"][i] for i in (0, 2)],
+        fibres_estimate=None if step_fibres is None else round(step_fibres, 4),
+        note="estimates only: extract a few turns with each candidate and check on CT that "
+        "consecutive turns are one sheet apart, then pass --calibrated-sheet-step",
     )
     report["h"] = dict(
         value=h,
@@ -503,9 +523,9 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
         value=None,
         note="not measured: extract a few turns at several --phase values and choose with ink",
     )
-    recipe = {k: v for k, v in request.items() if k not in ("umbilicus", "h", "sheet_step")}
+    recipe = {k: v for k, v in request.items() if k not in ("umbilicus", "h")}
     recipe["umbilicus"] = [[round(float(v), 4) for v in p] for p in umbilicus]
-    recipe["sheet_step"] = round(chosen, 6)
+    recipe.setdefault("sheet_step", chosen)
     if h is not None:
         recipe["h"] = h
     atomic_json(output / "recipe.json", recipe)
