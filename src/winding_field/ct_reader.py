@@ -165,6 +165,25 @@ class EncodedTransport:
     def new_epoch(self):
         self._checked.clear()
 
+    def keep(self, urls):
+        """Make the cached payloads of ``urls`` the newest, so eviction takes others first.
+
+        The budget orders payloads by when they were written; a read never refreshes that.
+        A caller about to fetch the rest of a set it needs whole (a render-ct prefetch into
+        a cache other levels filled) would otherwise evict the members it already had.
+        """
+        index = self.root / ".vc_reader_cache.sqlite3"
+        if not index.exists():
+            return
+        with cache_index(index) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE budget SET clock=clock+1 WHERE id=1")
+            for url in urls:
+                db.execute(
+                    "UPDATE chunks SET age=(SELECT clock FROM budget WHERE id=1) WHERE path=?",
+                    (str(self.path(url)),),
+                )
+
     def read(self, url, pinned=UNPINNED):
         """Encoded bytes of ``url``; ``None`` for an authoritative remote miss.
 

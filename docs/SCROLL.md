@@ -298,6 +298,10 @@ the remaining repeated decodes (25.0 s against 33.8 s on the first 1,612 tiles).
   sampling), downloads them into `--cache` over `--prefetch-workers` (default 16)
   parallel connections, sizes the cache so nothing is evicted, and renders `--offline`
   from the ledger-pinned cache. `--prefetch-workers 0` restores the online render.
+  A `--cache` shared by several levels works: the level's chunks already there are
+  kept and other levels' chunks are evicted first. Levels rendered at the same time on
+  one cache each apply their own limit, so give them a `--cache-gib` that holds all of
+  them.
 - **Resume and `--reuse-from` re-check the CT ledger.** Every chunk the run pinned in
   `source.sqlite` is hashed again; a cached payload whose SHA-256 equals its pin is accepted
   without a remote request (the run already consumed exactly those bytes), and the rest are

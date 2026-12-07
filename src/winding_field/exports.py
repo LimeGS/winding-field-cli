@@ -1,5 +1,6 @@
 """Portable OME-Zarr/Lasagna and AFV interchange, with explicit coordinate frames."""
 
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -7,9 +8,10 @@ import sqlite3
 import time
 
 import numpy as np
-from numcodecs import Blosc
+from numcodecs import Blosc, blosc
 
 from .artifacts import Tiles
+from .import_parallel import limits, ordered_map, worker_stopped
 from .util import atomic_bytes, atomic_json, digest, file_sha
 
 
@@ -48,7 +50,13 @@ def record_export(db, run, path, *, commit=True):
         db.commit()
 
 
-def export_lasagna(run, stop=None):
+def export_lasagna(run, stop=None, *, workers=1, reserve_bytes=0):
+    """Write the prepared maps as Lasagna OME-Zarr channels; None when paused.
+
+    ``workers`` (the run's ``import_workers``; 0 = as many as CPUs, memory and disk
+    admit) encodes tiles in worker processes. Every chunk's bytes are the same as the
+    serial export's; only the order of rows in ``exports.sqlite`` differs.
+    """
     run = Path(run)
     meta = json.loads((run / "PREPARED.json").read_bytes())
     root = run / "lasagna"
@@ -59,17 +67,20 @@ def export_lasagna(run, stop=None):
         maps.close()
         raise ValueError("export input maps changed")
     db = export_db(run, "lasagna", meta)
+    if workers != 1:
+        chunk_bytes = maps.chunk**3
+        workers = limits(
+            workers,
+            output=run,
+            reserve_bytes=reserve_bytes,
+            # One loaded tile (normals, tangents and scalars as float32) plus its
+            # float64 channel values and encoded chunks.
+            worker_bytes=(256 << 20) + 160 * chunk_bytes,
+        )["workers"]
     pending = 0
     started = time.monotonic()
     external = meta.get("fibre_method") == "external-afv"
-    names = ([] if external else ["presence", "nx", "ny"]) + [
-        "surface_presence",
-        "surface_nx",
-        "surface_ny",
-        "surface_grad_mag",
-    ]
-    if meta.get("surface_method") == "lasagna":
-        names.append("surface_cos")
+    names = _lasagna_names(meta, external)
     for name in names:
         folder = root / (name + ".ome.zarr")
         atomic_json(folder / ".zgroup", {"zarr_format": 2})
@@ -111,57 +122,56 @@ def export_lasagna(run, stop=None):
             ),
         )
     try:
-        for key in maps.keys():
-            if stop and stop():
-                db.commit()
-                return None
-            paths = [root / (name + ".ome.zarr") / "0" / ".".join(map(str, key)) for name in names]
-            done = [exported(db, run, path) for path in paths]
-            if all(done):
-                continue
-            data = maps.load(key)
-            normal = data["normals"] * meta["spacing_xyz"]
-            magnitude = np.linalg.norm(normal, axis=-1)
-            normal /= np.maximum(magnitude[..., None], 1e-12)
-            nf = np.where(normal[..., 2] < 0, -1.0, 1.0)
-            values = dict(
-                surface_presence=data["support"] * 255,
-                surface_nx=normal[..., 0] * nf * 127 + 128,
-                surface_ny=normal[..., 1] * nf * 127 + 128,
-                surface_grad_mag=data["density"] * magnitude * 1000,
-            )
-            if not external:
-                tangent = data["tangents"] / meta["spacing_xyz"]
-                tangent /= np.maximum(np.linalg.norm(tangent, axis=-1, keepdims=True), 1e-12)
-                tf = np.where(tangent[..., 2] < 0, -1.0, 1.0)
-                values.update(
-                    presence=data["presence"] * 255,
-                    nx=tangent[..., 0] * tf * 127 + 128,
-                    ny=tangent[..., 1] * tf * 127 + 128,
-                )
-            if "surface_phase" in data:
-                values["surface_cos"] = data["surface_phase"] * 255
-            for name, path, ready in zip(names, paths, done):
+        if workers == 1:
+            for key in maps.keys():
                 if stop and stop():
                     db.commit()
                     return None
-                if ready:
+                paths = [
+                    root / (name + ".ome.zarr") / "0" / ".".join(map(str, key)) for name in names
+                ]
+                done = [exported(db, run, path) for path in paths]
+                if all(done):
                     continue
-                value = values[name]
-                dtype = np.float32 if name == "surface_grad_mag" else np.uint8
-                array = np.zeros((maps.chunk,) * 3, dtype)
-                array[tuple(slice(0, n) for n in value.shape)] = (
-                    value
-                    if dtype == np.float32
-                    else np.rint(np.clip(value, 0, 255)).astype(np.uint8)
-                )
-                atomic_bytes(path, codec.encode(array))
-                record_export(db, run, path, commit=False)
-                pending += 1
-                if pending >= 128 or time.monotonic() - started >= 2:
-                    db.commit()
-                    pending = 0
-                    started = time.monotonic()
+                values = _tile_values(maps.load(key), meta, external)
+                for name, path, ready in zip(names, paths, done):
+                    if stop and stop():
+                        db.commit()
+                        return None
+                    if ready:
+                        continue
+                    atomic_bytes(path, _encode_tile(name, values[name], maps.chunk, codec))
+                    record_export(db, run, path, commit=False)
+                    pending += 1
+                    if pending >= 128 or time.monotonic() - started >= 2:
+                        db.commit()
+                        pending = 0
+                        started = time.monotonic()
+        else:
+            jobs = _pending_tiles(db, run, root, maps, names)
+            results = ordered_map(
+                _export_tile,
+                jobs,
+                workers=workers,
+                max_inflight=2 * workers,
+                initializer=_initialize_export,
+                initargs=(str(run), meta, external),
+                stop=stop,
+            )
+            try:
+                for written in results:
+                    for relative, sha in written:
+                        db.execute("INSERT OR REPLACE INTO files VALUES (?,?)", (relative, sha))
+                        pending += 1
+                    if pending >= 128 or time.monotonic() - started >= 2:
+                        db.commit()
+                        pending = 0
+                        started = time.monotonic()
+            except InterruptedError:
+                db.commit()
+                return None
+            finally:
+                results.close()
         db.commit()
         if stop and stop():
             return None
@@ -199,6 +209,100 @@ def export_lasagna(run, stop=None):
             ),
         )
     return True
+
+
+def _lasagna_names(meta, external):
+    names = ([] if external else ["presence", "nx", "ny"]) + [
+        "surface_presence",
+        "surface_nx",
+        "surface_ny",
+        "surface_grad_mag",
+    ]
+    if meta.get("surface_method") == "lasagna":
+        names.append("surface_cos")
+    return names
+
+
+def _tile_values(data, meta, external):
+    normal = data["normals"] * meta["spacing_xyz"]
+    magnitude = np.linalg.norm(normal, axis=-1)
+    normal /= np.maximum(magnitude[..., None], 1e-12)
+    nf = np.where(normal[..., 2] < 0, -1.0, 1.0)
+    values = dict(
+        surface_presence=data["support"] * 255,
+        surface_nx=normal[..., 0] * nf * 127 + 128,
+        surface_ny=normal[..., 1] * nf * 127 + 128,
+        surface_grad_mag=data["density"] * magnitude * 1000,
+    )
+    if not external:
+        tangent = data["tangents"] / meta["spacing_xyz"]
+        tangent /= np.maximum(np.linalg.norm(tangent, axis=-1, keepdims=True), 1e-12)
+        tf = np.where(tangent[..., 2] < 0, -1.0, 1.0)
+        values.update(
+            presence=data["presence"] * 255,
+            nx=tangent[..., 0] * tf * 127 + 128,
+            ny=tangent[..., 1] * tf * 127 + 128,
+        )
+    if "surface_phase" in data:
+        values["surface_cos"] = data["surface_phase"] * 255
+    return values
+
+
+def _encode_tile(name, value, chunk, codec):
+    dtype = np.float32 if name == "surface_grad_mag" else np.uint8
+    array = np.zeros((chunk,) * 3, dtype)
+    array[tuple(slice(0, n) for n in value.shape)] = (
+        value if dtype == np.float32 else np.rint(np.clip(value, 0, 255)).astype(np.uint8)
+    )
+    # Multi-threaded Blosc compresses highly compressible chunks to different bytes from
+    # one call to the next (same decoded values); one thread makes the chunk bytes, and
+    # so the ledger sha256, a function of the tile alone, in the parent and in workers.
+    previous = blosc.use_threads
+    blosc.use_threads = False
+    try:
+        return codec.encode(array)
+    finally:
+        blosc.use_threads = previous
+
+
+def _pending_tiles(db, run, root, maps, names):
+    """(key, names still to write) per tile; verifies already recorded chunks first."""
+    for key in maps.keys():
+        paths = [root / (name + ".ome.zarr") / "0" / ".".join(map(str, key)) for name in names]
+        missing = tuple(n for n, p in zip(names, paths) if not exported(db, run, p))
+        if missing:
+            yield key, missing
+
+
+_EXPORT = None
+
+
+def _initialize_export(run, meta, external):
+    global _EXPORT
+    _EXPORT = dict(
+        run=Path(run),
+        meta=meta,
+        external=external,
+        maps=Tiles(Path(run) / "maps", readonly=True),
+        codec=Blosc(cname="lz4", clevel=5, shuffle=Blosc.SHUFFLE),
+    )
+
+
+def _export_tile(job):
+    """Worker: write one tile's missing chunks; returns (run-relative path, sha256) pairs."""
+    key, missing = job
+    state = _EXPORT
+    run, maps = state["run"], state["maps"]
+    values = _tile_values(maps.load(tuple(key)), state["meta"], state["external"])
+    written = []
+    for name in missing:
+        if worker_stopped():
+            break
+        data = _encode_tile(name, values[name], maps.chunk, state["codec"])
+        path = run / "lasagna" / (name + ".ome.zarr") / "0" / ".".join(map(str, key))
+        atomic_bytes(path, data)
+        written.append((str(path.relative_to(run)), hashlib.sha256(data).hexdigest()))
+    return written
 
 
 def export_afv(run, stop=None, *, quota_bytes=None):
