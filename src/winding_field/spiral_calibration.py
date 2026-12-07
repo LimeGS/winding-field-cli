@@ -7,7 +7,9 @@ spread in ``SPIRAL-CALIBRATION.json``. Nothing in it depends on a particular scr
 
 Umbilicus (field only). In each horizontal plane, one every ``slab_um``, the nodes within
 ``inner_w`` of the extreme W of the plane are the core of the scroll; their centroid is a
-point of the axis. Which extreme is the core (low or high W) is decided once for the whole
+point of the axis. Only a core enclosed by the plane counts: a low or high W region that
+touches the edge of the field box (unconstrained nodes in a corner) is not the scroll's
+core. Which extreme is the core (low or high W) is decided once for the whole
 field: the one whose nodes are more compact in most planes. The centroids are smoothed
 along Z with a Gaussian of ``smooth_um`` (FWHM) and written as the polyline. The report
 gives how far the centroids sit from it and from a straight line.
@@ -81,17 +83,52 @@ def _weighted_median(values, weights):
 # --- umbilicus ---------------------------------------------------------------------------
 
 
-def _core(values, ok, inner_w):
-    """Masks of the low-W and high-W cores of one plane, or None without enough nodes."""
-    w = values[ok]
-    if len(w) < 16:
+def _basin(values, ok, inner_w, sign):
+    """Core of one plane on one side (sign +1: low W, -1: high W), or None.
+
+    The core is the region within ``inner_w`` of the most extreme W of the plane that is
+    enclosed by the plane: regions that touch the edge of the field box are left out, so
+    unconstrained low or high W in a corner or along an edge (PHerc 175A) cannot win. The
+    extreme is searched in the lowest 20, 10, 5, 2 and 1 % of W in turn.
+    """
+    from scipy import ndimage
+
+    v = np.where(ok, sign * values, np.inf)
+    eight = np.ones((3, 3), bool)
+
+    def enclosed(mask):
+        labels, count = ndimage.label(mask, structure=eight)
+        edge = np.unique(np.r_[labels[0], labels[-1], labels[:, 0], labels[:, -1]])
+        keep = np.ones(count + 1, bool)
+        keep[edge] = False
+        keep[0] = False
+        return labels, keep
+
+    finite = v[ok]
+    for percent in (20, 10, 5, 2, 1):
+        labels, keep = enclosed(ok & (v <= np.percentile(finite, percent)))
+        if keep.any():
+            inside = keep[labels]
+            break
+    else:
         return None
-    low, high = np.percentile(w, [0.1, 99.9])
-    return ok & (values <= low + inner_w), ok & (values >= high - inner_w)
+    seed = np.unravel_index(np.argmin(np.where(inside, v, np.inf)), v.shape)
+    labels, keep = enclosed(ok & (v <= v[seed] + inner_w))
+    if not keep[labels[seed]]:
+        return None  # the core reaches the edge of the box
+    return labels == labels[seed]
+
+
+def _core(values, ok, inner_w):
+    """Low-W and high-W cores of one plane (a mask or None each), or None."""
+    if ok.sum() < 16:
+        return None
+    cores = tuple(_basin(values, ok, inner_w, sign) for sign in (1, -1))
+    return None if all(c is None for c in cores) else cores
 
 
 def _spread(mask, xy):
-    if mask.sum() < 2:
+    if mask is None or mask.sum() < 2:
         return math.inf
     points = xy[mask]
     return float(np.sqrt(((points - points.mean(0)) ** 2).sum(1).mean()))
@@ -124,7 +161,7 @@ def umbilicus_from_field(source, settings):
     z_world, centres, counts = [], [], []
     for z, cores, _ in planes:
         mask = cores[side]
-        if mask.sum() < settings["min_core_nodes"]:
+        if mask is None or mask.sum() < settings["min_core_nodes"]:
             continue
         z_world.append(origin[2] + z * spacing[2])
         centres.append(xy[mask].mean(0))
@@ -141,7 +178,7 @@ def umbilicus_from_field(source, settings):
     design = np.column_stack([np.ones_like(z_world), z_world])
     line = design @ np.linalg.lstsq(design, smooth, rcond=None)[0]
     report = dict(
-        method="core-centroid-per-plane-v1",
+        method="enclosed-core-centroid-per-plane-v2",
         core="low W" if side == 0 else "high W",
         core_votes=dict(low=sum(a < b for _, _, (a, b) in planes), planes=len(planes)),
         inner_w=inner_w,
