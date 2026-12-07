@@ -97,6 +97,19 @@ def test_inverted_field_puts_the_core_at_high_w(tmp_path):
     assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 0.3
 
 
+def test_extreme_w_in_a_corner_of_the_box_is_not_the_core(tmp_path):
+    r = request(tmp_path)
+    values = np.load(r["field"]["path"])
+    values[:, 52:, 52:] = -50.0  # unconstrained low W in a corner, below the real core
+    np.save(r["field"]["path"], values)
+    r["field"]["sha256"] = file_sha(r["field"]["path"])
+    with FieldSource(r["field"], r["geometry"]) as source:
+        polyline, report = umbilicus_from_field(source, SETTINGS)
+    assert report["core"] == "low W"
+    cx, cy = centre(polyline[:, 2])
+    assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 0.3
+
+
 @pytest.mark.parametrize("h", [1, -1])
 def test_fibres_give_handedness_and_field_units_per_turn(tmp_path, h):
     r = request(tmp_path)
