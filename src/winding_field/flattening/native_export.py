@@ -272,6 +272,10 @@ def _export_spiral(args, request, out, source):
     fill = 10 if fill is None else fill
     if type(fill) is not int or fill < 0:
         raise ValueError("--fill-holes-max-nodes must be a non-negative integer")
+    # A turn is one sheet: by default only its largest piece is flattened. On PHerc 175A
+    # turn -108 a 2.5 % side piece fell back to 81k charts / 2.6k components and made the
+    # tifxyz stage ~10 h instead of 5 min.
+    main_only = not getattr(args, "spiral_all_pieces", False)
     out.mkdir(parents=True, exist_ok=bool(args.resume))
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -299,6 +303,7 @@ def _export_spiral(args, request, out, source):
                 turns=pieces["identity"]["turns"],
                 decimate=decimate,
                 fill_holes_max_nodes=fill,
+                main_sheet_only=main_only,
                 pieces_identity=pieces["identity"],
             ),
             implementation_sha256=implementation_sha(),
@@ -321,11 +326,10 @@ def _export_spiral(args, request, out, source):
         levels = {}
         for piece in todo:
             target = out / piece["name"]
-            result = render_ct(
-                parser.parse_args(
-                    _render_argv(args, request, out / "turns" / piece["bundle"], target, pitch)
-                )
-            )
+            argv = _render_argv(args, request, out / "turns" / piece["bundle"], target, pitch)
+            if main_only:
+                argv.insert(-2, "--main-sheet-only")
+            result = render_ct(parser.parse_args(argv))
             keys = ("turn", "level_s", "grid_rows", "grid_faces", "faces", "decimation")
             entry = dict(result, piece={k: piece[k] for k in keys})
             if fill and result.get("status") != "PAUSED":

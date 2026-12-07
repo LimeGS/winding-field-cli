@@ -1115,6 +1115,12 @@ def main(argv=None):
         "import (default 9, ~2.5 um p99 on PHerc0175A; 1 keeps the grid)",
     )
     p.add_argument(
+        "--spiral-all-pieces",
+        action="store_true",
+        help="extract-spiral input only: flatten every piece of a turn (default: only the "
+        "largest; the others are left unflattened and counted in LEVEL.json)",
+    )
+    p.add_argument(
         "--fill-holes-max-nodes",
         type=int,
         help="extract-spiral input only: also write <tifxyz>-filled, a copy with enclosed "
