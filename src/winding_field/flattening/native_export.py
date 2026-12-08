@@ -240,6 +240,128 @@ def _export_range(args, request, out, source, kind):
         return receipt
 
 
+def _fill_holes(target, result, max_nodes):
+    """A ``tifxyz-filled`` copy next to each written tifxyz of one render, holes filled."""
+    from ..spiral_sheets import fill_tifxyz_holes
+
+    filled = {}
+    for component in result.get("components", []):
+        tif = component.get("tifxyz") or {}
+        if tif.get("status") != "WRITTEN":
+            continue
+        folder = target / tif["path"]
+        filled[tif["path"]] = fill_tifxyz_holes(
+            folder, folder.parent / (folder.name + "-filled"), max_nodes
+        )
+    return filled
+
+
+def _export_spiral(args, request, out, source):
+    """Every turn of an ``extract-spiral`` output (or one turn folder) through the route.
+
+    Each turn is triangulated as its grid, decimated and imported as a single-level bundle
+    into ``<output>/turns`` (:mod:`winding_field.spiral_sheets`), then flattened and
+    rendered like any level: one ``render-ct`` output ``<output>/turn_<k>`` per turn.
+    """
+    from ..scroll import _parser, render_ct
+    from ..spiral_sheets import DEFAULT_DECIMATE, pitch_um, spiral_pieces
+    from ..workflow import implementation_sha
+
+    decimate = getattr(args, "spiral_decimate", None) or DEFAULT_DECIMATE
+    fill = getattr(args, "fill_holes_max_nodes", None)
+    fill = 10 if fill is None else fill
+    if type(fill) is not int or fill < 0:
+        raise ValueError("--fill-holes-max-nodes must be a non-negative integer")
+    # A turn is one sheet: by default only its largest piece is flattened. On PHerc 175A
+    # turn -108 a 2.5 % side piece fell back to 81k charts / 2.6k components and made the
+    # tifxyz stage ~10 h instead of 5 min.
+    main_only = not getattr(args, "spiral_all_pieces", False)
+    out.mkdir(parents=True, exist_ok=bool(args.resume))
+    with (out / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pieces = spiral_pieces(source, out / "turns", decimate=decimate, resume=True)
+        pieces_sha = file_sha(out / "turns" / "SPIRAL-PIECES.json")
+        _check_frame(request.get("output_frame"), pieces["geometry"])
+        identity = dict(
+            schema=SCHEMA,
+            route=ROUTE,
+            mesh=str(source),
+            mesh_sha256=pieces["identity"]["spiral_receipt_sha256"],
+            field=None,
+            levels=None,
+            ct_source=args.source,
+            ct_level=args.level or 0,
+            ct_voxel_um=args.voxel_um,
+            settings={k: v for k, v in request.items() if k not in ("cache_dir", "workers")},
+            **(
+                {}
+                if args.surface_time_limit is None
+                else {"surface_time_limit_s": float(args.surface_time_limit)}
+            ),
+            # Only spiral exports carry this key; other identities are unchanged.
+            spiral_turns=dict(
+                turns=pieces["identity"]["turns"],
+                decimate=decimate,
+                fill_holes_max_nodes=fill,
+                main_sheet_only=main_only,
+                pieces_identity=pieces["identity"],
+            ),
+            implementation_sha256=implementation_sha(),
+        )
+        if (out / "EXPORT.json").exists():
+            if json.loads((out / "EXPORT.json").read_text()) != identity:
+                raise ValueError(
+                    "export identity changed: this output was made with other inputs, settings "
+                    "or flattening route"
+                )
+        else:
+            atomic_json(out / "EXPORT.json", identity)
+        todo = [piece for piece in pieces["pieces"] if piece["bundle"] is not None]
+        if not todo:
+            raise ValueError("the spiral has no turn with grid cells to flatten")
+        pitch = request.get("pitch_um") or pitch_um(pieces)
+        if not (math.isfinite(pitch) and pitch > 0):
+            raise ValueError("pitch_um must be a positive number")
+        parser = _parser()
+        levels = {}
+        for piece in todo:
+            target = out / piece["name"]
+            argv = _render_argv(args, request, out / "turns" / piece["bundle"], target, pitch)
+            if main_only:
+                argv.insert(-2, "--main-sheet-only")
+            result = render_ct(parser.parse_args(argv))
+            keys = ("turn", "level_s", "grid_rows", "grid_faces", "faces", "decimation")
+            entry = dict(result, piece={k: piece[k] for k in keys})
+            if fill and result.get("status") != "PAUSED":
+                entry["holes_filled"] = _fill_holes(target, result, fill)
+            levels[piece["name"]] = entry
+        if file_sha(out / "turns" / "SPIRAL-PIECES.json") != pieces_sha:
+            raise ValueError("spiral pieces changed during the export")
+        complete = all(r.get("status") != "PAUSED" for r in levels.values())
+        receipt = dict(
+            status="SHEETS_READY" if complete else "PAUSED",
+            schema=SCHEMA,
+            route=ROUTE,
+            identity_sha256=file_sha(out / "EXPORT.json"),
+            pitch_um=pitch,
+            levels=levels,
+            level_receipts={
+                name: file_sha(out / name / "LEVEL.json")
+                for name in levels
+                if (out / name / "LEVEL.json").is_file()
+            },
+            spiral=dict(
+                source=pieces["spiral"],
+                pieces_sha256=pieces_sha,
+                empty_turns=[p["turn"] for p in pieces["pieces"] if p["bundle"] is None],
+            ),
+            physical_acceptance=False,
+            self_intersection="UNMEASURED",
+        )
+        atomic_json(out / "SHEETS.json", receipt)
+        return receipt
+
+
 def export_existing(args):
     """Flatten and render every level of a mesh (or field) source with ``render-ct``.
 
@@ -283,7 +405,10 @@ def export_existing(args):
         raise ValueError("export output must be separate from the source mesh")
     if args.mesh_bundle:
         from ..range_pieces import source_kind
+        from ..spiral_sheets import spiral_root
 
+        if spiral_root(mesh) is not None:
+            return _export_spiral(args, request, out, mesh)
         # Refuses a range's detached inner mesh and an unfinished range by name.
         kind = source_kind(mesh)
         if kind != "bundle":

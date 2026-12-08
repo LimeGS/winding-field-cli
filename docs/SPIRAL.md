@@ -22,6 +22,60 @@ turn `k` continues into turn `k + h` at the seam. When both turns are requested,
 This imposes an angular hypothesis on the field. It does **not** show that a turn
 follows one physical sheet; check that on the CT before using a turn.
 
+## Calibration (`calibrate-spiral`)
+
+`calibrate-spiral` measures the umbilicus and estimates `h` and `sheet_step`; it writes
+`OUTPUT/recipe.json`, a `--config` for `extract-spiral`, with every estimate and
+its spread in `OUTPUT/SPIRAL-CALIBRATION.json`:
+
+```sh
+winding-field calibrate-spiral --config field.json --fibres-afv fibres.afv \
+  --source CT_ZARR --voxel-um 8.64 --output calib
+winding-field extract-spiral --config calib/recipe.json --turns K0 K1 --phase 0.625 ...
+```
+
+- **Umbilicus** (field only): in one plane every `--slab-um` (2 mm), the nodes within
+  `--inner-w` (3 sheet steps) of the plane's extreme W are the core; their centroid is a
+  point of the axis. Low or high W is chosen once, by which core is more compact in most
+  planes. Only enclosed cores count (one touching the edge of the field box is left
+  out). A plane whose centroid lies more than 3 mm from the median of its neighbours
+  (+-3 planes) is dropped. The centroids are smoothed along Z (`--smooth-um`, 10 mm
+  FWHM). The report lists every plane (Z, core size, kept) and the measured Z range;
+  beyond it `extract-spiral` holds the end points. When much of the field's height was
+  not measured, the report says so.
+  The estimate is only as good as the core: where the innermost turns are missing (the
+  bottom of 175A) it can be 5-10 mm off. A measured axis passed with
+  `--umbilicus-point` (or `umbilicus` in `--config`) is used instead and goes into the
+  recipe unchanged; so do `--handedness` and `--calibrated-sheet-step`.
+- **h and field units per turn** (`--fibres-afv`, H fibres by default): on every fibre
+  piece that goes at least `--min-turn` (a quarter) of a turn around the axis, the slope
+  of W against turns. `h` is the sign of the weighted median over fibres; the report gives
+  the weighted share of fibres that agree and a bootstrap interval.
+- **Field units per sheet** (`--source`, CT): along radial rays (+-X, +-Y from the axis,
+  `--ct-planes` planes), each 2 mm window gives the CT pitch (first autocorrelation peak
+  with prominence 0.1 between `--min-pitch-um` and `--max-pitch-um`) times the slope of
+  W. Windows with a near-flat field, CT zeros or near the axis are dropped.
+
+Measured on PHerc 175A and 483A (reference: the turns we extracted and checked on CT):
+
+| | 175A | 483A |
+|---|---|---|
+| Umbilicus vs reference axis | 0.3-1.2 mm over Z 56-99 mm; 3.7 mm at 35 mm, 10-12 mm below (no core there) | 1.0-1.8 mm over Z 35-102 mm; 3-4 mm at the ends |
+| h from fibres | wrong sign with the measured axis (-0.52 units per turn, 55 % support; reference +1.0) | +1, 58 % of fibres |
+| Field units per turn, fibres | not usable (interval crosses 0) | 2.3 (wrong: 3.3 sheets) |
+| Field units per sheet, CT | 0.70-0.93 (reference 1.0) | 0.59-0.67 (reference ~0.75) |
+
+Treat `h` and the CT value as estimates to check, not as calibration: in the CT a
+sheet can show more than one bright layer (on 175A, ~1.6 bright peaks per sheet), so
+the CT pitch is ambiguous by that factor. Before a whole-scroll run, extract a few
+turns and check on CT that consecutive turns are one sheet apart.
+
+So `recipe.json` keeps the given (or geometry) `sheet_step` and writes `h` only from
+`--handedness`; the CT and fibre values are in the report as candidates.
+The phase is not measured either: no CT test without ink told phases apart. Before a
+whole-scroll run, extract a few turns for each candidate step and phase, check on CT
+that consecutive turns are one sheet apart, and choose the phase with ink.
+
 ## Recipe and command
 
 The recipe is the `extract-range` one: `field`, `geometry`, `umbilicus` (world XYZ,
@@ -119,14 +173,51 @@ is an on-sheet test.
 It is separate from `interp_mask.tif`; the field, all previously valid XYZ and the
 original tifxyz `scale` (based on the pre-recovery median radius) are preserved.
 
+## Flattening the turns
+
+The grid is a cylindrical unwrap, good for finding ink but not for letter shapes. On
+PHerc 175A, 74-87 % of the area is stretched or sheared by more than 10 %. `export-sheets`
+flattens every turn on the default route (native sheet, Flatboi SLIM) when it is given
+an `extract-spiral` output, or one turn folder to export that turn alone:
+
+```sh
+winding-field export-sheets --mesh-bundle spiral --source CT_ZARR --voxel-um 8.64 \
+  --output sheets
+winding-field export-sheets --mesh-bundle spiral/turns/turn_-107 --source CT_ZARR \
+  --voxel-um 8.64 --output sheets-107   # one turn; run several of these in parallel
+```
+
+- Each turn is triangulated as its grid (two outward triangles per cell with four written
+  corners), collapsed to 1/`--spiral-decimate` of its triangles (default 9) and imported
+  as a single-level bundle in `<output>/turns/turn_<k>/mesh`. The deviation from the grid
+  surface is measured and recorded per turn. Importing a PHerc 175A turn without the
+  collapse took over 40 minutes before flattening started; at 1/9 the p99 deviation was
+  2.5 um.
+- Only the largest piece of each turn is flattened (`--main-sheet-only`); the other
+  pieces are left unflattened and counted in `LEVEL.json` (`sheet_flatten.skipped`).
+  On PHerc 175A turn -108 a side piece of 2.5 % of the faces fell back to 81k charts in
+  2.6k components and took the tifxyz stage from minutes to ~10 h.
+  `--spiral-all-pieces` flattens every piece.
+- Each turn is one `render-ct` output, `<output>/turn_<k>`, like a level. The default
+  render pitch is the field spacing in micrometres; `--pitch-um` overrides it.
+- Next to each written tifxyz, `tifxyz-filled` is a copy whose enclosed holes of at
+  most `--fill-holes-max-nodes` nodes (default 10, 0: no copy) are filled by harmonic
+  interpolation. `filled_mask.tif` marks the filled nodes. The tifxyz itself is unchanged.
+  On PHerc 175A turn -107.4 the ink on the filled copy matched the theta x Z grid.
+- Cost on PHerc 175A (one turn, one core for SLIM): extract-spiral 7 min; export-sheets
+  about 1.5 h and 16.5 GB peak. Turn -108 converged in 74 iterations with 7.6 % of the
+  area outside +-10 % (the theta x Z grid: 81 %; the W rings had 6-8 %); its ink
+  correlated r = 0.947 with an earlier hand-run SLIM of the same turn. Turn -61, near
+  the umbilicus, converged in 120 iterations with 65 % outside +-10 %.
+
 ## Limits
 
-- The grid is a cylindrical unwrap, not a flattening: on PHerc 175A most of the
-  area is stretched or sheared by more than 10 %. Letter shapes need a flattening
-  step (not part of this command yet).
+- The grid is a cylindrical unwrap, not a flattening; see above.
 - The local search uses 24 columns per flank at `nth=6400` (at least 24 at coarser
   resolutions where the positive-X quadrant permits; proportionally more at finer
   ones). A gap too wide to anchor, a fold with ambiguous crossings or missing
   support leaves the cut open.
+- Turns very close to the umbilicus lose nodes near the seam, where the masked
+  half-plane is wide in theta.
 - A whole scroll is large: PHerc 175A (147 turns, 2500 Z rows, 6400 columns) wrote
   9.5 GB of tifxyz; jobs need scratch space for one mesh store each.
