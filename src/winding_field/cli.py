@@ -947,6 +947,58 @@ def main(argv=None):
     p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
     p.add_argument("--output", required=True)
     p.add_argument("--resume", action="store_true")
+    p = sub.add_parser(
+        "calibrate-spiral",
+        help="measure the umbilicus; estimate handedness and field units per sheet for extract-spiral",
+        description="Measure what extract-spiral needs: the umbilicus from the field (core "
+        "centroid per plane, smoothed in Z), the handedness and field units per turn from "
+        "fibres (optional), and field units per sheet from CT pitch along radial rays "
+        "(optional). Writes OUTPUT/recipe.json (an extract-spiral --config) and "
+        "OUTPUT/SPIRAL-CALIBRATION.json. The phase is not measured.",
+    )
+    p.add_argument("--config", help="field/geometry JSON (extract-spiral --config format)")
+    field_arguments(p)
+    given = p.add_argument_group("known values", argument_default=argparse.SUPPRESS)
+    given.add_argument(
+        "--umbilicus-point",
+        nargs=3,
+        type=float,
+        action="append",
+        help="WORLD XYZ in increasing Z; a measured axis is used instead of the field estimate",
+    )
+    given.add_argument("--handedness", type=int, choices=(-1, 1), help="kept unless fibres say")
+    given.add_argument(
+        "--calibrated-sheet-step", type=float, help="field units per sheet for the recipe"
+    )
+    p.add_argument("--fibres-afv", help="AFV fibres: handedness and field units per turn")
+    p.add_argument(
+        "--fibres-afv-geometry",
+        help="JSON with origin_xyz_um and spacing_xyz_um of the AFV points (default: its frame)",
+    )
+    p.add_argument(
+        "--fibre-family",
+        default="H",
+        help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
+    )
+    p.add_argument("--source", help="CT Zarr: field units per sheet from the CT sheet pitch")
+    p.add_argument("--level", type=int, default=0, help="CT pyramid level")
+    p.add_argument("--voxel-um", type=float, help="CT voxel size when the Zarr has no units")
+    p.add_argument("--cache", help="CT cache directory")
+    calibration = p.add_argument_group("calibration settings", argument_default=argparse.SUPPRESS)
+    for name, kind, text in (
+        ("slab_um", float, "one field plane every this many um (2000)"),
+        ("smooth_um", float, "Gaussian FWHM along Z of the umbilicus (10000)"),
+        ("inner_w", float, "core: nodes within this W of the plane's extreme (3 sheet_step)"),
+        ("plane_stride", int, "XY node stride of the planes (2)"),
+        ("max_fibres", int, "fibres sampled from the AFV (60000)"),
+        ("min_turn", float, "fibre pieces must go this fraction of a turn around (0.25)"),
+        ("ct_planes", int, "Z planes of CT rays (8)"),
+        ("ct_window_um", float, "ray window for one pitch and slope (2000)"),
+        ("min_pitch_um", float, "smallest sheet pitch searched (60)"),
+        ("max_pitch_um", float, "largest sheet pitch searched (400)"),
+    ):
+        calibration.add_argument("--" + name.replace("_", "-"), type=kind, help=text)
+    p.add_argument("--output", required=True, help="directory for recipe.json and the report")
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
     p.add_argument("--output", required=True)
@@ -1010,7 +1062,8 @@ def main(argv=None):
     )
     inputs.add_argument(
         "--mesh-bundle",
-        help="immutable mesh bundle or verified RANGE wrapper; original mapping rejects continuous ranges",
+        help="immutable mesh bundle, verified RANGE wrapper, or extract-spiral output (or one "
+        "of its turns/turn_<k> folders); original mapping rejects continuous ranges",
     )
     field_arguments(p)
     flattening_arguments(p)
@@ -1054,6 +1107,24 @@ def main(argv=None):
         choices=list(SCOPES),
         help="experimental matrix lane: independent patches or whole connected sheets "
         "(sheet when only --flattening-solver is given)",
+    )
+    p.add_argument(
+        "--spiral-decimate",
+        type=int,
+        help="extract-spiral input only: collapse each turn's grid triangles to 1/N before "
+        "import (default 9, ~2.5 um p99 on PHerc0175A; 1 keeps the grid)",
+    )
+    p.add_argument(
+        "--spiral-all-pieces",
+        action="store_true",
+        help="extract-spiral input only: flatten every piece of a turn (default: only the "
+        "largest; the others are left unflattened and counted in LEVEL.json)",
+    )
+    p.add_argument(
+        "--fill-holes-max-nodes",
+        type=int,
+        help="extract-spiral input only: also write <tifxyz>-filled, a copy with enclosed "
+        "holes of at most N nodes filled (default 10; 0: no copy)",
     )
     # 2.0: mesh-derived float32 XYZ TIFFs and mask are always written alongside CT renders.
     p.set_defaults(export_tifxyz=True)
@@ -1470,6 +1541,34 @@ def main(argv=None):
             )
             # Per-turn details are in SPIRAL.json.
             result = {k: v for k, v in result.items() if k not in ("per_turn", "pairs")}
+        elif args.command == "calibrate-spiral":
+            from .export_settings import range_request
+            from .spiral_calibration import DEFAULTS, calibrate_spiral, ct_line_from_volume
+
+            request = range_request(args)
+            settings = {k: vars(args)[k] for k in DEFAULTS if k in vars(args)}
+            fibres = None
+            if args.fibres_afv:
+                fibres = (args.fibres_afv, args.fibres_afv_geometry, args.fibre_family)
+            ct = None
+            if args.source:
+                volume = Volume(
+                    args.source, voxel_um=args.voxel_um, level=args.level, cache=args.cache
+                )
+                ct = ct_line_from_volume(volume, float(request["geometry"]["voxel_um"]))
+            try:
+                result = calibrate_spiral(
+                    request, args.output, fibres=fibres, ct=ct, settings=settings
+                )
+            finally:
+                if ct is not None:
+                    volume.close()
+            result = dict(
+                status="CALIBRATED",
+                output=str(args.output),
+                sheet_step=result["sheet_step"],
+                h=result["h"]["value"],
+            )
         elif args.command == "join-ranges":
             from .range_surface import join_ranges
 

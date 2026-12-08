@@ -6,6 +6,7 @@ output directory:
 | Goal | Use |
 | --- | --- |
 | Flatten a mesh, field or saved run (default route) | `export-sheets --mesh-bundle ...` or `--run RUN --levels ...` below |
+| Flatten the turns of `extract-spiral` | `export-sheets --mesh-bundle SPIRAL_DIR` ([SPIRAL.md](SPIRAL.md#flattening-the-turns)) |
 | Experimental: LSCM or SLIM on patches or whole sheets | `export-sheets --flattening-solver ... --scope ...` below |
 | Experimental: the original global LSCM recipe | [Original mapping](#new-ct-run-with-original-mapping) |
 | Continue a normal CT run | [Native output](#native-output); use the saved run configuration |

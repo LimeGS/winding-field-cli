@@ -1448,8 +1448,6 @@ def decimate_bundle(mesh, factor, output, *, sample=200_000, seed=0):
     """
     import shutil
 
-    import igl
-
     from .surface_mesh import MeshReader, import_mesh
 
     with MeshReader(mesh) as reader:
@@ -1466,6 +1464,30 @@ def decimate_bundle(mesh, factor, output, *, sample=200_000, seed=0):
             if (receipt.get("factor"), receipt.get("source_faces")) == (factor, len(faces)):
                 return output / "mesh", receipt
         shutil.rmtree(output)
+    out_v, out_f, stats = decimate_arrays(vertices, faces, factor, sample=sample, seed=seed)
+    output.mkdir(parents=True, exist_ok=True)
+    source = output / "decimated.npz"
+    np.savez(source, vertices_xyz=out_v, faces=out_f)
+    geometry = {
+        k: meta[k]
+        for k in ("frame", "voxel_um", "origin_xyz", "spacing_xyz", "shape_zyx", "sheet_step")
+    }
+    import_mesh({"path": str(source), "sha256": file_sha(source)}, output / "mesh", geometry)
+    receipt = dict(factor=factor, source_level=levels[0]["level"], **stats)
+    atomic_json(output / "DECIMATION.json", receipt)
+    return output / "mesh", receipt
+
+
+def decimate_arrays(vertices, faces, factor, *, sample=200_000, seed=0):
+    """Edge-collapse (libigl qslim) ``faces`` to 1/factor; returns vertices, faces, stats.
+
+    ``stats`` holds the source and kept face counts, the repairs :func:`_collapsible` made
+    and the distance of a sample of source vertices from the new surface, in the units of
+    ``vertices`` (``deviation_um`` when those are micrometres). Raises DecimationRefused
+    for a mesh the collapse cannot take.
+    """
+    import igl
+
     target = max(1, len(faces) // factor)
     clean_v, clean_f, degenerate, copies = _collapsible(vertices, faces)
     out_v, out_f, _, _ = igl.qslim(
@@ -1478,17 +1500,7 @@ def decimate_bundle(mesh, factor, output, *, sample=200_000, seed=0):
     distance = np.sqrt(
         igl.point_mesh_squared_distance(probe, out_v, np.asarray(out_f, np.int32))[0]
     )
-    output.mkdir(parents=True, exist_ok=True)
-    source = output / "decimated.npz"
-    np.savez(source, vertices_xyz=out_v, faces=np.asarray(out_f, np.int64))
-    geometry = {
-        k: meta[k]
-        for k in ("frame", "voxel_um", "origin_xyz", "spacing_xyz", "shape_zyx", "sheet_step")
-    }
-    import_mesh({"path": str(source), "sha256": file_sha(source)}, output / "mesh", geometry)
-    receipt = dict(
-        factor=factor,
-        source_level=levels[0]["level"],
+    stats = dict(
         source_faces=len(faces),
         faces=int(len(out_f)),
         dropped_degenerate_faces=degenerate,
@@ -1500,8 +1512,7 @@ def decimate_bundle(mesh, factor, output, *, sample=200_000, seed=0):
             max=float(distance.max()),
         ),
     )
-    atomic_json(output / "DECIMATION.json", receipt)
-    return output / "mesh", receipt
+    return np.asarray(out_v, np.float64), np.asarray(out_f, np.int64), stats
 
 
 def micrometre_bundle(mesh, output):
