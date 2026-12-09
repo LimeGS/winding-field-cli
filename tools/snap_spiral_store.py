@@ -419,7 +419,38 @@ def _move_rays(ct, rays, phase, window, sigma_vx, max_angle_deg):
     return out
 
 
-_SHARED: dict = {}  # set by main before the worker pool forks; workers only read it
+_SHARED: dict = {}  # set in-process (workers=1) or by _init_worker in spawned workers
+
+
+def _init_worker(src_path, vox, cs, url, cache, threads, opts, device):
+    src = Path(src_path)
+    store = sc.load(src)
+    off = store["crossing_offsets"].astype(np.int64)
+    t_all = store["crossing_t"].astype(np.float64)
+    step = store["ray_step_zyx"].astype(np.float64)
+    sn = np.linalg.norm(step, axis=1)
+    gap_file = src / "confidence" / "median_gap_um.npy"
+    if gap_file.exists():
+        gap_um = np.load(gap_file).astype(np.float64)
+    else:
+        gap_um = np.array(
+            [np.median(np.diff(t_all[a:b])) * s * vox for a, b, s in zip(off[:-1], off[1:], sn)]
+        )
+    _SHARED.update(
+        t=t_all,
+        off=off,
+        step=step,
+        sn=sn,
+        origin=store["ray_origin_zyx"],
+        gap=gap_um,
+        vox=vox,
+        cs=cs,
+        url=url,
+        cache=cache,
+        threads=threads,
+        opts=opts,
+        device=device,
+    )
 
 
 def _block_rays(idx):
@@ -436,11 +467,7 @@ def _block_rays(idx):
 
 
 def _block_job(idx):
-    """One spatial block in a worker process: its own RAM-only CT reader, dropped afterwards.
-
-    Only the ray indices travel to the worker; ray data comes from the forked _SHARED arrays,
-    so the parent holds no per-block copies.
-    """
+    """One spatial block: its own RAM-only CT reader, dropped afterwards."""
     g = _SHARED
     ct = U8Zarr(g["url"], g["cache"], False, g["threads"], write=False)
     ct.device = g["device"]
@@ -627,25 +654,47 @@ def main(argv=None):
                 apply(_load_block(f))
             else:
                 pending.append(k)
-        fork = multiprocessing.get_context("fork")  # workers inherit this module and _SHARED
         nw = max(1, args.workers)
-        with ProcessPoolExecutor(nw, mp_context=fork) as ex:
-            running = {}
-            it = iter(pending)
-            while True:
-                while len(running) < 2 * nw:  # bounded: the parent queues no block data
-                    k = next(it, None)
-                    if k is None:
-                        break
-                    running[ex.submit(_block_job, blocks[k])] = k
-                if not running:
-                    break
-                fut = next(as_completed(running))
-                k = running.pop(fut)
-                res = fut.result()
+        if nw == 1:
+            for k in pending:
+                res = _block_job(blocks[k])
                 if ckpt is not None:
                     _save_block(ckpt / f"block_{k:07d}.npz", res)
                 apply(res)
+        else:
+            tools_dir = str(Path(__file__).resolve().parent)
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            spawn = multiprocessing.get_context("spawn")
+            initargs = (
+                str(src.resolve()),
+                vox,
+                cs,
+                args.ct_url,
+                args.cache,
+                args.threads,
+                opts,
+                args.device,
+            )
+            with ProcessPoolExecutor(
+                nw, mp_context=spawn, initializer=_init_worker, initargs=initargs
+            ) as ex:
+                running = {}
+                it = iter(pending)
+                while True:
+                    while len(running) < 2 * nw:  # bounded: the parent queues no block data
+                        k = next(it, None)
+                        if k is None:
+                            break
+                        running[ex.submit(_block_job, blocks[k])] = k
+                    if not running:
+                        break
+                    fut = next(as_completed(running))
+                    k = running.pop(fut)
+                    res = fut.result()
+                    if ckpt is not None:
+                        _save_block(ckpt / f"block_{k:07d}.npz", res)
+                    apply(res)
         _SHARED.clear()
     ct = None if args.no_cache else U8Zarr(args.ct_url, args.cache, args.offline, args.threads)
     if ct is not None:

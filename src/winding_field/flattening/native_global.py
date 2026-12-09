@@ -162,7 +162,7 @@ def _manifold_pieces(faces):
     return split, parent, sorted(groups, key=lambda g: int(g[0])), repair
 
 
-def _minimal_cut(vertices, faces, check, all_holes=False, pierce=False):
+def _minimal_cut(vertices, faces, check, all_holes=False, pierce=False, *, umbilicus=None):
     """Cut a piece only where it cannot lie flat; holes stay holes.
 
     ``cut_component`` joins every hole to the outer boundary, and each of those cuts can
@@ -209,7 +209,12 @@ def _minimal_cut(vertices, faces, check, all_holes=False, pierce=False):
             for loop in loops
         ]
     )
-    fitted = _axis_fit(vertices, f) if all_holes else None
+    fitted = None
+    if all_holes:
+        if umbilicus is not None:
+            fitted = _umbilicus_fit(vertices, umbilicus)
+        if fitted is None:
+            fitted = _axis_fit(vertices, f)
 
     def classify(outer):
         ends = []
@@ -268,7 +273,7 @@ def _minimal_cut(vertices, faces, check, all_holes=False, pierce=False):
         return None
     holes, rim, capped, paths = classified
     if pierce:
-        points = _pierce_points(vertices, f)
+        points = _pierce_points(vertices, f, umbilicus=umbilicus)
         if points is None:
             return None
         paths = list(paths) + _point_seams(vertices, f, loops, outer, points, paths)
@@ -323,9 +328,11 @@ def _outlines(turning, length, all_holes):
     return outers
 
 
-def _pierce_points(vertices, faces):
+def _pierce_points(vertices, faces, *, umbilicus=None):
     """One vertex inside each patch of faces the scroll axis passes through, or None."""
-    fitted = _axis_fit(vertices, faces)
+    fitted = _umbilicus_fit(vertices, umbilicus) if umbilicus is not None else None
+    if fitted is None:
+        fitted = _axis_fit(vertices, faces)
     if fitted is None:
         return None
     _, _, radius, angle = fitted
@@ -523,6 +530,35 @@ def _turn(value):
     return (value + np.pi) % (2 * np.pi) - np.pi
 
 
+def _umbilicus_fit(world, umbilicus):
+    """``(axis, along, radius, angle)`` measured directly about a known umbilicus polyline."""
+    cp = np.asarray(umbilicus, np.float64)
+    if cp.ndim != 2 or cp.shape[1:] != (3,) or len(cp) < 2 or not np.all(np.diff(cp[:, 2]) > 0):
+        return None
+    world = world.astype(np.float64, copy=False)
+    z = world[:, 2]
+    cx = np.interp(z, cp[:, 2], cp[:, 0])
+    cy = np.interp(z, cp[:, 2], cp[:, 1])
+    arm_x, arm_y = world[:, 0] - cx, world[:, 1] - cy
+    radius = np.hypot(arm_x, arm_y)
+    angle = np.arctan2(arm_y, arm_x)
+    seg = np.linalg.norm(np.diff(cp, axis=0), axis=1)
+    s_cp = np.concatenate([[0.0], np.cumsum(seg)])
+    along = np.interp(z, cp[:, 2], s_cp)
+    below = z < cp[0, 2]
+    above = z > cp[-1, 2]
+    if below.any():
+        along = np.where(below, z - cp[0, 2], along)
+    if above.any():
+        along = np.where(above, s_cp[-1] + (z - cp[-1, 2]), along)
+    chord = cp[-1] - cp[0]
+    norm = float(np.linalg.norm(chord))
+    axis = chord / norm if norm > 0 else np.array([0.0, 0.0, 1.0])
+    if not (np.isfinite(radius).all() and np.isfinite(angle).all() and np.isfinite(along).all()):
+        return None
+    return axis, along, radius, angle
+
+
 def _axis_fit(world, faces):
     """The axis a piece bends around: ``(axis, along, radius, angle)`` per vertex, or None.
 
@@ -563,13 +599,14 @@ def _axis_fit(world, faces):
     return axis, along, radius, angle
 
 
-def _unrolled_seed(cut, drop=SEED_DROP):
+def _unrolled_seed(cut, drop=SEED_DROP, *, umbilicus=None):
     """Unroll a piece that bends around one axis, as a wrap of a scroll does; None otherwise.
 
-    The axis is the direction the face normals avoid, and it stands at the centre of the
-    circle that fits the piece's cross-section. Around it every vertex has a radius and an
-    angle, followed from vertex to vertex so that it may pass a full turn. The map is the
-    arc length of the piece's median cross-section against the position along the axis.
+    The axis is either a known ``umbilicus`` polyline or the direction the face normals avoid
+    standing at the centre of the circle that fits the piece's cross-section. Around it every
+    vertex has a radius and an angle, followed from vertex to vertex so that it may pass a
+    full turn. The map is the arc length of the piece's median cross-section against the
+    position along the axis.
     Unlike LSCM it cannot drift (on a rough sheet the conformal scale wanders by orders of
     magnitude), and SLIM settles from it in tens of steps. It folds on more faces than LSCM
     does, though, so it is the second choice: for a piece on which LSCM folds too much, and
@@ -581,7 +618,9 @@ def _unrolled_seed(cut, drop=SEED_DROP):
     """
     world = cut["vertices"].astype(np.float64, copy=False)
     faces = cut["faces"].astype(np.int64, copy=False)
-    fitted = _axis_fit(world, faces)
+    fitted = _umbilicus_fit(world, umbilicus) if umbilicus is not None else None
+    if fitted is None:
+        fitted = _axis_fit(world, faces)
     if fitted is None:
         return None
     axis, along, radius, angle = fitted
@@ -899,7 +938,7 @@ def _sheet_seed(cut, check, scratch):
     return uv, dict(initialization, lscm_rejected=dict(folded_faces=folded))
 
 
-def _prepare(vertices, faces, minimal, check, unroll=False):
+def _prepare(vertices, faces, minimal, check, unroll=False, *, umbilicus=None):
     """Cut one piece and seed its map; returns the fields ``commit`` needs, or an error.
 
     With ``minimal`` the piece keeps its holes. Handles go first: the faces around each
@@ -915,7 +954,9 @@ def _prepare(vertices, faces, minimal, check, unroll=False):
             made = seeded = rows = handles = holes_error = None
             if minimal:
                 try:
-                    made, seeded, rows, handles = _keep_holes(vertices, faces, check, unroll)
+                    made, seeded, rows, handles = _keep_holes(
+                        vertices, faces, check, unroll, umbilicus=umbilicus
+                    )
                 except _HandlesLeft:
                     # Charts: the disk cut below would run through the handles.
                     raise
@@ -952,7 +993,7 @@ def _prepare(vertices, faces, minimal, check, unroll=False):
         return dict(error=str(error) or type(error).__name__)
 
 
-def _keep_holes(vertices, faces, check, unroll=False):
+def _keep_holes(vertices, faces, check, unroll=False, *, umbilicus=None):
     """Minimal cut and seed of a piece without its handles: ``(made, seeded, rows, handles)``.
 
     The seed is the global LSCM, the unrolled map when LSCM folds on too much of the piece,
@@ -986,7 +1027,7 @@ def _keep_holes(vertices, faces, check, unroll=False):
     else:
         handles = None
     try:
-        made = _minimal_cut(world, f, check, rows is not None)
+        made = _minimal_cut(world, f, check, rows is not None, umbilicus=umbilicus)
     except ValueError as error:
         if left:
             # 175A W -81: 118 handles, none with a loop to cut, and ``cut_to_disk`` left the
@@ -996,9 +1037,9 @@ def _keep_holes(vertices, faces, check, unroll=False):
             ) from error
         raise
     if made is None:
-        if rows is None:
+        if rows is None and umbilicus is None:
             return None, None, None, None
-        # The removed faces opened the piece to its outline: no hole is left to keep.
+        # Removed handles or an open hole-free spiral turn: already a planar disk.
         made = cut_component(world, f, check)
     base = rows
 
@@ -1011,11 +1052,13 @@ def _keep_holes(vertices, faces, check, unroll=False):
         # through the piece (175A W -124, W -126), and an unroll that folds on more of it
         # (175A W -102, W -103).
         try:
-            again = _minimal_cut(world, f, check, base is not None, pierce=True)
+            again = _minimal_cut(
+                world, f, check, base is not None, pierce=True, umbilicus=umbilicus
+            )
         except ValueError:
             again = None
         for option in ([taken(again)] if again is not None else []) + [(made, rows)]:
-            seed = _unrolled_seed(option[0][0], drop=UNROLL_DROP)
+            seed = _unrolled_seed(option[0][0], drop=UNROLL_DROP, umbilicus=umbilicus)
             if seed is not None:
                 return option, seed
         return (made, rows), None
@@ -1024,7 +1067,7 @@ def _keep_holes(vertices, faces, check, unroll=False):
     cut, topology = made
     seeded = None if unroll else _planar_seed(cut, drop=True)
     if seeded is None:
-        seeded = _unrolled_seed(cut)
+        seeded = _unrolled_seed(cut, umbilicus=umbilicus)
     if seeded is None and not unroll:
         try:
             seeded = (*_capped_seed(cut, check), None)
@@ -1070,8 +1113,8 @@ _PREPARED = (
 
 
 def _prepare_task(task):
-    vertices, faces = task
-    return _prepare(vertices, faces, True, _unchecked)
+    vertices, faces, umbilicus = task
+    return _prepare(vertices, faces, True, _unchecked, umbilicus=umbilicus)
 
 
 def flatten_sheet(
@@ -1102,6 +1145,9 @@ def flatten_sheet(
     store.phase = "flatten"
     started = time.monotonic()
     reader.validate()
+    spiral_meta = reader.metadata.get("spiral")
+    spiral_meta = spiral_meta if isinstance(spiral_meta, dict) else None
+    umbilicus = spiral_meta.get("umbilicus_xyz") if spiral_meta is not None else None
     rows = np.asarray(
         reader.db.execute("SELECT id,a,b,c FROM faces ORDER BY id").fetchall(), np.int64
     )
@@ -1141,7 +1187,16 @@ def flatten_sheet(
 
     def prepare(piece, minimal, unroll=False):
         piece.pop("error", None)
-        piece.update(_prepare(piece["vertices"], piece["faces"], minimal, store.check, unroll))
+        piece.update(
+            _prepare(
+                piece["vertices"],
+                piece["faces"],
+                minimal,
+                store.check,
+                unroll,
+                umbilicus=umbilicus,
+            )
+        )
 
     main, skipped = None, None
     if main_only:
@@ -1195,7 +1250,7 @@ def flatten_sheet(
         # argument and nothing from the parent's memory, so Linux runs what macOS runs.
         context = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(min(workers, len(prepared)), mp_context=context) as pool:
-            tasks = ((piece["vertices"], piece["faces"]) for piece in prepared)
+            tasks = ((piece["vertices"], piece["faces"], umbilicus) for piece in prepared)
             for piece, made in zip(prepared, pool.map(_prepare_task, tasks, chunksize=4)):
                 store.check()
                 piece.update(made)
@@ -1230,7 +1285,7 @@ def flatten_sheet(
             first is None
             and "drifted" not in piece
             and piece["minimal"]
-            and not solver["converged"]
+            and (not solver["converged"] or spiral_meta is not None)
             and piece["initialization"].get("method") == "LSCM"
             and drift > 1.0
         ):
