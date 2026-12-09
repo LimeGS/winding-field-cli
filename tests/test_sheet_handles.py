@@ -300,7 +300,7 @@ def test_a_folded_first_seed_is_replaced_by_the_capped_mean_value_map(monkeypatc
 
     vertices, faces = tunnel_sheet()
     monkeypatch.setattr(sheet, "_planar_seed", lambda cut, drop=False: None)
-    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut, drop=None: None)
+    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut, drop=None, umbilicus=None: None)
     made = sheet._prepare(vertices, faces, True, sheet._unchecked)
     assert "error" not in made and made["minimal"]
     assert made["initialization"]["capped_holes"] == made["topology"]["holes"] >= 6
@@ -486,7 +486,7 @@ def test_a_failed_solve_that_does_not_unroll_goes_to_charts(tmp_path, relaxed_so
         raise RuntimeError("Flatboi reported a negative diagonal term")
 
     monkeypatch.setattr(flatboi, "solve_batch", failing)
-    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut, drop=None: None)
+    monkeypatch.setattr(sheet, "_unrolled_seed", lambda cut, drop=None, umbilicus=None: None)
     flat, faces = tunnel_sheet(long=2.0)
     root = bundle(tmp_path, rolled(flat), faces)
     receipt, _, _, _ = run(tmp_path, root, "out")
@@ -680,9 +680,9 @@ def test_the_last_unroll_may_fold_on_more_of_the_piece(monkeypatch):
     real = sheet._unrolled_seed
     drops = []
 
-    def unrolled(cut, drop=sheet.SEED_DROP):
+    def unrolled(cut, drop=sheet.SEED_DROP, umbilicus=None):
         drops.append(drop)
-        return real(cut) if drop == sheet.UNROLL_DROP else None
+        return real(cut, umbilicus=umbilicus) if drop == sheet.UNROLL_DROP else None
 
     def capped(cut, check):
         raise ValueError("capped seed failed")
