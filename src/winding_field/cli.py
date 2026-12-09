@@ -970,6 +970,32 @@ def main(argv=None):
         type=int,
         help="grid cells of cosine feathering collar outside spliced patches (16)",
     )
+    group.add_argument(
+        "--turns-per-sheet",
+        type=int,
+        help="consecutive turns combined into each sheet across theta=0 seams (1)",
+    )
+    group.add_argument(
+        "--grid-layout",
+        choices=("spiral", "catalog"),
+        help="tifxyz axis convention: spiral (increasing theta, Z) or catalog "
+        "(row 0 = scroll top, col 0 = outermost)",
+    )
+    group.add_argument(
+        "--z-direction-is-top-to-bottom",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether field Z increases from scroll top to bottom",
+    )
+    group.add_argument(
+        "--left-handed-coordinates",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether the scroll volume uses left-handed coordinates",
+    )
+    group.add_argument(
+        "--spiral-outward-sense",
+        choices=("CW", "ACW"),
+        help="outward spiral sense viewed from scroll top (CW or ACW)",
+    )
     p.add_argument(
         "--splice-patches",
         nargs="+",
@@ -988,6 +1014,10 @@ def main(argv=None):
         metavar=("X", "Y", "Z"),
         help="origin in um added before scaling --splice-patches (default: patch meta or 0 0 0)",
     )
+    p.add_argument("--scroll", help="public catalog scroll identifier")
+    p.add_argument("--scan", help="public catalog scan identifier")
+    p.add_argument("--offline", action="store_true", help="disable network catalog access")
+    p.add_argument("--cache", help="catalog or CT cache directory")
     p.add_argument("--turns", nargs=2, type=int, required=True, metavar=("K0", "K1"))
     p.add_argument("--workers", type=int, default=1, help="parallel jobs (processes)")
     p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
@@ -1096,6 +1126,21 @@ def main(argv=None):
     given.add_argument(
         "--calibrated-sheet-step", type=float, help="field units per sheet for the recipe"
     )
+    given.add_argument(
+        "--z-direction-is-top-to-bottom",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether field Z increases from scroll top to bottom",
+    )
+    given.add_argument(
+        "--left-handed-coordinates",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether the scroll volume uses left-handed coordinates",
+    )
+    given.add_argument(
+        "--spiral-outward-sense",
+        choices=("CW", "ACW"),
+        help="outward spiral sense viewed from scroll top (CW or ACW)",
+    )
     p.add_argument(
         "--apply-estimates",
         action="store_true",
@@ -1112,6 +1157,14 @@ def main(argv=None):
         help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
     )
     p.add_argument("--source", help="CT Zarr: field units per sheet from the CT sheet pitch")
+    p.add_argument("--scroll", help="public catalog scroll identifier for CT and orientation")
+    p.add_argument("--scan", help="public catalog scan identifier")
+    p.add_argument("--offline", action="store_true", help="disable network catalog/CT access")
+    p.add_argument(
+        "--no-ct",
+        action="store_true",
+        help="skip CT measurement (use --scroll only for catalog orientation)",
+    )
     p.add_argument("--level", type=int, default=0, help="CT pyramid level")
     p.add_argument("--voxel-um", type=float, help="CT voxel size when the Zarr has no units")
     p.add_argument("--cache", help="CT cache directory")
@@ -1672,9 +1725,58 @@ def main(argv=None):
                 "turns_per_job",
                 "output_voxel_um",
                 "output_origin_xyz_um",
+                "turns_per_sheet",
+                "grid_layout",
+                "z_direction_is_top_to_bottom",
+                "left_handed_coordinates",
+                "spiral_outward_sense",
             ):
                 if key in vars(args):
                     request[key] = vars(args)[key]
+            selected = None
+            if args.scroll:
+                selected = resolve_source(
+                    args.scroll,
+                    None,
+                    args.scan,
+                    cache=args.cache,
+                    offline=args.offline,
+                )
+                has_orient_or_catalog = request.get("grid_layout") == "catalog" or any(
+                    k in request
+                    for k in (
+                        "z_direction_is_top_to_bottom",
+                        "left_handed_coordinates",
+                        "spiral_outward_sense",
+                    )
+                )
+                if has_orient_or_catalog:
+                    for key in ("z_direction_is_top_to_bottom", "left_handed_coordinates"):
+                        if key not in request and key in selected:
+                            request[key] = selected[key]
+                elif (
+                    "z_direction_is_top_to_bottom" in selected
+                    and "left_handed_coordinates" in selected
+                ):
+                    from .spiral_orientation import (
+                        handedness_from_sense,
+                        radial_w_sign,
+                        spiral_outward_sense_for,
+                    )
+                    from .surface_sources import FieldSource
+
+                    sense = spiral_outward_sense_for(
+                        selected["z_direction_is_top_to_bottom"],
+                        selected["left_handed_coordinates"],
+                    )
+                    with FieldSource(request["field"], request["geometry"]) as src:
+                        w_sign = radial_w_sign(src, request["umbilicus"])
+                    expected_h = handedness_from_sense(sense, w_sign)
+                    if request.get("h") is not None and request["h"] != expected_h:
+                        raise ValueError(
+                            f"explicit h={request['h']} contradicts catalog orientation for "
+                            f"{args.scroll} ({sense}, w_sign={w_sign:+d} -> h={expected_h:+d})"
+                        )
             correction = None
             if args.correction:
                 from .correction_workflow import load_correction
@@ -1708,7 +1810,11 @@ def main(argv=None):
                 splice_frame=splice_frame,
             )
             # Per-turn details are in SPIRAL.json.
-            result = {k: v for k, v in result.items() if k not in ("per_turn", "pairs", "spliced")}
+            result = {
+                k: v
+                for k, v in result.items()
+                if k not in ("per_turn", "per_sheet", "pairs", "spliced")
+            }
         elif args.command == "correct-field":
             from .export_settings import range_request
             from .correction_workflow import DEFAULTS as CORRECTION_DEFAULTS, correct_field
@@ -1742,11 +1848,41 @@ def main(argv=None):
             fibres = None
             if args.fibres_afv:
                 fibres = (args.fibres_afv, args.fibres_afv_geometry, args.fibre_family)
-            ct = None
-            if args.source:
-                volume = Volume(
-                    args.source, voxel_um=args.voxel_um, level=args.level, cache=args.cache
+            selected = None
+            if args.scroll:
+                selected = resolve_source(
+                    args.scroll,
+                    None,
+                    args.scan,
+                    cache=args.cache,
+                    offline=args.offline,
                 )
+            orient_keys = (
+                "z_direction_is_top_to_bottom",
+                "left_handed_coordinates",
+                "spiral_outward_sense",
+            )
+            orientation = {}
+            if selected is not None:
+                for key in ("z_direction_is_top_to_bottom", "left_handed_coordinates"):
+                    if key in selected:
+                        orientation[key] = selected[key]
+            for key in orient_keys:
+                if key in request:
+                    orientation[key] = request[key]
+            for key in orient_keys:
+                if key in vars(args):
+                    orientation[key] = vars(args)[key]
+            ct_source = args.source or (selected["source"] if selected is not None else None)
+            ct_voxel_um = (
+                args.voxel_um
+                if args.voxel_um is not None
+                else (selected.get("voxel_um") if selected is not None else None)
+            )
+            ct = None
+            volume = None
+            if ct_source and not args.no_ct:
+                volume = Volume(ct_source, voxel_um=ct_voxel_um, level=args.level, cache=args.cache)
                 ct = ct_line_from_volume(volume, float(request["geometry"]["voxel_um"]))
             try:
                 result = calibrate_spiral(
@@ -1754,11 +1890,12 @@ def main(argv=None):
                     args.output,
                     fibres=fibres,
                     ct=ct,
+                    orientation=orientation or None,
                     settings=settings,
                     apply_estimates=args.apply_estimates,
                 )
             finally:
-                if ct is not None:
+                if volume is not None:
                     volume.close()
             result = dict(
                 status="CALIBRATED",
