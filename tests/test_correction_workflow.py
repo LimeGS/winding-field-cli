@@ -271,3 +271,100 @@ def test_cli_correct_field_then_extract_spiral_and_extract_range(tmp_path, capsy
     assert main(argv) == 0, capsys.readouterr().err
     saved = json.loads(capsys.readouterr().out)
     assert saved["recipe"]["correction"]["sha256"] == manifest["sha256"]
+
+
+def test_cli_config_relative_paths_and_flag_equivalence(tmp_path, monkeypatch, capsys):
+    from test_spiral_calibration import write_afv
+    from winding_field.cli import main
+
+    r = recipe(tmp_path)
+    afv = [(i, points[::10]) for i, points in chains()]
+    write_afv(tmp_path / "fibres.afv", afv, spacing_um=2.0)
+    (tmp_path / "recipe.json").write_text(json.dumps(r))
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    corr_cfg = {
+        "config": "../recipe.json",
+        "fibres_afv": "../fibres.afv",
+        "fibre_family": "H",
+        "model": "affine",
+        "fibre_step_um": 2.0,
+        "fibre_r_min_um": 8.0,
+        "lags_um": [8.0, 20.0, 40.0],
+        "decision_lag_um": 20.0,
+        "delta": 0.3,
+        "gradient_cap": 0.2,
+        "seed": 0,
+        "max_fibres": 60000,
+        "bootstrap": 200,
+        "output": "../corr_cfg",
+    }
+    (cfg_dir / "correct.json").write_text(json.dumps(corr_cfg))
+    spiral_cfg = {
+        "config": "../recipe.json",
+        "turns": [2, 2],
+        "nth": 128,
+        "slab": 12,
+        "min_area_mm2": 0.0,
+        "correction": "../corr_cfg",
+        "output": "../spiral_cfg",
+    }
+    (cfg_dir / "spiral.json").write_text(json.dumps(spiral_cfg))
+
+    monkeypatch.chdir(elsewhere)
+    assert main(["correct-field", "--cli-config", str(cfg_dir / "correct.json")]) == 0, (
+        capsys.readouterr().err
+    )
+    _ = capsys.readouterr()
+
+    argv_flags = [
+        "correct-field",
+        "--config",
+        str(tmp_path / "recipe.json"),
+        "--fibres-afv",
+        str(tmp_path / "fibres.afv"),
+        "--fibre-family",
+        "H",
+        "--model",
+        "affine",
+        "--fibre-step-um",
+        "2",
+        "--fibre-r-min-um",
+        "8",
+        "--lags-um",
+        "8",
+        "20",
+        "40",
+        "--decision-lag-um",
+        "20",
+        "--delta",
+        "0.3",
+        "--gradient-cap",
+        "0.2",
+        "--seed",
+        "0",
+        "--max-fibres",
+        "60000",
+        "--bootstrap",
+        "200",
+        "--output",
+        str(tmp_path / "corr_flags"),
+    ]
+    assert main(argv_flags) == 0, capsys.readouterr().err
+    _ = capsys.readouterr()
+
+    for name in ("CORRECTION.json", "SATISFACTION.json"):
+        assert (tmp_path / "corr_cfg" / name).read_bytes() == (
+            tmp_path / "corr_flags" / name
+        ).read_bytes()
+    manifest = json.loads((tmp_path / "corr_cfg/CORRECTION.json").read_text())
+
+    assert main(["extract-spiral", "--cli-config", str(cfg_dir / "spiral.json")]) == 0, (
+        capsys.readouterr().err
+    )
+    _ = capsys.readouterr()
+    report = json.loads((tmp_path / "spiral_cfg/SPIRAL.json").read_text())
+    assert report["correction"] == dict(sha256=manifest["sha256"], status="GAIN")
