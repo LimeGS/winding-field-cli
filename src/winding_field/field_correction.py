@@ -357,15 +357,9 @@ def gather(
     return result
 
 
-def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Array]:
-    """Trilinear W, validity and ``|grad W|`` per world unit at world XYZ points.
-
-    ``source`` has ``origin``, ``spacing`` (XYZ), ``shape`` (ZYX) and ``read(lo, hi)`` like
-    ``FieldSource``. A sample needs its eight corner nodes valid, as in
-    ``spiral_crossings._trilinear``. Points are read in blocks of ``SAMPLE_BLOCK`` nodes.
-    The median of ``|grad W| / sheet_step`` over valid samples is the field's sheets per
-    unit length.
-    """
+def _sample_field(
+    source: Any, points: Any, *, with_gradient: bool = False
+) -> tuple[Array, NDArray[np.bool_], Array] | tuple[Array, NDArray[np.bool_], Array, Array]:
     points = _points(points)
     origin, spacing = np.asarray(source.origin, float), np.asarray(source.spacing, float)
     shape = np.asarray(source.shape, np.int64)
@@ -375,9 +369,12 @@ def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Ar
     base = np.zeros(nodes.shape, np.int64)
     base[inside] = np.minimum(np.floor(nodes[inside]).astype(np.int64), shape - 2)
     w, valid, slope = np.zeros(len(points)), np.zeros(len(points), bool), np.zeros(len(points))
+    grad = np.zeros((len(points), 3), dtype=np.float64) if with_gradient else None
     block = base // SAMPLE_BLOCK
     order = np.flatnonzero(inside)
     if len(order) == 0:
+        if with_gradient:
+            return w, valid, slope, grad
         return w, valid, slope
     order = order[np.lexsort(block[order].T[::-1])]
     cuts = np.flatnonzero(np.r_[True, np.any(np.diff(block[order], axis=0) != 0, axis=1), True])
@@ -402,10 +399,36 @@ def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Ar
         d_y = _bilinear(corner[:, 1] - corner[:, 0], fz, fx) / spacing[1]
         d_z = _bilinear(corner[1] - corner[0], fy, fx) / spacing[2]
         slope[rows] = np.sqrt(d_x**2 + d_y**2 + d_z**2)
+        if with_gradient:
+            grad[rows, 0] = d_x
+            grad[rows, 1] = d_y
+            grad[rows, 2] = d_z
         valid[rows] = good
     w[~valid] = 0.0
     slope[~valid] = 0.0
+    if with_gradient:
+        grad[~valid] = 0.0
+        return w, valid, slope, grad
     return w, valid, slope
+
+
+def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Array]:
+    """Trilinear W, validity and ``|grad W|`` per world unit at world XYZ points.
+
+    ``source`` has ``origin``, ``spacing`` (XYZ), ``shape`` (ZYX) and ``read(lo, hi)`` like
+    ``FieldSource``. A sample needs its eight corner nodes valid, as in
+    ``spiral_crossings._trilinear``. Points are read in blocks of ``SAMPLE_BLOCK`` nodes.
+    The median of ``|grad W| / sheet_step`` over valid samples is the field's sheets per
+    unit length.
+    """
+    return _sample_field(source, points, with_gradient=False)
+
+
+def sample_field_gradient(
+    source: Any, points: Any
+) -> tuple[Array, NDArray[np.bool_], Array, Array]:
+    """Like :func:`sample_field`, plus the trilinear gradient ``[dW/dx, dW/dy, dW/dz]``."""
+    return _sample_field(source, points, with_gradient=True)
 
 
 def _bilinear(corner: Any, first: Any, second: Any) -> Any:
