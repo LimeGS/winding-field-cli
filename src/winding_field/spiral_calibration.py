@@ -529,19 +529,30 @@ def ct_line_from_volume(volume, field_voxel_um):
 
 
 def calibrate_spiral(
-    request, output, *, fibres=None, ct=None, settings=None, apply_estimates=False
+    request,
+    output,
+    *,
+    fibres=None,
+    ct=None,
+    orientation=None,
+    settings=None,
+    apply_estimates=False,
 ):
     """Measure umbilicus, estimate ``h`` and ``sheet_step``; write recipe and report.
 
     ``request`` has ``field`` and ``geometry`` (``extract-spiral --config`` format; other
     keys are kept in the recipe). ``fibres`` is ``(afv_path, geometry_path or None,
-    family)``; ``ct`` is ``(ct_line, step_um, identity)``. When ``apply_estimates=True``,
-    usable CT/fibre estimates populate ``sheet_step`` and ``h`` in ``recipe.json`` unless
-    explicitly overridden in ``request``.
+    family)``; ``ct`` is ``(ct_line, step_um, identity)``; ``orientation`` is an optional
+    dict of ``z_direction_is_top_to_bottom``, ``left_handed_coordinates``, and/or
+    ``spiral_outward_sense``. When ``apply_estimates=True``, usable CT/catalog/fibre
+    estimates populate ``sheet_step`` and ``h`` in ``recipe.json`` unless explicitly
+    overridden in ``request``.
     """
+    from .spiral_orientation import handedness_from_sense, radial_w_sign, resolve_orientation
     from .surface_sources import FieldSource
 
     settings = dict(DEFAULTS, **(settings or {}))
+    orient = resolve_orientation(**(orientation or {})) if orientation is not None else None
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with FieldSource(request["field"], request["geometry"]) as source:
@@ -556,6 +567,17 @@ def calibrate_spiral(
             apply_estimates=bool(apply_estimates),
             umbilicus=axis,
         )
+        h_catalog = None
+        if orient is not None:
+            w_sign = radial_w_sign(source, umbilicus)
+            if orient["spiral_outward_sense"] is not None:
+                h_catalog = handedness_from_sense(orient["spiral_outward_sense"], w_sign)
+                if request.get("h") is not None and request["h"] != h_catalog:
+                    raise ValueError(
+                        f"explicit h={request['h']} contradicts catalog orientation "
+                        f"({orient['spiral_outward_sense']}, w_sign={w_sign:+d} -> h={h_catalog})"
+                    )
+            report["orientation"] = dict(orient, radial_w_sign=w_sign, catalog_h=h_catalog)
         h = step_fibres = None
         if fibres is not None:
             path, geometry_path, family = fibres
@@ -597,6 +619,8 @@ def calibrate_spiral(
     given = request.get("h")
     if given is not None:
         chosen_h, h_source = given, "request"
+    elif apply_estimates and h_catalog is not None:
+        chosen_h, h_source = h_catalog, "catalog"
     elif apply_estimates and h is not None:
         chosen_h, h_source = h, "fibres_estimate"
     else:
@@ -604,6 +628,7 @@ def calibrate_spiral(
     report["h"] = dict(
         value=chosen_h,
         source=h_source,
+        catalog_estimate=h_catalog,
         fibres_estimate=h,
         note="estimate: extract a few turns with each sign and check on CT that "
         "consecutive turns are one sheet apart, then pass --handedness",
@@ -617,6 +642,11 @@ def calibrate_spiral(
     recipe["sheet_step"] = chosen
     if chosen_h is not None:
         recipe["h"] = chosen_h
+    if orient is not None and any(v is not None for v in orient.values()):
+        recipe["grid_layout"] = "catalog"
+        for k, v in orient.items():
+            if v is not None:
+                recipe[k] = v
     atomic_json(output / "recipe.json", recipe)
     report["recipe"] = "recipe.json"
     atomic_json(output / "SPIRAL-CALIBRATION.json", report)

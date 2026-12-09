@@ -44,6 +44,15 @@ import zipfile
 
 from .range_surface import _CorrectedSource
 from .spiral_cut import SEAM_HALF_WIDTH_CELLS, centre_xy, cut_width, recover_cuts, seam_mask
+from .spiral_orientation import (
+    METADATA_KEY,
+    GridLayout,
+    handedness_from_sense,
+    orientation_metadata,
+    outward_sense_from_handedness,
+    radial_w_sign,
+    resolve_orientation,
+)
 from .surface_sources import FieldSource, chunk_cache_floor
 from .util import atomic_json, file_sha
 
@@ -137,11 +146,17 @@ def spiral_recipe(request, source, turns):
         "sheet_step",
         "output_voxel_um",
         "output_origin_xyz_um",
+        "turns_per_sheet",
+        "grid_layout",
+        "z_direction_is_top_to_bottom",
+        "left_handed_coordinates",
+        "spiral_outward_sense",
     }
     allowed |= set(DEFAULTS) | set(RANGE_ONLY_KEYS)
     if not isinstance(request, dict) or set(request) - allowed:
         raise ValueError(f"unknown spiral recipe fields: {sorted(set(request) - allowed)}")
-    if type(request.get("h")) is not int or request["h"] not in (-1, 1):
+    h_val = request.get("h")
+    if h_val is not None and (type(h_val) is not int or h_val not in (-1, 1)):
         raise ValueError("explicit handedness h must be -1 or +1")
     cp = np.asarray(request.get("umbilicus"), dtype=float)
     if (
@@ -161,6 +176,43 @@ def spiral_recipe(request, source, turns):
         or turns[0] > turns[1]
     ):
         raise ValueError("turns must be two integers K0 <= K1")
+    turns_per_sheet = _int(request.get("turns_per_sheet", 1), "turns_per_sheet", 1, 256)
+    grid_layout = request.get("grid_layout", "spiral")
+    if grid_layout not in ("spiral", "catalog"):
+        raise ValueError("grid_layout must be 'spiral' or 'catalog'")
+    orient = resolve_orientation(
+        z_direction_is_top_to_bottom=request.get("z_direction_is_top_to_bottom"),
+        left_handed_coordinates=request.get("left_handed_coordinates"),
+        spiral_outward_sense=request.get("spiral_outward_sense"),
+    )
+    need_orient = grid_layout == "catalog" or any(v is not None for v in orient.values())
+    orientation_entry = None
+    if need_orient:
+        w_sign = radial_w_sign(source, cp)
+        if orient["spiral_outward_sense"] is not None:
+            expected_h = handedness_from_sense(orient["spiral_outward_sense"], w_sign)
+            if h_val is None:
+                h_val = expected_h
+            elif h_val != expected_h:
+                raise ValueError(
+                    f"explicit h={h_val} contradicts orientation spiral_outward_sense="
+                    f"{orient['spiral_outward_sense']!r} with radial W sign {w_sign:+d} "
+                    f"(expected h={expected_h:+d})"
+                )
+            outward_sense = orient["spiral_outward_sense"]
+        else:
+            if h_val is None:
+                raise ValueError("explicit handedness h must be -1 or +1")
+            outward_sense = outward_sense_from_handedness(h_val, w_sign)
+        if grid_layout == "catalog":
+            orientation_entry = orientation_metadata(
+                z_direction_is_top_to_bottom=orient["z_direction_is_top_to_bottom"],
+                outward_sense=outward_sense,
+                left_handed_coordinates=orient["left_handed_coordinates"],
+            )
+    elif h_val is None:
+        raise ValueError("explicit handedness h must be -1 or +1")
+
     settings = {k: request.get(k, v) for k, v in DEFAULTS.items()}
     phase = settings["phase"]
     if type(phase) not in (int, float) or not 0 <= phase < 1:
@@ -187,12 +239,15 @@ def spiral_recipe(request, source, turns):
     if "mask" in field:
         field["mask"] = {"sha256": field["mask"]["sha256"]}
     here = Path(__file__)
-    return dict(
+    code_files = ["spiral_grid.py", "spiral_cut.py", "native_mesh.py"]
+    if grid_layout == "catalog" or turns_per_sheet > 1:
+        code_files.append("spiral_orientation.py")
+    recipe = dict(
         version=VERSION,
         field=field,
         geometry=source.identity["geometry"],
         umbilicus=cp.tolist(),
-        h=request["h"],
+        h=h_val,
         sheet_step=step,
         phase=float(phase),
         turns=list(turns),
@@ -209,12 +264,15 @@ def spiral_recipe(request, source, turns):
             python=platform.python_version(),
             numpy=np.__version__,
             scikit_image=version("scikit-image"),
-            code={
-                n: file_sha(here.with_name(n))
-                for n in ("spiral_grid.py", "spiral_cut.py", "native_mesh.py")
-            },
+            code={n: file_sha(here.with_name(n)) for n in code_files},
         ),
     )
+    if turns_per_sheet > 1:
+        recipe["turns_per_sheet"] = turns_per_sheet
+    if orientation_entry is not None:
+        recipe["grid_layout"] = "catalog"
+        recipe["orientation"] = orientation_entry
+    return recipe
 
 
 class SpiralSource:
@@ -321,17 +379,20 @@ def _job_id(job):
     return f"z{job[0]:05d}_k{job[2]:+05d}"
 
 
-def _filter_3d_components(vertices, faces, min_area_mm2, voxel_um):
+def _filter_3d_components(vertices, faces, min_area_mm2, voxel_um, *, return_vertex_map=False):
     """Filter 3D mesh faces by connected-component area; return compacted mesh and stats."""
     if not len(vertices) or not len(faces):
         empty_stats = dict(kept_area_mm2=0.0, dropped_components=0, dropped_area_mm2=0.0)
-        return (
+        out = (
             np.empty((0, 3), np.float64),
             np.empty((0, 3), np.int32),
             np.empty(0, np.float64),
             np.empty(0, np.float64),
             empty_stats,
         )
+        if return_vertex_map:
+            return (*out, np.full(len(vertices), -1, dtype=np.int64))
+        return out
     v = vertices[faces]
     areas = 0.5 * np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1)
     non_deg = (
@@ -344,13 +405,16 @@ def _filter_3d_components(vertices, faces, min_area_mm2, voxel_um):
     areas = areas[non_deg]
     if not len(faces):
         empty_stats = dict(kept_area_mm2=0.0, dropped_components=0, dropped_area_mm2=0.0)
-        return (
+        out = (
             np.empty((0, 3), np.float64),
             np.empty((0, 3), np.int32),
             np.empty(0, np.float64),
             np.empty(0, np.float64),
             empty_stats,
         )
+        if return_vertex_map:
+            return (*out, np.full(len(vertices), -1, dtype=np.int64))
+        return out
     used_v, local_f = np.unique(faces, return_inverse=True)
     local_f = local_f.reshape(-1, 3)
     n = len(used_v)
@@ -378,24 +442,32 @@ def _filter_3d_components(vertices, faces, min_area_mm2, voxel_um):
     )
     keep = kept_components[label[local_f[:, 0]]]
     if not keep.any():
-        return (
+        out = (
             np.empty((0, 3), np.float64),
             np.empty((0, 3), np.int32),
             np.empty(0, np.float64),
             np.empty(0, np.float64),
             stats,
         )
+        if return_vertex_map:
+            return (*out, np.full(len(vertices), -1, dtype=np.int64))
+        return out
     kept_orig_f = faces[keep]
     kept_areas = areas[keep]
     ranks = component_mm2[label[local_f[keep, 0]]]
     comp_used, comp_f = np.unique(kept_orig_f, return_inverse=True)
-    return (
+    out = (
         vertices[comp_used],
         comp_f.reshape(-1, 3).astype(np.int32),
         kept_areas,
         ranks,
         stats,
     )
+    if return_vertex_map:
+        vmap = np.full(len(vertices), -1, dtype=np.int64)
+        vmap[comp_used] = np.arange(len(comp_used), dtype=np.int64)
+        return (*out, vmap)
+    return out
 
 
 def rasterise(vertices, faces, areas, recipe, rows_origin):
@@ -824,15 +896,23 @@ def _weld_turn_slabs(pieces):
     return vertices, faces, key_to_global
 
 
-def _append_bridge_patches(vertices, faces, seam_idx, seam_key, bridge_patches):
+def _append_bridge_patches(
+    vertices, faces, seam_idx, seam_key, bridge_patches, *, return_seam_sides=False
+):
     """Weld 3D seam-cut ribbon triangles onto the native full-scroll turn mesh."""
     if not bridge_patches:
+        if return_seam_sides:
+            return vertices, faces, {}, {}
         return vertices, faces
     key_to_global = {k: int(i) for i, k in zip(seam_idx.tolist(), seam_key.tolist())}
+    minus_keys = {}
+    plus_keys = {}
     next_id = len(vertices)
     vert_chunks = [vertices]
     face_chunks = [faces]
-    for b_verts, b_faces, b_keys in bridge_patches:
+    for patch in bridge_patches:
+        b_verts, b_faces, b_keys = patch[:3]
+        side = int(patch[3]) if len(patch) > 3 else 0
         if not len(b_verts) or not len(b_faces):
             continue
         remap = np.empty(len(b_verts), dtype=np.int64)
@@ -845,6 +925,10 @@ def _append_bridge_patches(vertices, faces, seam_idx, seam_key, bridge_patches):
                 next_id += 1
                 new_verts.append(b_verts[local_i])
             remap[local_i] = gid
+            if side < 0:
+                minus_keys[k] = gid
+            elif side > 0:
+                plus_keys[k] = gid
         if new_verts:
             vert_chunks.append(np.asarray(new_verts, dtype=np.float64))
         mapped_f = remap[b_faces]
@@ -857,6 +941,8 @@ def _append_bridge_patches(vertices, faces, seam_idx, seam_key, bridge_patches):
             face_chunks.append(mapped_f[valid_f].astype(np.int32))
     out_v = np.concatenate(vert_chunks, axis=0).astype(np.float64, copy=False)
     out_f = _deduplicate_faces(np.concatenate(face_chunks, axis=0).astype(np.int32, copy=False))
+    if return_seam_sides:
+        return out_v, out_f, minus_keys, plus_keys
     return out_v, out_f
 
 
@@ -1042,10 +1128,16 @@ def _cut_slab(field, geometry, recipe, output, start, stop, correction=None):
                 )
         for left_patch, right_patch in pair_bridges[i]:
             if len(left_patch[1]):
-                bridges.setdefault(left, []).append(left_patch)
+                bridges.setdefault(left, []).append((*left_patch, -1))
             if len(right_patch[1]):
-                bridges.setdefault(right, []).append(right_patch)
+                bridges.setdefault(right, []).append((*right_patch, 1))
     return updates, bridges
+
+
+def _grid_layout(recipe):
+    if recipe.get("grid_layout") == "catalog":
+        return GridLayout.from_metadata({METADATA_KEY: recipe["orientation"]})
+    return GridLayout.spiral()
 
 
 def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(), slabs=1):
@@ -1074,14 +1166,39 @@ def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(
     valid = np.isfinite(xyz[..., 0])
     qc = turn_qc(xyz, valid, recipe, rows_origin, recovered=recovered if cut_updates else None)
 
+    minus_keys, plus_keys = {}, {}
     if bridge_patches:
-        vertices_3d, faces_3d = _append_bridge_patches(
-            vertices_3d, faces_3d, seam_idx, seam_key, bridge_patches
+        vertices_3d, faces_3d, minus_keys, plus_keys = _append_bridge_patches(
+            vertices_3d,
+            faces_3d,
+            seam_idx,
+            seam_key,
+            bridge_patches,
+            return_seam_sides=True,
         )
-        vertices_3d, faces_3d, _, _, _ = _filter_3d_components(
-            vertices_3d, faces_3d, recipe["min_area_mm2"], recipe["geometry"]["voxel_um"]
+        vertices_3d, faces_3d, _, _, _, vmap = _filter_3d_components(
+            vertices_3d,
+            faces_3d,
+            recipe["min_area_mm2"],
+            recipe["geometry"]["voxel_um"],
+            return_vertex_map=True,
         )
+        minus_keys = {ks: int(vmap[idx]) for ks, idx in minus_keys.items() if vmap[idx] >= 0}
+        plus_keys = {ks: int(vmap[idx]) for ks, idx in plus_keys.items() if vmap[idx] >= 0}
     faces_3d = _orient_outward(vertices_3d, faces_3d, recipe["umbilicus"])
+    if recipe.get("turns_per_sheet", 1) > 1:
+        m_items = sorted(minus_keys.items())
+        p_items = sorted(plus_keys.items())
+        _write_deterministic_npz(
+            output / "work" / "native" / f"seam_{k}.npz",
+            dict(
+                minus_idx=np.array([v for _, v in m_items], dtype=np.int32),
+                minus_key=np.array([ks for ks, _ in m_items]) if m_items else np.empty(0, "U1"),
+                plus_idx=np.array([v for _, v in p_items], dtype=np.int32),
+                plus_key=np.array([ks for ks, _ in p_items]) if p_items else np.empty(0, "U1"),
+            ),
+            compressed=True,
+        )
 
     voxel_um = float(recipe["geometry"]["voxel_um"])
     out_um = float(recipe["output_voxel_um"])
@@ -1089,6 +1206,13 @@ def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(
     scale = voxel_um / out_um
     scaled = (xyz * voxel_um - origin_um) / out_um
     out = np.where(valid[..., None], scaled, -1.0).astype(np.float32)
+
+    orient_meta = dict(recipe["orientation"]) if recipe.get("grid_layout") == "catalog" else None
+    layout = _grid_layout(recipe)
+    out_grid = layout.apply(out)
+    valid_grid = layout.apply(valid)
+    recovered_grid = layout.apply(recovered)
+    interpolated_grid = layout.apply(interpolated)
 
     folder = output / "turns" / f"turn_{k}"
     folder.mkdir(parents=True, exist_ok=True)
@@ -1098,13 +1222,13 @@ def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(
         compressed=True,
     )
     for i, axis in enumerate("xyz"):
-        _write_tiled_tiff(folder / f"{axis}.tif", out[..., i], fill=-1.0)
-    _write_tiled_tiff(folder / "mask.tif", np.where(valid, 255, 0).astype(np.uint8), fill=0)
-    _write_tiled_tiff(folder / "cut_recovered.tif", recovered.astype(np.uint8), fill=0)
-    if interpolated.any():
-        _write_tiled_tiff(folder / "interp_mask.tif", interpolated.astype(np.uint8), fill=0)
-    if valid.any():
-        pts_out = out[valid]
+        _write_tiled_tiff(folder / f"{axis}.tif", out_grid[..., i], fill=-1.0)
+    _write_tiled_tiff(folder / "mask.tif", np.where(valid_grid, 255, 0).astype(np.uint8), fill=0)
+    _write_tiled_tiff(folder / "cut_recovered.tif", recovered_grid.astype(np.uint8), fill=0)
+    if interpolated_grid.any():
+        _write_tiled_tiff(folder / "interp_mask.tif", interpolated_grid.astype(np.uint8), fill=0)
+    if valid_grid.any():
+        pts_out = out_grid[valid_grid]
         bbox = [
             [float(v) for v in pts_out.min(0)],
             [float(v) for v in pts_out.max(0)],
@@ -1117,7 +1241,7 @@ def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(
         format="tifxyz",
         type="seg",
         uuid=f"spiral-turn-{k}",
-        shape_yx=[int(out.shape[0]), int(out.shape[1])],
+        shape_yx=[int(out_grid.shape[0]), int(out_grid.shape[1])],
         dtype="float32",
         bbox=bbox,
         scale=[1 / col_pitch if col_pitch > 0 else 1.0, 1 / row_pitch],
@@ -1143,6 +1267,8 @@ def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(
         qc=qc,
         physical_acceptance=False,
     )
+    if orient_meta is not None:
+        meta[METADATA_KEY] = orient_meta
     atomic_json(folder / "meta.json", meta)
     tracked = (
         "x.tif",
@@ -1170,19 +1296,25 @@ def _pair_gap(output, recipe, k, um):
     a, b = (Path(output) / "turns" / f"turn_{j}" for j in (k, k + 1))
     if not (a.exists() and b.exists()):
         return None
-    ma, mb = (json.loads((p / "meta.json").read_text())["grid"]["rows"] for p in (a, b))
+    meta_a = json.loads((a / "meta.json").read_text())
+    meta_b = json.loads((b / "meta.json").read_text())
+    ma, mb = meta_a["grid"]["rows"], meta_b["grid"]["rows"]
     lo, hi = max(ma[0], mb[0]), min(ma[1], mb[1])
     if lo >= hi:
         return None
     out_um = float(recipe["output_voxel_um"])
     origin_um = np.asarray(recipe.get("output_origin_xyz_um", [0.0, 0.0, 0.0]), float)
 
-    def radius(p, rows):
+    def radius(p, meta_p):
+        rows = meta_p["grid"]["rows"]
+        layout = GridLayout.from_metadata(meta_p)
         sl = slice(lo - rows[0], hi - rows[0])
-        x, y, z = (tifffile.imread(p / f"{n}.tif")[sl].astype(np.float64) for n in "xyz")
+        x, y, z = (
+            layout.apply(tifffile.imread(p / f"{n}.tif"))[sl].astype(np.float64) for n in "xyz"
+        )
         mask_path = p / "mask.tif"
         if mask_path.is_file():
-            ok = tifffile.imread(mask_path)[sl] != 0
+            ok = layout.apply(tifffile.imread(mask_path))[sl] != 0
         else:
             ok = (x >= 0) & (y >= 0) & (z >= 0)
         wx = (x * out_um + origin_um[0]) / um
@@ -1191,8 +1323,8 @@ def _pair_gap(output, recipe, k, um):
         cx, cy = _centre(recipe["umbilicus"], wz)
         return np.hypot(wx - cx, wy - cy), ok
 
-    ra, oa = radius(a, ma)
-    rb, ob = radius(b, mb)
+    ra, oa = radius(a, meta_a)
+    rb, ob = radius(b, meta_b)
     both = oa & ob
     if not both.any():
         return None
@@ -1206,6 +1338,293 @@ def _pair_gap(output, recipe, k, um):
         gap_um_p10_p50_p90=np.percentile(gap, [10, 50, 90]).round(1).tolist(),
         crossing_share=round(float((gap * sign <= 0).mean()), 5),
     )
+
+
+def _weld_sheet_meshes(src_root, seam_dir, turns, umbilicus):
+    """Weld per-turn 3D surface.npz meshes across internal theta=0 cut seams."""
+    turn_verts = {}
+    turn_faces = {}
+    turn_minus = {}
+    turn_plus = {}
+    for t in turns:
+        with np.load(src_root / f"turn_{t}" / "surface.npz") as z:
+            turn_verts[t] = np.asarray(z["vertices_xyz"], np.float64)
+            turn_faces[t] = np.asarray(z["faces"], np.int32)
+        seam_path = seam_dir / f"seam_{t}.npz"
+        if seam_path.is_file():
+            with np.load(seam_path) as sz:
+                turn_minus[t] = dict(zip(sz["minus_key"].tolist(), sz["minus_idx"].tolist()))
+                turn_plus[t] = dict(zip(sz["plus_key"].tolist(), sz["plus_idx"].tolist()))
+        else:
+            turn_minus[t] = {}
+            turn_plus[t] = {}
+
+    global_v = []
+    face_chunks = []
+    coord_updates = []
+    next_id = 0
+    prev_minus = {}
+    for j, t in enumerate(turns):
+        v_t = turn_verts[t]
+        f_t = turn_faces[t]
+        remap = np.full(len(v_t), -1, dtype=np.int64)
+        if j > 0 and prev_minus:
+            for ks, li in turn_plus[t].items():
+                gid = prev_minus.get(ks)
+                if gid is not None and 0 <= li < len(v_t) and remap[li] < 0:
+                    remap[li] = gid
+                    coord_updates.append((gid, v_t[li]))
+        unmatched = remap < 0
+        n_new = int(unmatched.sum())
+        if n_new:
+            remap[unmatched] = np.arange(next_id, next_id + n_new, dtype=np.int64)
+            next_id += n_new
+            global_v.append(v_t[unmatched])
+        if len(f_t):
+            mapped = remap[f_t]
+            ok_f = (
+                (mapped[:, 0] != mapped[:, 1])
+                & (mapped[:, 1] != mapped[:, 2])
+                & (mapped[:, 0] != mapped[:, 2])
+            )
+            if ok_f.any():
+                face_chunks.append(mapped[ok_f].astype(np.int32))
+        prev_minus = {
+            ks: int(remap[li])
+            for ks, li in turn_minus[t].items()
+            if 0 <= li < len(remap) and remap[li] >= 0
+        }
+    if not face_chunks or not global_v:
+        return np.empty((0, 3), np.float64), np.empty((0, 3), np.int32), 0
+    verts_out = np.concatenate(global_v, axis=0).astype(np.float64, copy=False)
+    for gid, v_plus in coord_updates:
+        verts_out[gid] = 0.5 * (verts_out[gid] + v_plus)
+    faces_out = _deduplicate_faces(np.concatenate(face_chunks, axis=0).astype(np.int32, copy=False))
+    faces_out = _orient_outward(verts_out, faces_out, umbilicus).astype(np.int32, copy=False)
+    return verts_out, faces_out, len(coord_updates)
+
+
+def _write_combined_sheets(
+    output, recipe, stitched, rows_origin, *, src_dir="turns", dest_dir="sheets"
+):
+    """Combine contiguous turns into multi-turn sheets across theta=0 seams."""
+    import tifffile
+
+    output = Path(output)
+    src_root = output / src_dir
+    dest_root = output / dest_dir
+    seam_dir = output / "work" / "native"
+    is_spliced = src_dir == "turns_spliced"
+    h = int(recipe["h"])
+    nth = int(recipe["nth"])
+    m = int(recipe["turns_per_sheet"])
+    layout = _grid_layout(recipe)
+    orient_meta = dict(recipe["orientation"]) if recipe.get("grid_layout") == "catalog" else None
+
+    present = sorted(int(s["turn"]) for s in stitched)
+    chain = present if h == 1 else list(reversed(present))
+    runs = []
+    for t in chain:
+        if not runs or t - runs[-1][-1] != h:
+            runs.append([t])
+        else:
+            runs[-1].append(t)
+
+    run_list = list(reversed(runs)) if layout.reverse_columns else runs
+    chunks = []
+    for run_turns in run_list:
+        if layout.reverse_columns:
+            end = len(run_turns)
+            while end > 0:
+                start = max(0, end - m)
+                chunks.append(run_turns[start:end])
+                end = start
+        else:
+            for start in range(0, len(run_turns), m):
+                chunks.append(run_turns[start : start + m])
+
+    voxel_um = float(recipe["geometry"]["voxel_um"])
+    out_um = float(recipe["output_voxel_um"])
+    origin_um = np.asarray(recipe.get("output_origin_xyz_um", [0.0, 0.0, 0.0]), float)
+    scale = voxel_um / out_um
+
+    dest_root.mkdir(parents=True, exist_ok=True)
+    per_sheet = []
+    for idx, chunk in enumerate(chunks):
+        metas = {}
+        turn_arrays = {}
+        for t in chunk:
+            t_dir = src_root / f"turn_{t}"
+            meta_t = json.loads((t_dir / "meta.json").read_text())
+            t_layout = GridLayout.from_metadata(meta_t)
+            xyz_t = np.stack(
+                [
+                    t_layout.apply(tifffile.imread(t_dir / f"{ax}.tif").astype(np.float32))
+                    for ax in "xyz"
+                ],
+                axis=-1,
+            )
+            mask_path = t_dir / "mask.tif"
+            if mask_path.is_file():
+                valid_t = t_layout.apply(tifffile.imread(mask_path)) != 0
+            else:
+                sentinel = float(meta_t.get("invalid_xyz_sentinel", -1.0))
+                valid_t = (xyz_t != sentinel).any(-1) & np.isfinite(xyz_t).all(-1)
+            rec_path = t_dir / "cut_recovered.tif"
+            rec_t = (
+                t_layout.apply(tifffile.imread(rec_path)) != 0
+                if rec_path.is_file()
+                else np.zeros(valid_t.shape, bool)
+            )
+            interp_path = t_dir / "interp_mask.tif"
+            interp_t = (
+                t_layout.apply(tifffile.imread(interp_path)) != 0
+                if interp_path.is_file()
+                else np.zeros(valid_t.shape, bool)
+            )
+            splice_path = t_dir / "splice_mask.tif"
+            splice_t = (
+                t_layout.apply(tifffile.imread(splice_path).astype(np.uint8))
+                if splice_path.is_file()
+                else np.zeros(valid_t.shape, np.uint8)
+            )
+            metas[t] = meta_t
+            turn_arrays[t] = (xyz_t, valid_t, rec_t, interp_t, splice_t)
+
+        r0_all = min(int(metas[t]["grid"]["rows"][0]) for t in chunk)
+        r1_all = max(int(metas[t]["grid"]["rows"][1]) for t in chunk)
+        nrows = r1_all - r0_all
+        ncols = len(chunk) * nth
+        combined_out = np.full((nrows, ncols, 3), -1.0, dtype=np.float32)
+        combined_valid = np.zeros((nrows, ncols), dtype=bool)
+        combined_rec = np.zeros((nrows, ncols), dtype=bool)
+        combined_interp = np.zeros((nrows, ncols), dtype=bool)
+        combined_splice = np.zeros((nrows, ncols), dtype=np.uint8)
+        for j, t in enumerate(chunk):
+            r0_t, r1_t = (int(v) for v in metas[t]["grid"]["rows"])
+            r_sl = slice(r0_t - r0_all, r1_t - r0_all)
+            c_sl = slice(j * nth, (j + 1) * nth)
+            xyz_t, valid_t, rec_t, interp_t, splice_t = turn_arrays[t]
+            combined_out[r_sl, c_sl] = xyz_t
+            combined_valid[r_sl, c_sl] = valid_t
+            combined_rec[r_sl, c_sl] = rec_t
+            combined_interp[r_sl, c_sl] = interp_t
+            combined_splice[r_sl, c_sl] = splice_t
+
+        combined_world = (combined_out.astype(np.float64) * out_um + origin_um) / voxel_um
+        combined_world[~combined_valid] = np.nan
+        qc = turn_qc(
+            combined_world,
+            combined_valid,
+            recipe,
+            rows_origin,
+            recovered=combined_rec if (not is_spliced and combined_rec.any()) else None,
+        )
+
+        any_spliced = is_spliced and any(
+            (metas[t].get("splice") or {}).get("spliced_nodes", 0) > 0 for t in chunk
+        )
+        if any_spliced:
+            from .spiral_sheets import grid_mesh
+
+            verts_out, faces_out, _ = grid_mesh(combined_world)
+            faces_out = _orient_outward(verts_out, faces_out, recipe["umbilicus"]).astype(
+                np.int32, copy=False
+            )
+            welded_vertices = 0
+        else:
+            verts_out, faces_out, welded_vertices = _weld_sheet_meshes(
+                src_root, seam_dir, chunk, recipe["umbilicus"]
+            )
+
+        ordered_turns = list(reversed(chunk)) if layout.reverse_columns else list(chunk)
+        raw_ranges = [[j * nth, (j + 1) * nth] for j in range(len(chunk))]
+        col_ranges = layout.column_ranges(raw_ranges, ncols)
+        name = f"sheet_{idx:03d}_turns_{ordered_turns[0]}_{ordered_turns[-1]}"
+        sheet_dir = dest_root / name
+        sheet_dir.mkdir(parents=True, exist_ok=True)
+        _write_deterministic_npz(
+            sheet_dir / "surface.npz",
+            dict(vertices_xyz=verts_out, faces=faces_out),
+            compressed=True,
+        )
+
+        out_grid = layout.apply(combined_out)
+        valid_grid = layout.apply(combined_valid)
+        rec_grid = layout.apply(combined_rec)
+        interp_grid = layout.apply(combined_interp)
+        splice_grid = layout.apply(combined_splice)
+        for i, axis in enumerate("xyz"):
+            _write_tiled_tiff(sheet_dir / f"{axis}.tif", out_grid[..., i], fill=-1.0)
+        _write_tiled_tiff(
+            sheet_dir / "mask.tif", np.where(valid_grid, 255, 0).astype(np.uint8), fill=0
+        )
+        if is_spliced:
+            _write_tiled_tiff(sheet_dir / "splice_mask.tif", splice_grid, fill=0)
+        else:
+            _write_tiled_tiff(sheet_dir / "cut_recovered.tif", rec_grid.astype(np.uint8), fill=0)
+        if interp_grid.any():
+            _write_tiled_tiff(sheet_dir / "interp_mask.tif", interp_grid.astype(np.uint8), fill=0)
+
+        if valid_grid.any():
+            pts_out = out_grid[valid_grid]
+            bbox = [[float(v) for v in pts_out.min(0)], [float(v) for v in pts_out.max(0)]]
+        else:
+            bbox = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        row_pitch = rows_origin[1] * scale
+        col_pitch = 2 * np.pi * (qc["pre_recovery_radius_um_p50"] or 0) / out_um / nth
+        meta = dict(
+            format="tifxyz",
+            type="seg",
+            uuid=f"spiral-sheet-{idx:03d}" + ("_spliced" if is_spliced else ""),
+            shape_yx=[int(out_grid.shape[0]), int(out_grid.shape[1])],
+            dtype="float32",
+            bbox=bbox,
+            scale=[1 / col_pitch if col_pitch > 0 else 1.0, 1 / row_pitch],
+            scale_convention="[column,row] grid cells per output voxel; columns at the pre-recovery median radius",
+            coordinate_units=f"output voxels of {recipe['output_voxel_um']} um",
+            output_origin_xyz_um=[float(v) for v in origin_um],
+            invalid_xyz_sentinel=-1.0,
+            turn=int(ordered_turns[0]),
+            sheet_index=int(idx),
+            level_s=float(_level(recipe, ordered_turns[0])),
+            h=recipe["h"],
+            sheet_step=recipe["sheet_step"],
+            turns_per_sheet=int(m),
+            component_winding_ids=[int(t) for t in ordered_turns],
+            component_levels_s=[float(_level(recipe, t)) for t in ordered_turns],
+            turn_column_ranges=col_ranges,
+            grid=dict(
+                rows=[int(r0_all), int(r1_all)],
+                rows_description="field Z node index (global), Z = origin_z + row * spacing_z",
+                columns=int(ncols),
+                nth=int(nth),
+                columns_description="concatenated theta turns across theta = 0 seams",
+            ),
+            surface_3d=dict(vertices=int(len(verts_out)), faces=int(len(faces_out))),
+            welded_seam_vertices=int(welded_vertices),
+            qc=qc,
+            physical_acceptance=False,
+        )
+        if orient_meta is not None:
+            meta[METADATA_KEY] = orient_meta
+        atomic_json(sheet_dir / "meta.json", meta)
+        tracked = ["x.tif", "y.tif", "z.tif", "mask.tif", "surface.npz", "meta.json"]
+        tracked.append("splice_mask.tif" if is_spliced else "cut_recovered.tif")
+        per_sheet.append(
+            dict(
+                sheet=int(idx),
+                name=name,
+                turns=[int(t) for t in ordered_turns],
+                turn_column_ranges=col_ranges,
+                rows=[int(r0_all), int(r1_all)],
+                columns=int(ncols),
+                welded_seam_vertices=int(welded_vertices),
+                files={fn: file_sha(sheet_dir / fn) for fn in tracked},
+                qc=qc,
+            )
+        )
+    return per_sheet
 
 
 def _splice_settings(settings):
@@ -1355,7 +1774,6 @@ def extract_spiral(
             _, prepared, stitched, pairs = run_all(pool)
     if not keep_pieces:
         shutil.rmtree(output / "pieces", ignore_errors=True)
-    shutil.rmtree(output / "work", ignore_errors=True)
     spliced_report = None
     if loaded_splice is not None:
         from . import spiral_patches as sp
@@ -1379,6 +1797,28 @@ def extract_spiral(
                 blended_nodes_total=0,
                 turns=[],
             )
+    per_sheet = None
+    if recipe.get("turns_per_sheet", 1) > 1:
+        if stitched:
+            per_sheet = _write_combined_sheets(
+                output, recipe, stitched, rows_origin, src_dir="turns", dest_dir="sheets"
+            )
+            if loaded_splice is not None:
+                spliced_sheets = _write_combined_sheets(
+                    output,
+                    recipe,
+                    stitched,
+                    rows_origin,
+                    src_dir="turns_spliced",
+                    dest_dir="sheets_spliced",
+                )
+                if isinstance(spliced_report, dict):
+                    spliced_report["sheets"] = spliced_sheets
+        else:
+            per_sheet = []
+            if isinstance(spliced_report, dict):
+                spliced_report["sheets"] = []
+    shutil.rmtree(output / "work", ignore_errors=True)
     all_stats = [p["stats"] for p in prepared.values()]
     folds = (
         "nodes",
@@ -1416,6 +1856,15 @@ def extract_spiral(
         if correction is None
         else dict(sha256=correction.sha256, status=getattr(correction, "status", None)),
         **(dict(spliced=spliced_report) if spliced_report is not None else {}),
+        **(
+            dict(
+                turns_per_sheet=recipe["turns_per_sheet"],
+                sheets_written=len(per_sheet or ()),
+                per_sheet=per_sheet or [],
+            )
+            if recipe.get("turns_per_sheet", 1) > 1
+            else {}
+        ),
         physical_acceptance=False,
     )
     atomic_json(output / "SPIRAL.json", result)

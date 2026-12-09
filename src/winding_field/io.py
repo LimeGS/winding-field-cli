@@ -86,6 +86,12 @@ def source_choices(scroll, catalog):
         raise ValueError(f"unknown scroll {scroll}; use its catalog ID, e.g. PHerc0175A")
     choices = []
     for key, volume in sample.get("volumes", {}).items():
+        props = volume.get("properties") or {}
+        orientation = {
+            name: props[name]
+            for name in ("z_direction_is_top_to_bottom", "left_handed_coordinates")
+            if type(props.get(name)) is bool
+        }
         for data in volume.get("data", []):
             if data["type"] not in ("ome-zarr", "zarr"):
                 continue
@@ -96,7 +102,8 @@ def source_choices(scroll, catalog):
                             dict(
                                 scan=key,
                                 source=root["url"].rstrip("/") + "/" + origin["path"].strip("/"),
-                                voxel_um=volume["properties"].get("pixel_size_um"),
+                                voxel_um=props.get("pixel_size_um"),
+                                **orientation,
                             )
                         )
     return choices
