@@ -444,10 +444,10 @@ See [flattening setup and advanced reference](docs/FLATTENING.md) for details.
 | --- | --- |
 | Experimental: choose LSCM/SLIM and patches/whole sheet | `export-sheets --flattening-solver lscm-slim\|lscm\|slim --scope patches\|sheet` — [configuration](docs/FLATTENING.md#experimental-solver--scope-matrix) |
 | Extract and join continuous W ranges | `extract-range`, `join-ranges` — [recipe](docs/RANGES.md) |
-| Measure the umbilicus and estimate handedness and sheet step of a scroll | `calibrate-spiral` — [SPIRAL.md](docs/SPIRAL.md#calibration-calibrate-spiral) |
-| Fit and score a slow drift correction of the field from fibres | `correct-field`, then `--correction` — [SPIRAL.md](docs/SPIRAL.md#drift-correction-correct-field---correction) |
-| Extract whole spiral turns as one tifxyz per turn | `extract-spiral` — [method and limits](docs/SPIRAL.md) |
-| Flatten those turns | `export-sheets --mesh-bundle SPIRAL_DIR` — [SPIRAL.md](docs/SPIRAL.md#flattening-the-turns) |
+| Measure the umbilicus and estimate handedness, sheet step, CT phase and H/V offset | `calibrate-spiral` — [SPIRAL.md](docs/SPIRAL.md#calibration-calibrate-spiral) |
+| Fit and score a slow drift correction from fibres, H/V offsets and verified patches | `correct-field`, then `--correction` — [SPIRAL.md](docs/SPIRAL.md#drift-correction-correct-field---correction) |
+| Extract whole spiral turns or multi-turn sheets (catalog orientation, spliced patches, recto/verso) | `extract-spiral` — [method and limits](docs/SPIRAL.md) |
+| Flatten those turns or combined sheets | `export-sheets --mesh-bundle SPIRAL_DIR` — [SPIRAL.md](docs/SPIRAL.md#flattening-the-turns) |
 | Relative-winding crossings for villa's spiral fit | `export-spiral-crossings` — [format and use](docs/SPIRAL-CROSSINGS.md) |
 | Align neighbouring W levels on one UV grid | `export-uvw` — [reference map and settings](docs/UVW.md) |
 | Prepare, flatten and resume a constant-W sheet | `constant-sheet` — [stages](docs/CONSTANT-SHEET.md) |

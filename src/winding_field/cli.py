@@ -785,7 +785,7 @@ def main(argv=None):
     p = sub.add_parser("extract-range", help="extract a calibrated continuous W range")
     p.add_argument("--config", help="optional immutable field/geometry/umbilicus recipe JSON")
     from .cli_settings import correction_arguments, field_arguments
-    from .export_settings import flattening_arguments, auto_float
+    from .export_settings import flattening_arguments, auto_float, auto_or_float
 
     field_arguments(p)
     group = p.add_argument_group("range overrides", argument_default=argparse.SUPPRESS)
@@ -930,7 +930,11 @@ def main(argv=None):
         type=float,
         help="raw field units per turn of the spiral (default: geometry sheet_step)",
     )
-    group.add_argument("--phase", type=float, help="level offset in [0,1): s = k + phase (0.5)")
+    group.add_argument(
+        "--phase",
+        type=auto_or_float,
+        help="level offset in [0,1): s = k + phase (0.5), or 'auto' from CT (--source/--scroll)",
+    )
     group.add_argument("--nth", type=int, help="theta columns per turn (6400)")
     group.add_argument(
         "--min-area-mm2", type=float, help="drop isosurface components smaller than this (1.0)"
@@ -996,6 +1000,16 @@ def main(argv=None):
         choices=("CW", "ACW"),
         help="outward spiral sense viewed from scroll top (CW or ACW)",
     )
+    group.add_argument(
+        "--surface-side",
+        choices=("mid", "recto", "verso"),
+        help="target physical surface: mid (default), recto (-0.5*hv_offset_sheets), or verso (+0.5*hv_offset_sheets)",
+    )
+    group.add_argument(
+        "--hv-offset-sheets",
+        type=float,
+        help="signed H-to-V sheet offset in sheets for --surface-side recto/verso",
+    )
     p.add_argument(
         "--splice-patches",
         nargs="+",
@@ -1014,6 +1028,9 @@ def main(argv=None):
         metavar=("X", "Y", "Z"),
         help="origin in um added before scaling --splice-patches (default: patch meta or 0 0 0)",
     )
+    p.add_argument("--source", help="CT Zarr path or URL for --phase auto")
+    p.add_argument("--level", type=int, default=0, help="CT pyramid level")
+    p.add_argument("--voxel-um", type=float, help="CT voxel size when the Zarr has no units")
     p.add_argument("--scroll", help="public catalog scroll identifier")
     p.add_argument("--scan", help="public catalog scan identifier")
     p.add_argument("--offline", action="store_true", help="disable network catalog access")
@@ -1054,7 +1071,7 @@ def main(argv=None):
     p.add_argument(
         "--fibre-family",
         default="H",
-        help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
+        help="AFV family to use (H: along the sheet; HV: H and V together; 'all' for every fibre)",
     )
     p.add_argument(
         "--verified-patches",
@@ -1092,8 +1109,15 @@ def main(argv=None):
         ("patch_step_um", float, "verified-patch subsampling spacing (200)"),
         ("patch_erosion_cells", int, "boundary cells eroded from verified patches (2)"),
         ("patch_weight", float, "IRLS prior weight per verified-patch sample (4.0)"),
+        ("hv_pair_radius_um", float, "search radius in um for pairing H and V fibres (200)"),
+        ("min_hv_pairs", int, "minimum H/V pairs for --hv-offset-um auto (12)"),
     ):
         fit.add_argument("--" + name.replace("_", "-"), type=kind, help=text)
+    fit.add_argument(
+        "--hv-offset-um",
+        type=auto_or_float,
+        help="physical H-to-V sheet offset in um, or 'auto' from training fibres",
+    )
     fit.add_argument(
         "--lags-um", nargs="+", type=float, help="arclength lags scored (1000 2000 4000)"
     )
@@ -1103,9 +1127,9 @@ def main(argv=None):
         help="measure the umbilicus; estimate handedness and field units per sheet for extract-spiral",
         description="Measure what extract-spiral needs: the umbilicus from the field (core "
         "centroid per plane, smoothed in Z), the handedness and field units per turn from "
-        "fibres (optional), and field units per sheet from CT pitch along radial rays "
-        "(optional). Writes OUTPUT/recipe.json (an extract-spiral --config) and "
-        "OUTPUT/SPIRAL-CALIBRATION.json. The phase is not measured.",
+        "fibres (optional), and field units per sheet, phase and H/V offset from CT and "
+        "fibres (optional). Writes OUTPUT/recipe.json (an extract-spiral --config) and "
+        "OUTPUT/SPIRAL-CALIBRATION.json.",
     )
     p.add_argument("--config", help="field/geometry JSON (extract-spiral --config format)")
     field_arguments(p)
@@ -1144,7 +1168,7 @@ def main(argv=None):
     p.add_argument(
         "--apply-estimates",
         action="store_true",
-        help="write usable CT/fibre estimates of sheet_step and handedness into recipe.json",
+        help="write usable CT/fibre estimates of sheet_step, handedness, phase and hv_offset_sheets into recipe.json",
     )
     p.add_argument("--fibres-afv", help="AFV fibres: handedness and field units per turn")
     p.add_argument(
@@ -1154,7 +1178,7 @@ def main(argv=None):
     p.add_argument(
         "--fibre-family",
         default="H",
-        help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
+        help="AFV family to use (H: along the sheet; HV: H and V together; 'all' for every fibre)",
     )
     p.add_argument("--source", help="CT Zarr: field units per sheet from the CT sheet pitch")
     p.add_argument("--scroll", help="public catalog scroll identifier for CT and orientation")
@@ -1180,9 +1204,12 @@ def main(argv=None):
         ("ct_window_um", float, "ray window for one pitch and slope (2000)"),
         ("min_pitch_um", float, "smallest sheet pitch searched (60)"),
         ("max_pitch_um", float, "largest sheet pitch searched (400)"),
+        ("hv_pair_radius_um", float, "search radius in um for pairing H and V fibres (200)"),
+        ("min_hv_pairs", int, "minimum H/V fibre pairs for automatic offset (12)"),
     ):
         calibration.add_argument("--" + name.replace("_", "-"), type=kind, help=text)
     p.add_argument("--output", required=True, help="directory for recipe.json and the report")
+    correction_arguments(p)
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
     p.add_argument("--output", required=True)
@@ -1730,6 +1757,8 @@ def main(argv=None):
                 "z_direction_is_top_to_bottom",
                 "left_handed_coordinates",
                 "spiral_outward_sense",
+                "surface_side",
+                "hv_offset_sheets",
             ):
                 if key in vars(args):
                     request[key] = vars(args)[key]
@@ -1797,18 +1826,38 @@ def main(argv=None):
                 voxel_um=args.splice_patches_voxel_um,
                 origin_xyz_um=args.splice_patches_origin_xyz_um,
             )
-            result = extract_spiral(
-                request,
-                args.turns,
-                args.output,
-                workers=args.workers,
-                resume=args.resume,
-                keep_pieces=args.keep_pieces,
-                correction=correction,
-                splice_patches=args.splice_patches,
-                splice_settings=splice_settings or None,
-                splice_frame=splice_frame,
-            )
+            ct = None
+            volume = None
+            if request.get("phase") == "auto":
+                from .spiral_calibration import ct_line_from_volume
+
+                ct_source = args.source or (selected["source"] if selected is not None else None)
+                if not ct_source:
+                    raise ValueError("--phase auto requires --source or --scroll")
+                ct_voxel_um = (
+                    args.voxel_um
+                    if args.voxel_um is not None
+                    else (selected.get("voxel_um") if selected is not None else None)
+                )
+                volume = Volume(ct_source, voxel_um=ct_voxel_um, level=args.level, cache=args.cache)
+                ct = ct_line_from_volume(volume, float(request["geometry"]["voxel_um"]))
+            try:
+                result = extract_spiral(
+                    request,
+                    args.turns,
+                    args.output,
+                    workers=args.workers,
+                    resume=args.resume,
+                    keep_pieces=args.keep_pieces,
+                    correction=correction,
+                    splice_patches=args.splice_patches,
+                    splice_settings=splice_settings or None,
+                    splice_frame=splice_frame,
+                    ct=ct,
+                )
+            finally:
+                if volume is not None:
+                    volume.close()
             # Per-turn details are in SPIRAL.json.
             result = {
                 k: v
@@ -1848,6 +1897,13 @@ def main(argv=None):
             fibres = None
             if args.fibres_afv:
                 fibres = (args.fibres_afv, args.fibres_afv_geometry, args.fibre_family)
+            correction = None
+            if args.correction:
+                from .correction_workflow import load_correction
+
+                correction = load_correction(
+                    args.correction, request, allow_no_gain=args.allow_no_gain
+                )
             selected = None
             if args.scroll:
                 selected = resolve_source(
@@ -1891,6 +1947,7 @@ def main(argv=None):
                     fibres=fibres,
                     ct=ct,
                     orientation=orientation or None,
+                    correction=correction,
                     settings=settings,
                     apply_estimates=args.apply_estimates,
                 )
