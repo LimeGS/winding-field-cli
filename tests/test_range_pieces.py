@@ -585,3 +585,32 @@ def test_a_range_piece_flattens_on_the_default_route_with_flatboi(
     assert xyz[2][valid].min() >= 0 and xyz[2][valid].max() <= 5
     # Three turns unrolled: the map is much longer than it is tall.
     assert max(valid.shape) > 5 * min(valid.shape)
+
+
+def test_export_range_default_pitch_scales_by_voxel_um(tmp_path, monkeypatch, capsys):
+    from winding_field.cli import main
+    from winding_field.range_surface import extract_range
+
+    req = request(tmp_path, 4)
+    req["geometry"]["voxel_um"] = 8.0
+    wrapper = tmp_path / "scaled_range"
+    assert extract_range(req, [-65, -64], wrapper)["status"] == "RANGE_READY"
+    recorder = route(monkeypatch)
+    out = tmp_path / "scaled_export"
+    assert (
+        main(
+            [
+                "export-sheets",
+                "--mesh-bundle",
+                str(wrapper),
+                "--source",
+                "unused",
+                "--output",
+                str(out),
+            ]
+        )
+        == 0
+    ), capsys.readouterr().err
+    sheets = json.loads((out / "SHEETS.json").read_text())
+    assert sheets["pitch_um"] == 8.0
+    assert recorder.calls[0]["args"].render_pitch_um == 8.0

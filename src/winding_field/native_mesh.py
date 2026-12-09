@@ -412,3 +412,161 @@ def extract_mesh(
     atomic_json(output / "MESH.json", result)
     atomic_json(output / "STATUS.json", result)
     return result
+
+
+def import_mesh(
+    descriptor: dict,
+    output: str | Path,
+    metadata: dict,
+    *,
+    resume: bool = False,
+    max_bytes: int = 512 * 1024**2,
+    reserve_bytes: int = 0,
+    face_batch: int = 1_000_000,
+) -> dict:
+    """Vectorized world-XYZ NPZ / triangulated OBJ import into a winding-mesh-v1 bundle.
+
+    Preserves exact 1-based vertex order (``input:0``..``input:N-1``) and face order while
+    building topology with ``_topology`` + batched SQLite inserts instead of per-edge queries.
+    """
+    max_bytes = core._integer(max_bytes, "max_bytes")
+    reserve_bytes = core._integer(reserve_bytes, "reserve_bytes", 0)
+    face_batch = core._integer(face_batch, "face_batch")
+    path = Path(descriptor["path"])
+    signature = core._signature(path)
+    if file_sha(path) != descriptor["sha256"] or core._signature(path) != signature:
+        raise ValueError("mesh source hash/identity differs")
+    if path.suffix.lower() not in (".obj", ".npz"):
+        raise ValueError("mesh source must be triangular OBJ or numeric NPZ")
+    identity = dict(
+        input=descriptor,
+        kind="imported_world_mesh",
+        total_tiles=1,
+        storage_sha256=file_sha(__file__),
+        code_sha256=file_sha(core.__file__),
+        decoder_sha256=file_sha(core.field_store.__file__),
+        numpy=np.__version__,
+    )
+    output = Path(output)
+    core.check_resources(output.parent, reserve_bytes=reserve_bytes)
+    with MeshDB(output, metadata, identity, resume=resume, reserve_bytes=reserve_bytes) as store:
+        if not store.get("next_tile"):
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != descriptor["sha256"]:
+                    raise ValueError("mesh source hash differs")
+                stream.seek(0)
+                if path.suffix.lower() == ".npz":
+                    vertices, faces = core._npz_geometry(stream, max_bytes)
+                else:
+                    verts, tris = [], []
+                    while raw := stream.readline(1024**2 + 1):
+                        if len(raw) > 1024**2:
+                            raise ValueError("OBJ line exceeds byte limit")
+                        words = raw.decode("utf-8").split("#", 1)[0].split()
+                        if not words:
+                            continue
+                        if words[0] == "v":
+                            if len(words) != 4:
+                                raise ValueError("OBJ requires XYZ vertices")
+                            verts.append([float(v) for v in words[1:]])
+                        elif words[0] == "f":
+                            if len(words) != 4:
+                                raise ValueError("OBJ must be triangulated")
+                            raw_ids = [int(v.split("/", 1)[0]) for v in words[1:]]
+                            count = len(verts)
+                            ids = [v - 1 if v > 0 else count + v for v in raw_ids]
+                            if 0 in raw_ids or min(ids) < 0 or max(ids) >= count:
+                                raise ValueError("OBJ face index outside vertices")
+                            tris.append(ids)
+                        elif words[0] not in {"vt", "vn", "o", "g", "s", "usemtl", "mtllib"}:
+                            raise ValueError("unsupported OBJ directive: " + words[0])
+                    vertices = (
+                        np.asarray(verts, np.float64) if verts else np.empty((0, 3), np.float64)
+                    )
+                    faces = np.asarray(tris, np.int64) if tris else np.empty((0, 3), np.int64)
+                if (
+                    vertices.ndim != 2
+                    or vertices.shape[1:] != (3,)
+                    or vertices.dtype.kind not in "iuf"
+                    or not np.isfinite(vertices).all()
+                    or faces.ndim != 2
+                    or faces.shape[1:] != (3,)
+                    or faces.dtype.kind not in "iu"
+                    or (len(faces) and (faces.min() < 0 or faces.max() >= len(vertices)))
+                ):
+                    raise ValueError("invalid numeric mesh arrays")
+                if core._signature(path) != signature:
+                    raise ValueError("mesh source changed during import")
+                vertices = np.asarray(vertices, np.float64)
+                faces = np.asarray(faces, np.int64)
+                with store.db:
+                    store.admit()
+                    for start in range(0, len(vertices), 65536):
+                        part = vertices[start : start + 65536]
+                        store.db.executemany(
+                            "INSERT INTO vertices(id,level,key,x,y,z,local) VALUES (?,?,?,?,?,?,?)",
+                            (
+                                (
+                                    i,
+                                    0,
+                                    f"input:{i - 1}",
+                                    float(v[0]),
+                                    float(v[1]),
+                                    float(v[2]),
+                                    i,
+                                )
+                                for i, v in enumerate(part, start=start + 1)
+                            ),
+                        )
+                        store.admit()
+                    next_face = 1
+                    for start in range(0, len(faces), face_batch):
+                        chunk_f = faces[start : start + face_batch]
+                        triangles = chunk_f + 1
+                        v = vertices[chunk_f]
+                        areas = (
+                            np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1)
+                            / 2
+                        )
+                        valid = (
+                            (triangles[:, 0] != triangles[:, 1])
+                            & (triangles[:, 0] != triangles[:, 2])
+                            & (triangles[:, 1] != triangles[:, 2])
+                            & (areas > 0)
+                        )
+                        triangles = triangles[valid]
+                        areas = areas[valid]
+                        if not np.isfinite(areas).all():
+                            raise ValueError("mesh area exceeds numerical capacity")
+                        if not len(triangles):
+                            continue
+                        face_ids = np.arange(next_face, next_face + len(triangles), dtype=np.int64)
+                        next_face += len(triangles)
+                        parents, edges, groups = _topology(face_ids, triangles, areas)
+                        sorted_ids = np.sort(triangles, axis=1)
+                        store.db.executemany(
+                            "INSERT INTO faces(id,level,a,b,c,parent,area,key) VALUES (?,?,?,?,?,?,?,?)",
+                            (
+                                (
+                                    int(i),
+                                    0,
+                                    int(a),
+                                    int(b),
+                                    int(c),
+                                    int(p),
+                                    float(area),
+                                    f"{key[0]},{key[1]},{key[2]}",
+                                )
+                                for i, (a, b, c), p, area, key in zip(
+                                    face_ids, triangles, parents, areas, sorted_ids
+                                )
+                            ),
+                        )
+                        store._connect(0, edges, groups)
+                        store.admit()
+                    store.checkpoint_tile(0)
+        details = store.finish()
+    result = core._manifest(metadata, identity, details, 1, file_sha(output / "mesh.sqlite"))
+    atomic_json(output / "MESH.json", result)
+    atomic_json(output / "STATUS.json", result)
+    return result

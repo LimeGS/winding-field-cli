@@ -942,6 +942,13 @@ def main(argv=None):
         help="voxel size of the written XYZ in micrometres, e.g. the CT voxel "
         "(default: geometry voxel_um, i.e. world units)",
     )
+    group.add_argument(
+        "--output-origin-xyz-um",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="origin in micrometres subtracted before dividing by --output-voxel-um (0 0 0)",
+    )
     p.add_argument("--turns", nargs=2, type=int, required=True, metavar=("K0", "K1"))
     p.add_argument("--workers", type=int, default=1, help="parallel jobs (processes)")
     p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
@@ -966,9 +973,19 @@ def main(argv=None):
         action="append",
         help="WORLD XYZ in increasing Z; a measured axis is used instead of the field estimate",
     )
-    given.add_argument("--handedness", type=int, choices=(-1, 1), help="kept unless fibres say")
+    given.add_argument(
+        "--handedness",
+        type=int,
+        choices=(-1, 1),
+        help="explicit spiral handedness (-1 or +1) written to recipe.json",
+    )
     given.add_argument(
         "--calibrated-sheet-step", type=float, help="field units per sheet for the recipe"
+    )
+    p.add_argument(
+        "--apply-estimates",
+        action="store_true",
+        help="write usable CT/fibre estimates of sheet_step and handedness into recipe.json",
     )
     p.add_argument("--fibres-afv", help="AFV fibres: handedness and field units per turn")
     p.add_argument(
@@ -1528,6 +1545,7 @@ def main(argv=None):
                 "slab",
                 "turns_per_job",
                 "output_voxel_um",
+                "output_origin_xyz_um",
             ):
                 if key in vars(args):
                     request[key] = vars(args)[key]
@@ -1558,7 +1576,12 @@ def main(argv=None):
                 ct = ct_line_from_volume(volume, float(request["geometry"]["voxel_um"]))
             try:
                 result = calibrate_spiral(
-                    request, args.output, fibres=fibres, ct=ct, settings=settings
+                    request,
+                    args.output,
+                    fibres=fibres,
+                    ct=ct,
+                    settings=settings,
+                    apply_estimates=args.apply_estimates,
                 )
             finally:
                 if ct is not None:

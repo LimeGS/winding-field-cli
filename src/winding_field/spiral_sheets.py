@@ -84,27 +84,60 @@ def read_turn(folder):
     xyz = np.stack(
         [tifffile.imread(folder / f"{axis}.tif").astype(np.float64) for axis in "xyz"], -1
     )
-    empty = (xyz == meta.get("invalid_xyz_sentinel", -1.0)).all(-1) | ~np.isfinite(xyz).all(-1)
+    mask_path = folder / "mask.tif"
+    if mask_path.is_file():
+        empty = (tifffile.imread(mask_path) == 0) | ~np.isfinite(xyz).all(-1)
+    else:
+        sentinel = meta.get("invalid_xyz_sentinel", -1.0)
+        empty = (xyz == sentinel).all(-1) | ~np.isfinite(xyz).all(-1) | (xyz < 0).any(-1)
     xyz[empty] = np.nan
     return xyz, meta
 
 
-def grid_mesh(xyz):
-    """Vertices and outward triangles of every grid cell with four written corners.
+def grid_mesh(xyz, *, max_stretch=5.0):
+    """Vertices and outward triangles of every smooth grid cell with four written corners.
 
     Vertex ``i`` is grid node ``nodes[i]`` (row, column); rows are Z and columns theta,
-    so the triangle (r,c), (r,c+1), (r+1,c) has normal theta x Z: outward from the axis.
+    so every emitted triangle has outward normal (theta x Z). Cells whose edges jump across
+    a multi-branch fold cliff (> ``max_stretch`` times median axis spacing) are skipped,
+    and each kept quad is split along its shorter 3D diagonal.
     """
     valid = np.isfinite(xyz).all(-1)
     cell = valid[:-1, :-1] & valid[:-1, 1:] & valid[1:, :-1] & valid[1:, 1:]
+    if max_stretch is not None and cell.any():
+        e_top = np.linalg.norm(xyz[:-1, 1:] - xyz[:-1, :-1], axis=-1)
+        e_bot = np.linalg.norm(xyz[1:, 1:] - xyz[1:, :-1], axis=-1)
+        e_left = np.linalg.norm(xyz[1:, :-1] - xyz[:-1, :-1], axis=-1)
+        e_right = np.linalg.norm(xyz[1:, 1:] - xyz[:-1, 1:], axis=-1)
+        med_theta = max(float(np.median(np.r_[e_top[cell], e_bot[cell]])), 1e-9)
+        med_z = max(float(np.median(np.r_[e_left[cell], e_right[cell]])), 1e-9)
+        cell = (
+            cell
+            & (e_top <= max_stretch * med_theta)
+            & (e_bot <= max_stretch * med_theta)
+            & (e_left <= max_stretch * med_z)
+            & (e_right <= max_stretch * med_z)
+        )
     rows, cols = np.nonzero(cell)
     width = xyz.shape[1]
+    if not len(rows):
+        return (
+            np.empty((0, 3), np.float64),
+            np.empty((0, 3), np.int64),
+            np.empty((0, 2), np.int64),
+        )
     a = rows * width + cols
     b, c, d = a + 1, a + width, a + width + 1
-    corners = np.concatenate([np.stack([a, b, c], 1), np.stack([b, d, c], 1)]).astype(np.int64)
+    flat = xyz.reshape(-1, 3)
+    diag_bc = np.linalg.norm(flat[b] - flat[c], axis=-1)
+    diag_ad = np.linalg.norm(flat[a] - flat[d], axis=-1)
+    use_bc = diag_bc <= diag_ad
+    tri1 = np.where(use_bc[:, None], np.stack([a, b, c], 1), np.stack([a, b, d], 1))
+    tri2 = np.where(use_bc[:, None], np.stack([b, d, c], 1), np.stack([a, d, c], 1))
+    corners = np.concatenate([tri1, tri2]).astype(np.int64)
     used, faces = np.unique(corners, return_inverse=True)
     nodes = np.column_stack(np.divmod(used, width)).astype(np.int64)
-    return xyz.reshape(-1, 3)[used], faces.reshape(-1, 3), nodes
+    return flat[used], faces.reshape(-1, 3), nodes
 
 
 def _write_npz(path, arrays):
@@ -115,20 +148,36 @@ def _write_npz(path, arrays):
 
 def _turn_piece(root, recipe, k, output, decimate):
     """One turn as a bundle under ``output/turn_<k>``; returns its record."""
+    from .native_mesh import import_mesh
     from .scroll import DecimationRefused, decimate_arrays
-    from .surface_mesh import import_mesh
 
     folder = root / "turns" / f"turn_{k}"
-    xyz, meta = read_turn(folder)
-    # Turn XYZ are output voxels; the bundle is in the field's world units, like the field.
-    scale = recipe["output_voxel_um"] / recipe["geometry"]["voxel_um"]
-    vertices, faces, nodes = grid_mesh(xyz * scale)
+    meta = json.loads((folder / "meta.json").read_text())
+    surface_path = folder / "surface.npz"
+    tracked = ["x.tif", "y.tif", "z.tif", "meta.json"]
+    if (folder / "mask.tif").is_file():
+        tracked.append("mask.tif")
+    if surface_path.is_file():
+        tracked.append("surface.npz")
+        with np.load(surface_path) as data:
+            vertices = np.asarray(data["vertices_xyz"], np.float64)
+            faces = np.asarray(data["faces"], np.int64)
+        mesh_source = "surface_3d"
+    else:
+        xyz, meta = read_turn(folder)
+        out_um = float(recipe["output_voxel_um"])
+        voxel_um = float(recipe["geometry"]["voxel_um"])
+        origin_um = np.asarray(recipe.get("output_origin_xyz_um", [0.0, 0.0, 0.0]), float)
+        world_xyz = (xyz * out_um + origin_um) / voxel_um
+        vertices, faces, _ = grid_mesh(world_xyz)
+        mesh_source = "grid"
     record = dict(
         name=f"turn_{k}",
         turn=k,
         level_s=meta["level_s"],
         grid_rows=meta["grid"]["rows"],
-        turn_files={n: file_sha(folder / n) for n in ("x.tif", "y.tif", "z.tif", "meta.json")},
+        mesh_source=mesh_source,
+        turn_files={n: file_sha(folder / n) for n in tracked},
         grid_vertices=len(vertices),
         grid_faces=len(faces),
     )
@@ -143,17 +192,20 @@ def _turn_piece(root, recipe, k, output, decimate):
             vertices, faces = out_v / recipe["geometry"]["voxel_um"], out_f
             record["decimation"] = dict(factor=decimate, **stats)
         except DecimationRefused as error:
-            # Flatten the turn from its full grid rather than lose it.
+            # Flatten the turn from its full surface rather than lose it.
             record["decimation"] = dict(factor=1, requested_factor=decimate, reason=str(error))
     else:
         record["decimation"] = dict(factor=1)
-    arrays = dict(vertices_xyz=vertices, faces=faces)
-    if record["decimation"]["factor"] == 1:
-        arrays["nodes_row_column"] = nodes  # vertex i is grid node (row, column)
     source = target / "turn.npz"
-    _write_npz(source, arrays)
+    _write_npz(source, dict(vertices_xyz=vertices, faces=faces))
     digest = file_sha(source)
     geometry = {key: recipe["geometry"][key] for key in GEOMETRY_KEYS}
+    geometry["spiral"] = dict(
+        turn=int(k),
+        level_s=float(meta["level_s"]),
+        h=int(recipe["h"]),
+        umbilicus_xyz=[[float(v) for v in p] for p in recipe["umbilicus"]],
+    )
     result = import_mesh(
         {"path": str(source), "sha256": digest},
         target / "mesh",
@@ -234,85 +286,139 @@ def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
         return result
 
 
-def fill_small_holes(xyz, max_nodes):
-    """Fill empty regions of at most ``max_nodes`` nodes enclosed by written nodes.
+def fill_small_holes(xyz, max_nodes, *, max_jump_ratio=4.0):
+    """Fill empty regions of at most ``max_nodes`` nodes enclosed by smooth written nodes.
 
-    A hole is a 4-connected set of empty nodes that does not touch the grid border. Its
-    nodes get the harmonic (Laplace) interpolation of the written nodes around it, solved
-    exactly. Returns the filled XYZ and the boolean mask of filled nodes.
+    A hole is a 4-connected set of empty nodes that does not touch the grid border and
+    whose 4-neighbour rim does not jump across a multi-sheet 3D cliff. Each accepted hole
+    is solved locally in its bounding box by exact harmonic (Laplace) interpolation.
+    Returns the filled XYZ and the boolean mask of filled nodes.
     """
     from scipy import ndimage
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import spsolve
 
     xyz = np.array(xyz, np.float64)
-    empty = ~np.isfinite(xyz).all(-1)
+    valid = np.isfinite(xyz).all(-1)
+    empty = ~valid
     labels, count = ndimage.label(empty)
-    if not count:
+    if not count or max_nodes <= 0:
         return xyz, np.zeros(empty.shape, bool)
     sizes = np.bincount(labels.ravel())
     border = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
     small = (sizes <= max_nodes) & (np.arange(len(sizes)) > 0)
     small[border] = False
-    filled = small[labels]
-    if not filled.any():
-        return xyz, filled
-    rows, cols = np.nonzero(filled)
-    index = -np.ones(empty.shape, np.int64)
-    index[rows, cols] = np.arange(len(rows))
-    i, j, value = [], [], []
-    rhs = np.zeros((len(rows), 3))
-    degree = np.zeros(len(rows))
-    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        r, c = rows + dr, cols + dc
-        inside = (r >= 0) & (r < empty.shape[0]) & (c >= 0) & (c < empty.shape[1])
-        n = np.flatnonzero(inside)
-        r, c = r[inside], c[inside]
-        degree[n] += 1
-        other = index[r, c]
-        unknown = other >= 0
-        i.append(n[unknown])
-        j.append(other[unknown])
-        value.append(-np.ones(int(unknown.sum())))
-        rhs[n[~unknown]] += xyz[r[~unknown], c[~unknown]]
-    i.append(np.arange(len(rows)))
-    j.append(np.arange(len(rows)))
-    value.append(degree)
-    matrix = coo_matrix(
-        (np.concatenate(value), (np.concatenate(i), np.concatenate(j))),
-        shape=(len(rows), len(rows)),
-    ).tocsc()
-    solved = spsolve(matrix, rhs)
-    xyz[rows, cols] = np.asarray(solved).reshape(-1, 3)
+    candidate_ids = np.flatnonzero(small)
+    if not len(candidate_ids):
+        return xyz, np.zeros(empty.shape, bool)
+
+    step_r = step_c = None
+    if max_jump_ratio is not None:
+        ok_r = valid[1:, :] & valid[:-1, :]
+        ok_c = valid[:, 1:] & valid[:, :-1]
+        if ok_r.any() and ok_c.any():
+            step_r = float(np.median(np.linalg.norm(xyz[1:] - xyz[:-1], axis=-1)[ok_r]))
+            step_c = float(np.median(np.linalg.norm(xyz[:, 1:] - xyz[:, :-1], axis=-1)[ok_c]))
+
+    slices = ndimage.find_objects(labels)
+    filled = np.zeros(empty.shape, bool)
+    h_grid, w_grid = empty.shape
+    for lbl in candidate_ids.tolist():
+        sl_r, sl_c = slices[lbl - 1]
+        r0, r1 = max(0, sl_r.start - 1), min(h_grid, sl_r.stop + 1)
+        c0, c1 = max(0, sl_c.start - 1), min(w_grid, sl_c.stop + 1)
+        sub_lbl = labels[r0:r1, c0:c1] == lbl
+        sub_xyz = xyz[r0:r1, c0:c1]
+        rows, cols = np.nonzero(sub_lbl)
+        if step_r is not None and step_c is not None:
+            rim_pts = []
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = rows + dr, cols + dc
+                on_rim = ~sub_lbl[nr, nc]
+                if on_rim.any():
+                    rim_pts.append(sub_xyz[nr[on_rim], nc[on_rim]])
+            if rim_pts:
+                pts = np.concatenate(rim_pts, axis=0)
+                span = float(np.linalg.norm(pts.max(0) - pts.min(0)))
+                h_hole = sl_r.stop - sl_r.start
+                w_hole = sl_c.stop - sl_c.start
+                expected = (h_hole + 1) * max(step_r, 1e-9) + (w_hole + 1) * max(step_c, 1e-9)
+                if span > max_jump_ratio * expected:
+                    continue
+        n_unk = len(rows)
+        if n_unk == 1:
+            r, c = int(rows[0]), int(cols[0])
+            xyz[r0 + r, c0 + c] = 0.25 * (
+                sub_xyz[r - 1, c] + sub_xyz[r + 1, c] + sub_xyz[r, c - 1] + sub_xyz[r, c + 1]
+            )
+            filled[r0 + r, c0 + c] = True
+            continue
+        index = -np.ones(sub_lbl.shape, np.int64)
+        index[rows, cols] = np.arange(n_unk)
+        ii, jj, vv = [], [], []
+        rhs = np.zeros((n_unk, 3))
+        degree = np.zeros(n_unk)
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = rows + dr, cols + dc
+            degree += 1.0
+            other = index[nr, nc]
+            unknown = other >= 0
+            if unknown.any():
+                ii.append(np.flatnonzero(unknown))
+                jj.append(other[unknown])
+                vv.append(-np.ones(int(unknown.sum())))
+            known = ~unknown
+            if known.any():
+                rhs[known] += sub_xyz[nr[known], nc[known]]
+        ii.append(np.arange(n_unk))
+        jj.append(np.arange(n_unk))
+        vv.append(degree)
+        matrix = coo_matrix(
+            (np.concatenate(vv), (np.concatenate(ii), np.concatenate(jj))),
+            shape=(n_unk, n_unk),
+        ).tocsc()
+        solved = np.asarray(spsolve(matrix, rhs)).reshape(-1, 3)
+        xyz[r0 + rows, c0 + cols] = solved
+        filled[r0 + rows, c0 + cols] = True
     return xyz, filled
 
 
 def fill_tifxyz_holes(folder, output, max_nodes):
-    """Copy of a tifxyz with holes of at most ``max_nodes`` nodes filled.
+    """Copy of a tifxyz with holes of at most ``max_nodes`` nodes filled (256x256 tiled).
 
     The source is left as it is; ``output`` gets x/y/z.tif, its meta.json (with a
-    ``holes_filled`` record) and ``filled_mask.tif`` (1 where a node was filled).
+    ``holes_filled`` record), ``filled_mask.tif`` (1 where a node was filled) and updated
+    ``mask.tif`` when the source had one.
     """
     import shutil
 
     import tifffile
 
+    from .spiral_grid import _write_tiled_tiff
+
     folder, output = Path(folder), Path(output)
     meta = _json(folder / "meta.json")
-    sentinel = meta.get("invalid_xyz_sentinel", -1.0)
+    sentinel = float(meta.get("invalid_xyz_sentinel", -1.0))
     xyz = np.stack(
         [tifffile.imread(folder / f"{axis}.tif").astype(np.float64) for axis in "xyz"], -1
     )
-    empty = (xyz == sentinel).all(-1) | ~np.isfinite(xyz).all(-1) | (xyz < 0).any(-1)
+    has_mask = (folder / "mask.tif").is_file()
+    if has_mask:
+        empty = (tifffile.imread(folder / "mask.tif") == 0) | ~np.isfinite(xyz).all(-1)
+    else:
+        empty = (xyz == sentinel).all(-1) | ~np.isfinite(xyz).all(-1) | (xyz < 0).any(-1)
     xyz[empty] = np.nan
     filled_xyz, filled = fill_small_holes(xyz, max_nodes)
     if output.exists():
         shutil.rmtree(output)
     output.mkdir(parents=True)
-    out = np.where(np.isfinite(filled_xyz), filled_xyz, sentinel).astype(np.float32)
+    now_valid = np.isfinite(filled_xyz).all(-1)
+    out = np.where(now_valid[..., None], filled_xyz, sentinel).astype(np.float32)
     for i, axis in enumerate("xyz"):
-        tifffile.imwrite(output / f"{axis}.tif", out[..., i], compression="zlib")
-    tifffile.imwrite(output / "filled_mask.tif", filled.astype(np.uint8), compression="zlib")
+        _write_tiled_tiff(output / f"{axis}.tif", out[..., i], fill=sentinel)
+    _write_tiled_tiff(output / "filled_mask.tif", filled.astype(np.uint8), fill=0)
+    if has_mask:
+        _write_tiled_tiff(output / "mask.tif", np.where(now_valid, 255, 0).astype(np.uint8), fill=0)
     record = dict(
         source={
             n: file_sha(folder / n) for n in ("x.tif", "y.tif", "z.tif") if (folder / n).is_file()
@@ -321,7 +427,11 @@ def fill_tifxyz_holes(folder, output, max_nodes):
         filled_nodes=int(filled.sum()),
         empty_nodes_before=int(empty.sum()),
     )
-    atomic_json(output / "meta.json", dict(meta, holes_filled=record))
+    out_meta = dict(meta, holes_filled=record)
+    if "bbox" in out_meta and now_valid.any():
+        pts = out[now_valid]
+        out_meta["bbox"] = [[float(v) for v in pts.min(0)], [float(v) for v in pts.max(0)]]
+    atomic_json(output / "meta.json", out_meta)
     return record
 
 

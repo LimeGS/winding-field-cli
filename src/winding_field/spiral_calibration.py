@@ -1,18 +1,21 @@
 """``calibrate-spiral``: measure what ``extract-spiral`` needs from a field, fibres and CT.
 
 ``extract-spiral`` takes the umbilicus, the handedness ``h``, the field units per turn
-``sheet_step`` and the level ``phase`` as given. This module measures the first three
-and writes them as an ``extract-spiral --config`` recipe, with every estimate and its
-spread in ``SPIRAL-CALIBRATION.json``. Nothing in it depends on a particular scroll.
+``sheet_step`` and the level ``phase`` as given. This module measures the umbilicus from
+the field and estimates ``h`` (from fibres) and ``sheet_step`` (from CT and fibres),
+writing ``recipe.json`` (an ``extract-spiral --config``) and ``SPIRAL-CALIBRATION.json``.
+By default only the umbilicus and explicitly supplied ``h`` / ``sheet_step`` enter
+``recipe.json`` (pass ``--apply-estimates`` / ``apply_estimates=True`` to promote usable
+estimates directly into ``recipe.json``). Nothing in it depends on a particular scroll.
 
 Umbilicus (field only). In each horizontal plane, one every ``slab_um``, the nodes within
 ``inner_w`` of the extreme W of the plane are the core of the scroll; their centroid is a
-point of the axis. Only a core enclosed by the plane counts: a low or high W region that
-touches the edge of the field box (unconstrained nodes in a corner) is not the scroll's
-core. Which extreme is the core (low or high W) is decided once for the whole
-field: the one whose nodes are more compact in most planes. The centroids are smoothed
-along Z with a Gaussian of ``smooth_um`` (FWHM) and written as the polyline. The report
-gives how far the centroids sit from it and from a straight line.
+point of the axis. Only a core enclosed by valid scroll tissue counts: a low or high W
+region that touches the edge of the field box or the exterior masked void outside the
+scroll is not the scroll's core. Which extreme is the core (low or high W) is decided once
+for the whole field: the one whose nodes are more compact in most planes. The centroids
+are smoothed along Z with a Gaussian of ``smooth_um`` (FWHM) and written as the polyline.
+The report gives how far the centroids sit from it and from a straight line.
 
 Handedness and W per turn (fibres, optional). A fibre lies in one sheet, and along a sheet
 of the spiral W changes by ``h * sheet_step`` per turn about the axis. Fibre chains are
@@ -24,17 +27,14 @@ weighted share of chains that agree, and a bootstrap interval of the median.
 Field units per sheet (CT, optional). Along radial CT rays the sheets repeat with the CT
 pitch; with the slope of W along the same ray, ``|dW/dr| * pitch`` is the field change
 per sheet, which is ``sheet_step`` for a spiral with one sheet per turn. The pitch of
-each window of a ray is the first autocorrelation peak of its detrended CT profile
+each window of a ray is the fundamental autocorrelation period of its detrended CT profile
 between ``min_pitch_um`` and ``max_pitch_um``.
 
-Neither estimate goes into the recipe, which keeps the request's or the geometry's
-``sheet_step``. On PHerc 175A (one sheet = 1.0 field units) the CT gave 0.70-0.93
-depending on which autocorrelation peak counts as a sheet (a sheet can show several
-bright layers), and on 483A fibres gave 2.3 units per turn where a sheet is ~0.75. Both
-are reported as candidates: extract a few turns with each and check on CT that
-consecutive turns are one sheet apart. The phase is not measured either: no CT test
-without ink told phases apart; extract a few turns at several ``--phase`` and choose
-with ink.
+Unless ``apply_estimates=True`` is requested, ``recipe.json`` keeps the request's or the
+geometry's ``sheet_step`` and writes ``h`` only from ``--handedness``; both estimates are
+reported as candidates in ``SPIRAL-CALIBRATION.json`` so consecutive turns can be checked
+on CT. The phase is not measured either: extract a few turns at several ``--phase`` values
+and choose with ink.
 
 Units: positions are field world units (``geometry.voxel_um`` micrometres each); lengths
 given in ``*_um`` are micrometres.
@@ -67,8 +67,8 @@ DEFAULTS = dict(
     min_pitch_um=60.0,
     max_pitch_um=400.0,
 )
-DISAGREEMENT = 0.25
 MIN_PROMINENCE = 0.1
+FUNDAMENTAL_CORR_SHARE = 0.75
 MIN_H_SUPPORT = 0.6
 FLAT_SLOPE_FRACTION = 0.25
 MAX_EMPTY_CT_SHARE = 0.05
@@ -94,20 +94,29 @@ def _basins(values, ok, inner_w, sign):
     """Candidate cores of one plane on one side (sign +1: low W, -1: high W), deepest first.
 
     A candidate is the region within ``inner_w`` of the extreme W of one enclosed basin:
-    regions that touch the edge of the field box are left out, so unconstrained low or
-    high W in a corner or along an edge (PHerc 175A) cannot be a core. Basins are the
-    enclosed components of the lowest 20 % of W (10, 5, 2, 1 % when none is enclosed).
-    A plane can hold more than one (175A: a second basin 10 mm from the axis in the
-    lowest planes); the caller chooses with the other planes.
+    regions that touch the edge of the field box or the exterior invalid padding connected
+    to the box border are left out, while an interior central cavity remains allowed.
     """
     from scipy import ndimage
 
     v = np.where(ok, sign * values, np.inf)
     eight = np.ones((3, 3), bool)
+    inv_labels, inv_count = ndimage.label(~ok, structure=eight)
+    exterior_touch = np.zeros(ok.shape, bool)
+    exterior_touch[0, :] = exterior_touch[-1, :] = True
+    exterior_touch[:, 0] = exterior_touch[:, -1] = True
+    if inv_count:
+        outside_ids = np.unique(
+            np.r_[inv_labels[0], inv_labels[-1], inv_labels[:, 0], inv_labels[:, -1]]
+        )
+        outside_ids = outside_ids[outside_ids > 0]
+        if len(outside_ids):
+            outside_void = np.isin(inv_labels, outside_ids)
+            exterior_touch |= ndimage.binary_dilation(outside_void, structure=eight)
 
     def enclosed(mask):
         labels, count = ndimage.label(mask, structure=eight)
-        edge = np.unique(np.r_[labels[0], labels[-1], labels[:, 0], labels[:, -1]])
+        edge = np.unique(labels[exterior_touch])
         keep = np.ones(count + 1, bool)
         keep[edge] = False
         keep[0] = False
@@ -131,7 +140,7 @@ def _basins(values, ok, inner_w, sign):
             continue
         grown, open_ = enclosed(ok & (v <= v[seed] + inner_w))
         if not open_[grown[seed]]:
-            continue  # this core reaches the edge of the box
+            continue  # this core reaches the box edge or exterior scroll boundary
         mask = grown == grown[seed]
         taken |= mask
         candidates.append(mask)
@@ -221,6 +230,12 @@ def umbilicus_from_field(source, settings):
     residual = np.linalg.norm(centres - smooth, axis=1) * um
     design = np.column_stack([np.ones_like(z_world), z_world])
     line = design @ np.linalg.lstsq(design, smooth, rcond=None)[0]
+    ii, jj = np.triu_indices(len(z_world), k=1)
+    dz_pairs = z_world[jj] - z_world[ii]
+    ts_slope = [
+        round(float(np.median((centres[jj, axis] - centres[ii, axis]) / dz_pairs)), 6)
+        for axis in (0, 1)
+    ]
     measured = [round(float(z_world[0] * um), 1), round(float(z_world[-1] * um), 1)]
     field_z = [round(float(z_lo * um), 1), round(float(z_hi * um), 1)]
     unmeasured = (measured[0] - field_z[0]) + (field_z[1] - measured[1])
@@ -243,6 +258,7 @@ def umbilicus_from_field(source, settings):
         field_z_um=field_z,
         plane_every_nodes=every,
         core_nodes_p50=int(np.median(counts)),
+        theil_sen_slope_xy=ts_slope,
         centroid_to_polyline_um=dict(
             p50=_pct(residual, 50)[0], max=round(float(residual.max()), 1)
         ),
@@ -328,7 +344,7 @@ def turns_from_fibres(source, chains, umbilicus, settings):
         span = float(turns.max() - turns.min())
         if span < settings["min_turn"]:
             continue
-        w = samples.s[a:b] + turns  # gather's S = W - theta_unwrapped / 2pi (h=1, step=1)
+        w = samples.s[a:b] + turns  # reuse gather's single trilinear field sample
         slope = float(np.polyfit(turns, w, 1)[0])
         c = int(samples.chain[a])
         chain_slope[c] = chain_slope.get(c, 0.0) + slope * span
@@ -373,7 +389,7 @@ def turns_from_fibres(source, chains, umbilicus, settings):
 
 
 def _pitch(profile, step_um, settings):
-    """First autocorrelation peak of a detrended profile within the pitch bounds, or None."""
+    """Fundamental autocorrelation period of a detrended profile within pitch bounds, or None."""
     n = len(profile)
     width = max(3, int(round(settings["max_pitch_um"] / step_um)))
     kernel = np.ones(width) / width
@@ -390,14 +406,19 @@ def _pitch(profile, step_um, settings):
     corr = full / full[0]
     lags = np.arange(lo, hi)
     peaks = lags[(corr[lags] > corr[lags - 1]) & (corr[lags] >= corr[lags + 1])]
-    # Prominence over the lowest correlation before the peak, not an absolute level: on
-    # PHerc 175A/483A the first sheet peak often sits at corr <= 0.1 (or below zero after
-    # the detrend), and an absolute threshold jumped to the 2nd or 3rd peak.
+    # Prominence over the lowest correlation before the peak, then earliest peak within
+    # FUNDAMENTAL_CORR_SHARE of the strongest positive peak so double-wall intra-sheet
+    # sub-peaks (low correlation) are skipped while 2nd harmonics do not beat fundamentals.
     prominence = np.array([corr[k] - corr[1:k].min() for k in peaks]) if len(peaks) else []
     peaks = peaks[np.asarray(prominence) >= MIN_PROMINENCE]
     if not len(peaks):
         return None
-    k = int(peaks[0])
+    best_c = float(corr[peaks].max())
+    if best_c > 0:
+        strong = peaks[corr[peaks] >= FUNDAMENTAL_CORR_SHARE * best_c]
+        k = int(strong[0]) if len(strong) else int(peaks[0])
+    else:
+        k = int(peaks[0])
     a, b, c = corr[k - 1], corr[k], corr[k + 1]
     shift = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) else 0.0
     return (k + shift) * step_um
@@ -453,6 +474,8 @@ def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
     steep = slopes >= FLAT_SLOPE_FRACTION * np.median(slopes)
     report["flat_windows_dropped"] = int((~steep).sum())
     slopes, radii, pitches = slopes[steep], radii[steep], pitches[steep]
+    if not len(slopes):
+        return None, dict(report, reason="all ray windows were near-flat")
     values = slopes * pitches
     edges = np.percentile(radii, [0, 25, 50, 75, 100])
     bins = [
@@ -505,13 +528,16 @@ def ct_line_from_volume(volume, field_voxel_um):
 # --- command -----------------------------------------------------------------------------
 
 
-def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
-    """Measure umbilicus, ``h`` and ``sheet_step``; write the recipe and the report.
+def calibrate_spiral(
+    request, output, *, fibres=None, ct=None, settings=None, apply_estimates=False
+):
+    """Measure umbilicus, estimate ``h`` and ``sheet_step``; write recipe and report.
 
     ``request`` has ``field`` and ``geometry`` (``extract-spiral --config`` format; other
     keys are kept in the recipe). ``fibres`` is ``(afv_path, geometry_path or None,
-    family)``; ``ct`` is ``(ct_line, step_um, identity)``. Writes ``output/recipe.json``
-    and ``output/SPIRAL-CALIBRATION.json``.
+    family)``; ``ct`` is ``(ct_line, step_um, identity)``. When ``apply_estimates=True``,
+    usable CT/fibre estimates populate ``sheet_step`` and ``h`` in ``recipe.json`` unless
+    explicitly overridden in ``request``.
     """
     from .surface_sources import FieldSource
 
@@ -520,13 +546,16 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
     output.mkdir(parents=True, exist_ok=True)
     with FieldSource(request["field"], request["geometry"]) as source:
         if request.get("umbilicus"):
-            # A measured axis (--umbilicus-point or the config) wins over the field estimate,
-            # which can be 5-10 mm off where the innermost turns are missing.
             umbilicus = np.asarray(request["umbilicus"], float)
             axis = dict(method="given", points=len(umbilicus))
         else:
             umbilicus, axis = umbilicus_from_field(source, settings)
-        report = dict(schema=SCHEMA, settings=settings, umbilicus=axis)
+        report = dict(
+            schema=SCHEMA,
+            settings=settings,
+            apply_estimates=bool(apply_estimates),
+            umbilicus=axis,
+        )
         h = step_fibres = None
         if fibres is not None:
             path, geometry_path, family = fibres
@@ -542,42 +571,52 @@ def calibrate_spiral(request, output, *, fibres=None, ct=None, settings=None):
             )
             report["ct"]["source"] = identity
         geometry_step = float(source.sheet_step)
-    # Neither estimate is calibration: on PHerc 175A (reference 1.0 field units per sheet)
-    # the CT gave 0.70-0.93 depending on which autocorrelation peak counts as a sheet, and on
-    # 483A fibres gave 2.3 units per turn where one sheet is ~0.75. The recipe keeps the
-    # geometry's sheet_step unless --sheet-step is given; the estimates are reported.
-    chosen = float(request.get("sheet_step", geometry_step))
+    if "sheet_step" in request:
+        chosen = float(request["sheet_step"])
+        step_source = "request"
+    elif apply_estimates and step_ct is not None:
+        chosen = float(step_ct)
+        step_source = "ct_estimate"
+    elif apply_estimates and step_fibres is not None:
+        chosen = float(step_fibres)
+        step_source = "fibres_estimate"
+    else:
+        chosen = geometry_step
+        step_source = "geometry"
     report["sheet_step"] = dict(
         chosen=round(chosen, 4),
-        source="request" if "sheet_step" in request else "geometry",
+        source=step_source,
         ct_estimate=None if step_ct is None else round(step_ct, 4),
         ct_estimate_p25_p75=None
         if step_ct is None
         else [report["ct"]["w_per_sheet_p25_p50_p75"][i] for i in (0, 2)],
         fibres_estimate=None if step_fibres is None else round(step_fibres, 4),
-        note="estimates only: extract a few turns with each candidate and check on CT that "
+        note="estimates: extract a few turns with each candidate and check on CT that "
         "consecutive turns are one sheet apart, then pass --calibrated-sheet-step",
     )
-    # Fibres are not calibration either: on 175A with the measured axis they gave -0.52
-    # units per turn (CI -0.71 to -0.18) where the turns are +1.0 apart. The recipe takes
-    # h only from --handedness; the fibre estimate is reported.
     given = request.get("h")
+    if given is not None:
+        chosen_h, h_source = given, "request"
+    elif apply_estimates and h is not None:
+        chosen_h, h_source = h, "fibres_estimate"
+    else:
+        chosen_h, h_source = None, None
     report["h"] = dict(
-        value=given,
-        source="request" if given is not None else None,
+        value=chosen_h,
+        source=h_source,
         fibres_estimate=h,
-        note="estimate only: extract a few turns with each sign and check on CT that "
+        note="estimate: extract a few turns with each sign and check on CT that "
         "consecutive turns are one sheet apart, then pass --handedness",
     )
     report["phase"] = dict(
         value=None,
         note="not measured: extract a few turns at several --phase values and choose with ink",
     )
-    recipe = {k: v for k, v in request.items() if k not in ("umbilicus", "h")}
+    recipe = {k: v for k, v in request.items() if k not in ("umbilicus", "h", "sheet_step")}
     recipe["umbilicus"] = [[round(float(v), 4) for v in p] for p in umbilicus]
-    recipe.setdefault("sheet_step", chosen)
-    if given is not None:
-        recipe["h"] = given
+    recipe["sheet_step"] = chosen
+    if chosen_h is not None:
+        recipe["h"] = chosen_h
     atomic_json(output / "recipe.json", recipe)
     report["recipe"] = "recipe.json"
     atomic_json(output / "SPIRAL-CALIBRATION.json", report)
