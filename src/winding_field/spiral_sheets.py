@@ -39,25 +39,34 @@ def _json(path):
         return {}
 
 
-def spiral_root(path):
-    """``(root, turns)`` for an ``extract-spiral`` output or one of its turn folders, else None.
-
-    ``turns`` is None for the whole output and ``[k]`` for a single turn folder
-    (``<root>/turns/turn_<k>``), so one turn can be exported on its own.
-    """
+def _spiral_source(path):
+    """``(root, variant, turns)`` for a spiral output, variant directory, or turn folder."""
     path = Path(path)
     if (path / "SPIRAL_RECIPE.json").is_file():
-        return path, None
+        return path, "turns", None
+    if path.name in ("turns", "turns_spliced") and (path.parent / "SPIRAL_RECIPE.json").is_file():
+        return path.parent, path.name, None
     meta = _json(path / "meta.json")
     root = path.parent.parent
     if (
-        path.parent.name == "turns"
+        path.parent.name in ("turns", "turns_spliced")
         and (root / "SPIRAL_RECIPE.json").is_file()
         and isinstance(meta.get("turn"), int)
         and path.name == f"turn_{meta['turn']}"
     ):
-        return root, [meta["turn"]]
+        return root, path.parent.name, [meta["turn"]]
     return None
+
+
+def spiral_root(path):
+    """``(root, turns)`` for an ``extract-spiral`` output or one of its turn folders, else None.
+
+    ``turns`` is None for the whole output (or ``turns``/``turns_spliced`` subdirectory)
+    and ``[k]`` for a single turn folder (``<root>/turns[_spliced]/turn_<k>``), so one
+    turn can be exported on its own.
+    """
+    found = _spiral_source(path)
+    return None if found is None else (found[0], found[2])
 
 
 def _receipt(root):
@@ -146,12 +155,12 @@ def _write_npz(path, arrays):
     write(path, arrays)
 
 
-def _turn_piece(root, recipe, k, output, decimate):
+def _turn_piece(root, recipe, k, output, decimate, *, variant="turns"):
     """One turn as a bundle under ``output/turn_<k>``; returns its record."""
     from .native_mesh import import_mesh
     from .scroll import DecimationRefused, decimate_arrays
 
-    folder = root / "turns" / f"turn_{k}"
+    folder = root / variant / f"turn_{k}"
     meta = json.loads((folder / "meta.json").read_text())
     surface_path = folder / "surface.npz"
     tracked = ["x.tif", "y.tif", "z.tif", "meta.json"]
@@ -234,10 +243,10 @@ def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
     """
     if type(decimate) is not int or decimate < 1:
         raise ValueError("decimate must be a positive integer (1: no decimation)")
-    found = spiral_root(source)
+    found = _spiral_source(source)
     if found is None:
         raise ValueError(f"{source} is neither an extract-spiral output nor one of its turns")
-    root, turns = found
+    root, variant, turns = found
     receipt, recipe = _receipt(root)
     written = [t["turn"] for t in receipt["per_turn"] if t.get("files")]
     if turns is None:
@@ -252,6 +261,8 @@ def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
         decimate=decimate,
         code_sha256=file_sha(__file__),
     )
+    if variant != "turns":
+        identity["variant"] = variant
     output = Path(output)
     output.mkdir(parents=True, exist_ok=resume)
     with (output / ".lock").open("a") as lock:
@@ -273,7 +284,7 @@ def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
                     import shutil
 
                     shutil.rmtree(target)  # an interrupted bundle of this turn
-                record = _turn_piece(root, recipe, k, output, decimate)
+                record = _turn_piece(root, recipe, k, output, decimate, variant=variant)
             pieces.append(record)
         result = dict(
             identity=identity,

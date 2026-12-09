@@ -49,6 +49,9 @@ DEFAULTS = dict(
     decision_lag_um=2000.0,
     max_lattice_nodes=20000,
     bootstrap=fc.BOOTSTRAP_REPLICATES,
+    patch_step_um=200.0,
+    patch_erosion_cells=2,
+    patch_weight=4.0,
 )
 # A chain piece is consistent when its S stays within this many sheets end to end
 # (within +-0.25 of one level), so a level set cannot leave the fibre's sheet on it.
@@ -72,11 +75,15 @@ def _settings(settings):
         "fibre_step_um",
         "fibre_r_min_um",
         "decision_lag_um",
+        "patch_step_um",
+        "patch_weight",
     ):
         settings[name] = fc._positive(settings[name], name)
     for name in ("max_fibres", "max_lattice_nodes", "bootstrap"):
         if type(settings[name]) is not int or settings[name] < 1:
             raise ValueError(f"{name} must be a positive integer")
+    if type(settings["patch_erosion_cells"]) is not int or settings["patch_erosion_cells"] < 0:
+        raise ValueError("patch_erosion_cells must be a non-negative integer")
     if type(settings["seed"]) is not int:
         raise ValueError("seed must be an integer")
     lags = [fc._positive(v, "lag") for v in settings["lags_um"]]
@@ -157,15 +164,24 @@ def _lattice_nodes(points, spacing):
 
 
 def correct_field(
-    request, output, *, fibres=None, chains=None, chains_identity=None, settings=None
+    request,
+    output,
+    *,
+    fibres=None,
+    chains=None,
+    chains_identity=None,
+    verified_patches=None,
+    patch_frame=None,
+    settings=None,
 ):
     """Fit, score and write a correction sidecar for ``request``'s field; return a summary.
 
     ``request`` is an extraction recipe (``field``, ``geometry``, ``umbilicus``, ``h``,
-    optional ``sheet_step``; other keys are ignored). Chains come either from ``fibres``
-    = ``(afv_path, geometry_path or None, family)`` or from ``chains`` = ``(id, world
-    XYZ)`` pairs with ``chains_identity``, a JSON object (no path) saying where they came
-    from. ``output`` must not exist; it is created only once the fit has succeeded.
+    optional ``sheet_step``; other keys are ignored). Chains come from ``fibres``
+    = ``(afv_path, geometry_path or None, family)`` or ``chains`` = ``(id, world XYZ)``
+    pairs with ``chains_identity``. Optional ``verified_patches`` supplies verified
+    ``tifxyz`` patch directories (with weight ``patch_weight``) alongside or instead of
+    fibres/chains. ``output`` must not exist; it is created only once the fit has succeeded.
     """
     from .spiral_calibration import afv_chains
     from .surface_sources import FieldSource
@@ -174,62 +190,138 @@ def correct_field(
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"correction output exists: {output}")
-    if (fibres is None) == (chains is None):
+    if fibres is not None and chains is not None:
         raise ValueError("give exactly one of fibres (AFV) or chains")
+    if fibres is None and chains is None and not verified_patches:
+        raise ValueError("give exactly one of fibres (AFV) or chains (or verified_patches)")
     with FieldSource(request["field"], request["geometry"]) as source:
         source.validate(hashes=True)
         spiral = spiral_binding(request, source)
         um = float(source.voxel_um)
-        if fibres is not None:
-            path, geometry_path, family = fibres
-            identity = dict(
-                source="afv",
-                afv_sha256=file_sha(path),
-                afv_geometry_sha256=file_sha(geometry_path) if geometry_path else None,
-                family=family,
-                max_fibres=settings["max_fibres"],
-                selection_seed=settings["seed"],
-                id="AFV fibers.id",
-            )
-            chains = afv_chains(path, geometry_path, um, settings, family)
-        else:
-            if not isinstance(chains_identity, dict) or not chains_identity:
-                raise ValueError("chains need a chains_identity saying where they came from")
-            identity = dict(chains_identity)
-        identity.update(step_um=settings["fibre_step_um"], r_min_um=settings["fibre_r_min_um"])
         origin = np.asarray(source.origin, float)
         high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
-        samples = fc.gather(
-            chains,
-            umbilicus=spiral["umbilicus"],
-            h=spiral["h"],
-            sheet_step=spiral["sheet_step"],
-            sample=lambda p: fc.sample_field(source, p)[:2],
-            step=settings["fibre_step_um"] / um,
-            r_min=settings["fibre_r_min_um"] / um,
-            box=(origin, high),
-        )
-        _, ok, slope = fc.sample_field(source, samples.points)
+        has_chains = fibres is not None or chains is not None
+        if has_chains:
+            if fibres is not None:
+                path, geometry_path, family = fibres
+                identity = dict(
+                    source="afv",
+                    afv_sha256=file_sha(path),
+                    afv_geometry_sha256=file_sha(geometry_path) if geometry_path else None,
+                    family=family,
+                    max_fibres=settings["max_fibres"],
+                    selection_seed=settings["seed"],
+                    id="AFV fibers.id",
+                )
+                chains = afv_chains(path, geometry_path, um, settings, family)
+            else:
+                if not isinstance(chains_identity, dict) or not chains_identity:
+                    raise ValueError("chains need a chains_identity saying where they came from")
+                identity = dict(chains_identity)
+            identity.update(step_um=settings["fibre_step_um"], r_min_um=settings["fibre_r_min_um"])
+            samples = fc.gather(
+                chains,
+                umbilicus=spiral["umbilicus"],
+                h=spiral["h"],
+                sheet_step=spiral["sheet_step"],
+                sample=lambda p: fc.sample_field(source, p)[:2],
+                step=settings["fibre_step_um"] / um,
+                r_min=settings["fibre_r_min_um"] / um,
+                box=(origin, high),
+            )
+            even = fc.split(samples.chain)
+            train, test = samples.subset(even), samples.subset(~even)
+        else:
+            empty_i = np.empty(0, dtype=np.int64)
+            samples = fc.Samples(
+                np.empty((0, 3), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                empty_i,
+                empty_i,
+                settings["fibre_step_um"] / um,
+                dict(chains=0, samples=0),
+            )
+            train, test = samples, samples
+            identity = dict(source="verified_patches")
+
+        patch_samples = None
+        patch_counts = None
+        if verified_patches:
+            from . import spiral_patches as sp
+
+            frame = patch_frame or {}
+            loaded_patches = sp.load_patches(
+                verified_patches,
+                um,
+                patch_voxel_um=frame.get("voxel_um"),
+                patch_origin_xyz_um=frame.get("origin_xyz_um"),
+                erosion_cells=settings["patch_erosion_cells"],
+            )
+            piece_start = int(train.piece.max()) + 1 if len(train.piece) else 0
+            patch_samples, patch_counts = sp.patch_samples_for_correction(
+                loaded_patches,
+                source=source,
+                umbilicus=spiral["umbilicus"],
+                h=spiral["h"],
+                sheet_step=spiral["sheet_step"],
+                step_um=settings["patch_step_um"],
+                r_min_um=settings["fibre_r_min_um"],
+                piece_start=piece_start,
+            )
+            identity["verified_patches"] = sp.patches_identity(loaded_patches)
+            identity["patch_step_um"] = settings["patch_step_um"]
+            identity["patch_erosion_cells"] = settings["patch_erosion_cells"]
+            identity["patch_weight"] = settings["patch_weight"]
+
+        if patch_samples is not None and len(patch_samples.s):
+            if len(train.s):
+                fit_samples = fc.Samples(
+                    np.concatenate([train.points, patch_samples.points], axis=0),
+                    np.concatenate([train.s, patch_samples.s]),
+                    np.concatenate([train.piece, patch_samples.piece]),
+                    np.concatenate([train.chain, patch_samples.chain]),
+                    train.step,
+                )
+                sample_weights = np.r_[
+                    np.ones(len(train.s), dtype=np.float64),
+                    np.full(len(patch_samples.s), settings["patch_weight"], dtype=np.float64),
+                ]
+            else:
+                fit_samples = patch_samples
+                sample_weights = np.full(
+                    len(patch_samples.s), settings["patch_weight"], dtype=np.float64
+                )
+        else:
+            fit_samples = train
+            sample_weights = None
+
+        if not len(fit_samples.s):
+            if verified_patches and not has_chains:
+                raise ValueError(
+                    f"no verified-patch sample on valid field support (counts: {patch_counts})"
+                )
+            if not len(samples.s):
+                raise ValueError(
+                    f"no fibre sample on valid field support (gather counts: {samples.counts})"
+                )
+            raise ValueError(f"no training samples on even chain ids (counts: {samples.counts})")
+        _, ok, slope = fc.sample_field(source, fit_samples.points)
     if not ok.any():
         raise ValueError(
-            f"no fibre sample on valid field support (gather counts: {samples.counts})"
+            f"no training sample on valid field support (gather counts: {samples.counts})"
         )
     sheets_per_unit = float(np.median(slope[ok])) / spiral["sheet_step"]
-    even = fc.split(samples.chain)
-    train, test = samples.subset(even), samples.subset(~even)
-    if not len(train.s):
-        raise ValueError(f"no training samples on even chain ids (counts: {samples.counts})")
     spacing = None
     if settings["model"] == "lattice":
         spacing = settings["lattice_spacing_um"] / um
-        nodes = _lattice_nodes(train.points, spacing)
+        nodes = _lattice_nodes(fit_samples.points, spacing)
         if nodes > settings["max_lattice_nodes"]:
             raise ValueError(
                 f"lattice of {nodes} nodes exceeds max_lattice_nodes "
                 f"{settings['max_lattice_nodes']}; raise --lattice-spacing-um"
             )
     result = fc.fit(
-        train,
+        fit_samples,
         model=settings["model"],
         sheets_per_unit=sheets_per_unit,
         spacing=spacing,
@@ -237,10 +329,11 @@ def correct_field(
         smoothness=settings["smoothness"],
         support_weight=settings["support_weight"],
         gradient_cap=settings["gradient_cap"],
+        sample_weights=sample_weights,
     )
     lags = [lag / um for lag in settings["lags_um"]]
     decision = settings["decision_lag_um"] / um
-    c_test = result.model(test.points)
+    c_test = result.model(test.points) if len(test.s) else np.empty(0, dtype=np.float64)
     scores = fc.score(
         test,
         c_test,
@@ -281,6 +374,23 @@ def correct_field(
         consistent_span_sheets=CONSISTENT_SPAN,
         physical_acceptance=False,
     )
+    if patch_samples is not None:
+        from . import spiral_patches as sp
+
+        c_patch = (
+            result.model(patch_samples.points)
+            if len(patch_samples.s)
+            else np.empty(0, dtype=np.float64)
+        )
+        report["verified_patches"] = dict(
+            gather=patch_counts,
+            before=sp.patch_satisfaction(
+                patch_samples, patch_samples.s, consistent_span=CONSISTENT_SPAN
+            ),
+            after=sp.patch_satisfaction(
+                patch_samples, patch_samples.s + c_patch, consistent_span=CONSISTENT_SPAN
+            ),
+        )
     atomic_json(output / SATISFACTION, report)
     gradient = result.diagnostics["max_gradient"]
     return dict(
