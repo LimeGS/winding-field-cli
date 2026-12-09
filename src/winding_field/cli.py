@@ -784,7 +784,7 @@ def main(argv=None):
     )
     p = sub.add_parser("extract-range", help="extract a calibrated continuous W range")
     p.add_argument("--config", help="optional immutable field/geometry/umbilicus recipe JSON")
-    from .cli_settings import field_arguments
+    from .cli_settings import correction_arguments, field_arguments
     from .export_settings import flattening_arguments, auto_float
 
     field_arguments(p)
@@ -826,6 +826,7 @@ def main(argv=None):
     )
     p.add_argument("--output", required=True)
     p.add_argument("--resume", action="store_true")
+    correction_arguments(p)
     p = sub.add_parser(
         "export-spiral-crossings",
         help="relative-winding ray crossings for villa's spiral fit (winding_model mode)",
@@ -954,6 +955,60 @@ def main(argv=None):
     p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
     p.add_argument("--output", required=True)
     p.add_argument("--resume", action="store_true")
+    correction_arguments(p)
+    p = sub.add_parser(
+        "correct-field",
+        help="fit and score a slow drift correction of the field from AFV fibres",
+        description="Fit c(x) in sheets so that S + c stays constant along fibres "
+        "(S = W/sheet_step - h*theta/2pi): train on even fibre ids, score on odd ids (median "
+        "|dS| at arclength lags, bootstrap over fibres). Writes OUTPUT/CORRECTION.json (+ "
+        "c.npy, support.npy) with status GAIN or NO_GAIN and OUTPUT/SATISFACTION.json (held-"
+        "out fibres before/after). Bound to the field, geometry, umbilicus, handedness and "
+        "sheet_step; pass it to extract-spiral or extract-range with --correction.",
+    )
+    p.add_argument("--config", help="field/geometry/umbilicus recipe JSON (extract-spiral format)")
+    field_arguments(p)
+    group = p.add_argument_group("spiral settings", argument_default=argparse.SUPPRESS)
+    group.add_argument(
+        "--umbilicus-point", nargs=3, type=float, action="append", help="WORLD XYZ in increasing Z"
+    )
+    group.add_argument("--handedness", type=int, choices=(-1, 1))
+    group.add_argument(
+        "--calibrated-sheet-step",
+        type=float,
+        help="raw field units per sheet; must equal the one extraction will use",
+    )
+    p.add_argument("--fibres-afv", required=True, help="AFV fibres (one chain per fibre id)")
+    p.add_argument(
+        "--fibres-afv-geometry",
+        help="JSON with origin_xyz_um and spacing_xyz_um of the AFV points (default: its frame)",
+    )
+    p.add_argument(
+        "--fibre-family",
+        default="H",
+        help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
+    )
+    fit = p.add_argument_group("correction settings", argument_default=argparse.SUPPRESS)
+    fit.add_argument("--model", choices=("affine", "lattice"), help="c(x) model (lattice)")
+    for name, kind, text in (
+        ("lattice_spacing_um", float, "lattice node spacing (2000)"),
+        ("smoothness", float, "lattice neighbour-difference weight (1.0)"),
+        ("support_weight", float, "lattice: trilinear sample weight a node needs (18)"),
+        ("gradient_cap", float, "refuse |grad c| above this share of the sheet density (0.2)"),
+        ("delta", float, "Huber threshold in sheets (0.3)"),
+        ("fibre_step_um", float, "fibre resampling step (100)"),
+        ("fibre_r_min_um", float, "drop fibre samples closer to the umbilicus (1000)"),
+        ("max_fibres", int, "fibres sampled from the AFV (60000)"),
+        ("seed", int, "fibre selection and bootstrap seed (0)"),
+        ("decision_lag_um", float, "arclength lag of the GAIN decision (2000)"),
+        ("max_lattice_nodes", int, "refuse a larger lattice (20000)"),
+        ("bootstrap", int, "bootstrap replicates (1000)"),
+    ):
+        fit.add_argument("--" + name.replace("_", "-"), type=kind, help=text)
+    fit.add_argument(
+        "--lags-um", nargs="+", type=float, help="arclength lags scored (1000 2000 4000)"
+    )
+    p.add_argument("--output", required=True, help="new directory for the sidecar")
     p = sub.add_parser(
         "calibrate-spiral",
         help="measure the umbilicus; estimate handedness and field units per sheet for extract-spiral",
@@ -1484,15 +1539,21 @@ def main(argv=None):
             from .range_surface import extract_range
             from .export_settings import range_request
 
+            request = range_request(args)
+            correction = None
+            if args.correction:
+                from .correction_workflow import load_correction
+
+                correction = load_correction(
+                    args.correction, request, allow_no_gain=args.allow_no_gain
+                )
             result = extract_range(
-                range_request(args),
+                request,
                 args.w_range,
                 args.output,
                 resume=args.resume,
                 cache_bytes=args.cache_bytes,
-                # CORRECTION HOOK: the one place to pass a drift-correction sidecar
-                # (range_surface.Correction) once field_correction and its flag land.
-                correction=None,
+                correction=correction,
             )
         elif args.command == "export-spiral-crossings":
             from .spiral_crossings import export as export_crossings
@@ -1549,6 +1610,13 @@ def main(argv=None):
             ):
                 if key in vars(args):
                     request[key] = vars(args)[key]
+            correction = None
+            if args.correction:
+                from .correction_workflow import load_correction
+
+                correction = load_correction(
+                    args.correction, request, allow_no_gain=args.allow_no_gain
+                )
             result = extract_spiral(
                 request,
                 args.turns,
@@ -1556,9 +1624,21 @@ def main(argv=None):
                 workers=args.workers,
                 resume=args.resume,
                 keep_pieces=args.keep_pieces,
+                correction=correction,
             )
             # Per-turn details are in SPIRAL.json.
             result = {k: v for k, v in result.items() if k not in ("per_turn", "pairs")}
+        elif args.command == "correct-field":
+            from .export_settings import range_request
+            from .correction_workflow import DEFAULTS as CORRECTION_DEFAULTS, correct_field
+
+            settings = {k: vars(args)[k] for k in CORRECTION_DEFAULTS if k in vars(args)}
+            result = correct_field(
+                range_request(args),
+                args.output,
+                fibres=(args.fibres_afv, args.fibres_afv_geometry, args.fibre_family),
+                settings=settings,
+            )
         elif args.command == "calibrate-spiral":
             from .export_settings import range_request
             from .spiral_calibration import DEFAULTS, calibrate_spiral, ct_line_from_volume

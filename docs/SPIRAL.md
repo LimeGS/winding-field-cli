@@ -79,6 +79,59 @@ The phase is not measured either: no CT test without ink told phases apart. Befo
 whole-scroll run, extract a few turns for each candidate step and phase, check on CT
 that consecutive turns are one sheet apart, and choose the phase with ink.
 
+## Drift correction (`correct-field`, `--correction`)
+
+A fibre lies in one sheet, so along it `S = W/sheet_step - h*theta/2pi` should stay
+constant. On a real field it drifts slowly (the field gains or loses sheets along Z or
+the radius), and a level set `s = k + phase` then slides from one sheet to the next.
+`correct-field` fits a smooth `c(x)` in sheets so that `S + c` stays constant along
+AFV fibres, and `extract-spiral` / `extract-range --correction DIR` then read
+`W + sheet_step * c`:
+
+```sh
+winding-field correct-field --config calib/recipe.json --handedness 1 \
+  --fibres-afv fibres.afv --output corr
+# Inspect corr/SATISFACTION.json; extraction refuses a NO_GAIN correction.
+winding-field extract-spiral --config calib/recipe.json --handedness 1 \
+  --correction corr --turns K0 K1 --phase 0.625 ...
+```
+
+- **Chains**: every fibre of `--fibre-family` (H by default; at most `--max-fibres`,
+  seeded) is resampled every `--fibre-step-um` (100 um); samples closer than
+  `--fibre-r-min-um` (1 mm) to the umbilicus, outside the field box or off the field
+  support are cut, and `theta` is unwrapped along each piece.
+- **Fit** on even fibre ids: `--model lattice` (default; trilinear on a lattice of
+  `--lattice-spacing-um`, 2 mm, neighbour differences weighted by `--smoothness`,
+  nodes without `--support-weight` of samples hold the nearest supported value) or
+  `affine`. Huber loss (`--delta`, 0.3 sheets), so fibres that jump a sheet do not pull
+  the fit. A fit whose `|grad c|` exceeds `--gradient-cap` (0.2) of the field's sheet
+  density is refused: a correction must stay slow next to the sheets it moves.
+- **Score** on odd fibre ids (never seen by the fit): median `|dS|` between samples
+  `--lags-um` apart (1, 2, 4 mm) before and after, with a bootstrap over fibres. The
+  status is `GAIN` when at least 30 held-out fibres have a pair at `--decision-lag-um`
+  (2 mm), their median went down and the 95 % interval of the difference is below 0;
+  otherwise `NO_GAIN`.
+- **Outputs** (`--output` must not exist): `CORRECTION.json` (model, binding, fit
+  diagnostics, scores; `c.npy` and `support.npy` for a lattice) and `SATISFACTION.json`
+  (held-out fibres before/after: per lag median, p90 and share below a quarter sheet;
+  per fibre piece the span of `S` and the share of pieces within half a sheet end to
+  end, i.e. pieces a level set cannot leave). Neither holds a path or a time; the same
+  inputs give the same bytes.
+- **Binding**: the correction is valid for one field (its hash), geometry, umbilicus,
+  `h` and effective `sheet_step` (`--calibrated-sheet-step`, else the geometry one).
+  `--correction` checks all of them against the extraction request and fails on any
+  difference. `NO_GAIN` is refused unless `--allow-no-gain` (for diagnostics).
+- **Identity**: the correction sha256 and the hashes of the code that evaluates it
+  enter the spiral recipe, so `--resume` refuses an output written with another
+  correction or without one; `SPIRAL.json` records `correction.sha256` and `status`.
+
+Limits: fibres stay in a sheet, so a drift that depends only on the sheet number is
+invisible to them (a uniformly wrong `sheet_step` is not corrected; calibrate it). The
+correction is measured where fibres are; outside, the lattice holds its nearest
+supported value and the affine model its value at the box of the training samples.
+`GAIN` says the field became more self-consistent along held-out fibres, not that a
+turn follows one physical sheet; check that on the CT.
+
 ## Recipe and command
 
 The recipe is the `extract-range` one: `field`, `geometry`, `umbilicus` (world XYZ,

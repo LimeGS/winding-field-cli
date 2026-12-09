@@ -1,4 +1,8 @@
-"""Experimental smooth correction of a winding field from same-fibre chains (library only).
+"""Experimental smooth correction of a winding field from same-fibre chains.
+
+``winding-field correct-field`` (``correction_workflow``) fits and writes the sidecar;
+``extract-spiral`` and ``extract-range`` apply it with ``--correction`` through
+``NodeCorrection``.
 
 A fibre lies in one sheet, so along a fibre the spiral statistic
 
@@ -9,8 +13,8 @@ centre interpolated linearly in z (the convention of ``range_surface._ray`` and
 ``_direction``), unwrapped along the chain by summing wrapped increments. A slow change of
 S along fibres is drift of the field. This module fits a single-valued smooth ``c(x)`` in
 sheets that removes it, ``r = S + c(x) - m_chain``, and writes it as a sidecar; the
-corrected field is ``W + sheet_step * c``. Nothing here reads a run, changes a field or
-takes part in extraction.
+corrected field is ``W + sheet_step * c``. Nothing here reads a run or changes a stored
+field; extraction evaluates ``c`` on the field nodes as it reads them.
 
 Frame and units: every position is world XYZ in the unit of the field geometry
 (``origin_xyz``, ``spacing_xyz``); lengths (``step``, ``r_min``, lattice ``spacing``, lags)
@@ -841,9 +845,10 @@ def score(
 
 
 def status(entry: dict[str, Any]) -> str:
-    """``GAIN`` when the held-out median of ``|dS|`` at the decision lag went down and the
-    95 % bootstrap interval of the difference lies below zero; otherwise ``NO_GAIN``."""
-    if not entry.get("pairs"):
+    """``GAIN`` when at least ``MIN_SCORE_CHAINS`` held-out chains have a pair at the
+    decision lag, their median of ``|dS|`` went down and the 95 % bootstrap interval of the
+    difference lies below zero; otherwise ``NO_GAIN``."""
+    if not entry.get("pairs") or entry.get("chains", 0) < MIN_SCORE_CHAINS:
         return "NO_GAIN"
     gain = entry["median_after"] < entry["median_before"] and entry["ci95"][1] < 0
     return "GAIN" if gain else "NO_GAIN"
@@ -987,6 +992,34 @@ class Correction:
 
     def supported(self, points: Any) -> NDArray[np.bool_]:
         return self.model.supported(points)
+
+    def on_grid(self, origin_xyz: Any, spacing_xyz: Any) -> NodeCorrection:
+        """This correction as ``c`` of global node indices of one field grid."""
+        return NodeCorrection(self, origin_xyz, spacing_xyz)
+
+
+class NodeCorrection:
+    """A loaded correction on one field grid, in the form extraction reads it.
+
+    ``values(z, y, x)`` takes GLOBAL node indices (integer arrays that broadcast, ZYX) and
+    returns ``c`` in sheets, with the arithmetic of ``Model.nodes`` (``origin + i *
+    spacing`` per axis), so a node gets the same value from any crop. ``sha256`` is the
+    sidecar's. This is the ``range_surface.Correction`` protocol; the object holds only the
+    model and two vectors, so it pickles to worker processes.
+    """
+
+    def __init__(self, correction: Correction, origin_xyz: Any, spacing_xyz: Any) -> None:
+        self.sha256: str = correction.sha256
+        self.status: str = correction.status
+        self.model = correction.model
+        self.origin = _vector(origin_xyz, "origin_xyz")
+        self.spacing = _vector(spacing_xyz, "spacing_xyz")
+
+    def values(self, z: Any, y: Any, x: Any) -> Array:
+        o, d = self.origin, self.spacing
+        return self.model._evaluate(
+            o[0] + np.asarray(x) * d[0], o[1] + np.asarray(y) * d[1], o[2] + np.asarray(z) * d[2]
+        )
 
 
 def load(directory: Any, *, expect: dict[str, Any] | None = None, require_gain: bool = False):
