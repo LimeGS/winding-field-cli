@@ -567,7 +567,7 @@ def _edges(active: NDArray[np.bool_], column: NDArray[np.int64]) -> sparse.csr_m
     )
 
 
-def _irls(design, s, piece, penalty, delta):
+def _irls(design, s, piece, penalty, delta, prior=None):
     """Huber IRLS for ``s + design @ c - m[piece]``; returns c, residuals and iterations."""
     count, unknowns = design.shape
     constants = sparse.csr_matrix(
@@ -579,7 +579,7 @@ def _irls(design, s, piece, penalty, delta):
         penalty = sparse.block_diag(
             [penalty, sparse.csr_matrix((constants.shape[1],) * 2)], format="csr"
         )
-    weights = np.ones(count)
+    weights = np.ones(count) if prior is None else prior.copy()
     previous = None
     for iteration in range(1, IRLS_ITERATIONS + 1):
         weighted = system.T @ sparse.diags(weights)
@@ -597,7 +597,8 @@ def _irls(design, s, piece, penalty, delta):
         if previous is not None and np.max(np.abs(value - previous)) <= IRLS_TOLERANCE:
             return solution[:unknowns], residual, iteration
         previous = value
-        weights = np.minimum(1.0, delta / np.maximum(np.abs(residual), delta))
+        huber = np.minimum(1.0, delta / np.maximum(np.abs(residual), delta))
+        weights = huber if prior is None else prior * huber
     raise ValueError(f"correction fit did not converge in {IRLS_ITERATIONS} iterations")
 
 
@@ -620,6 +621,7 @@ def fit(
     smoothness: float = SMOOTHNESS,
     support_weight: float = SUPPORT_WEIGHT,
     gradient_cap: float = GRADIENT_CAP,
+    sample_weights: Any = None,
 ) -> Fit:
     """Fit ``c`` to training samples; refuse when ``|grad c|`` exceeds the cap.
 
@@ -636,6 +638,11 @@ def fit(
         raise ValueError("correction fit has no samples")
     if not (np.isfinite(samples.s).all() and np.isfinite(points).all()):
         raise ValueError("correction samples must be finite")
+    prior = None
+    if sample_weights is not None:
+        prior = np.asarray(sample_weights, dtype=np.float64)
+        if prior.shape != piece.shape or not np.isfinite(prior).all() or not np.all(prior > 0):
+            raise ValueError("sample_weights must be finite and positive, one per sample")
     starts = _starts(piece)
     if np.any(np.diff(piece) < 0) or np.any(np.diff(np.r_[starts, len(piece)]) < 2):
         raise ValueError("samples must be grouped in pieces of at least two")
@@ -651,6 +658,8 @@ def fit(
         irls_tolerance=IRLS_TOLERANCE,
         ridge=RIDGE,
     )
+    if prior is not None:
+        settings["sample_weights"] = "provided"
     low, high = points.min(axis=0), points.max(axis=0)
     if model == "affine":
         if spacing is not None:
@@ -658,7 +667,9 @@ def fit(
         reference = points.mean(axis=0)
         scale = float(max(np.max(high - low) / 2, np.finfo(float).tiny))
         frame = dict(reference=reference, scale=scale)
-        solution, residual, iterations = _irls(_design(model, points, frame), s, piece, None, delta)
+        solution, residual, iterations = _irls(
+            _design(model, points, frame), s, piece, None, delta, prior=prior
+        )
         gradient = solution / scale
         fitted = Model(
             model,
@@ -679,7 +690,11 @@ def fit(
         shape = tuple(int(v) for v in np.maximum(np.ceil(high / spacing) - first + 1, 2))
         frame = dict(origin=first * spacing, spacing=spacing, shape=shape)
         design = _design(model, points, frame)
-        weight = np.asarray(design.sum(axis=0)).ravel()
+        weight = (
+            np.asarray(design.T @ prior).ravel()
+            if prior is not None
+            else np.asarray(design.sum(axis=0)).ravel()
+        )
         active = weight > 0
         support = (weight >= support_weight).reshape(shape)
         if not support.any():
@@ -687,7 +702,12 @@ def fit(
         column = np.cumsum(active) - 1
         edges = _edges(active.reshape(shape), column)
         solution, residual, iterations = _irls(
-            design[:, np.flatnonzero(active)], s, piece, smoothness * (edges.T @ edges), delta
+            design[:, np.flatnonzero(active)],
+            s,
+            piece,
+            smoothness * (edges.T @ edges),
+            delta,
+            prior=prior,
         )
         c = np.zeros(active.size)
         c[active] = solution

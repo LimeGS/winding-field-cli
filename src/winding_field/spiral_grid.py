@@ -1208,8 +1208,36 @@ def _pair_gap(output, recipe, k, um):
     )
 
 
+def _splice_settings(settings):
+    from .spiral_patches import SPLICE_DEFAULTS
+
+    cfg = dict(SPLICE_DEFAULTS, **(settings or {}))
+    unknown = set(cfg) - set(SPLICE_DEFAULTS)
+    if unknown:
+        raise ValueError(f"unknown splice settings: {sorted(unknown)}")
+    for name in ("erosion_cells", "blend_cells"):
+        if type(cfg[name]) is not int or cfg[name] < 0:
+            raise ValueError(f"splice {name} must be a non-negative integer")
+    cfg["max_distance_um"] = _positive(cfg["max_distance_um"], "splice_max_distance_um")
+    frac = _positive(cfg["min_quad_fraction"], "splice_min_quad_fraction")
+    if frac > 1.0:
+        raise ValueError("splice_min_quad_fraction must be in (0, 1]")
+    cfg["min_quad_fraction"] = frac
+    return cfg
+
+
 def extract_spiral(
-    request, turns, output, *, workers=1, resume=False, keep_pieces=False, correction=None
+    request,
+    turns,
+    output,
+    *,
+    workers=1,
+    resume=False,
+    keep_pieces=False,
+    correction=None,
+    splice_patches=None,
+    splice_settings=None,
+    splice_frame=None,
 ):
     """Extract turns K0..K1 (inclusive) as one 3D surface + cylindrical tifxyz per turn.
 
@@ -1217,6 +1245,10 @@ def extract_spiral(
     load_correction``): every read then returns ``W + sheet_step * c``, so the turn is the
     level set of ``S + c``. Its sha256 and evaluating code enter the recipe, so resume
     refuses an output written with another correction or without one.
+
+    ``splice_patches`` optionally supplies verified ``tifxyz`` patch directories; after
+    the turns are written, satisfied patches are snapped onto a parallel
+    ``turns_spliced/`` variant while leaving ``turns/`` untouched.
     """
     if type(resume) is not bool or type(workers) is not int or workers < 1:
         raise ValueError("invalid spiral run settings")
@@ -1225,10 +1257,29 @@ def extract_spiral(
     output = Path(output)
     if output.is_symlink():
         raise ValueError("spiral output cannot be a symlink")
+    loaded_splice = None
+    splice_cfg = None
     with FieldSource(request["field"], request["geometry"]) as source:
         recipe = spiral_recipe(request, source, list(turns))
         if correction is not None:
             recipe["correction"] = _correction_entry(correction)
+        if splice_patches is not None:
+            from . import spiral_patches as sp
+
+            splice_cfg = _splice_settings(splice_settings)
+            frame = splice_frame or {}
+            loaded_splice = sp.load_patches(
+                splice_patches,
+                recipe["geometry"]["voxel_um"],
+                patch_voxel_um=frame.get("voxel_um"),
+                patch_origin_xyz_um=frame.get("origin_xyz_um"),
+                erosion_cells=splice_cfg["erosion_cells"],
+            )
+            recipe["splice"] = dict(
+                patches=sp.patches_identity(loaded_splice),
+                settings=splice_cfg,
+                code_sha256=file_sha(Path(__file__).with_name("spiral_patches.py")),
+            )
         nz = source.shape[0]
         rows_origin = (float(source.origin[2]), float(source.spacing[2]))
         source.validate(hashes=True)
@@ -1305,6 +1356,29 @@ def extract_spiral(
     if not keep_pieces:
         shutil.rmtree(output / "pieces", ignore_errors=True)
     shutil.rmtree(output / "work", ignore_errors=True)
+    spliced_report = None
+    if loaded_splice is not None:
+        from . import spiral_patches as sp
+
+        if stitched:
+            spliced_report = sp.splice_turns(
+                output,
+                recipe,
+                loaded_splice,
+                max_distance_um=splice_cfg["max_distance_um"],
+                min_quad_fraction=splice_cfg["min_quad_fraction"],
+                blend_cells=splice_cfg["blend_cells"],
+            )
+        else:
+            spliced_report = dict(
+                patches=[
+                    dict(id=p["id"], status="NO_TURNS", accepted_components=0, components=[])
+                    for p in loaded_splice
+                ],
+                spliced_nodes_total=0,
+                blended_nodes_total=0,
+                turns=[],
+            )
     all_stats = [p["stats"] for p in prepared.values()]
     folds = (
         "nodes",
@@ -1341,6 +1415,7 @@ def extract_spiral(
         correction=None
         if correction is None
         else dict(sha256=correction.sha256, status=getattr(correction, "status", None)),
+        **(dict(spliced=spliced_report) if spliced_report is not None else {}),
         physical_acceptance=False,
     )
     atomic_json(output / "SPIRAL.json", result)

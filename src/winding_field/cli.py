@@ -950,6 +950,44 @@ def main(argv=None):
         metavar=("X", "Y", "Z"),
         help="origin in micrometres subtracted before dividing by --output-voxel-um (0 0 0)",
     )
+    group.add_argument(
+        "--splice-erosion-cells",
+        type=int,
+        help="boundary cells eroded from verified splice patches (1)",
+    )
+    group.add_argument(
+        "--splice-max-distance-um",
+        type=float,
+        help="maximum 3D distance in um between a patch quad and a turn (150)",
+    )
+    group.add_argument(
+        "--splice-min-quad-fraction",
+        type=float,
+        help="minimum satisfied quad share for a patch component to splice (0.90)",
+    )
+    group.add_argument(
+        "--splice-blend-cells",
+        type=int,
+        help="grid cells of cosine feathering collar outside spliced patches (16)",
+    )
+    p.add_argument(
+        "--splice-patches",
+        nargs="+",
+        metavar="DIR",
+        help="verified tifxyz patch directory (or parent of patches) written onto turns_spliced/",
+    )
+    p.add_argument(
+        "--splice-patches-voxel-um",
+        type=float,
+        help="voxel size in um of --splice-patches XYZ (default: patch meta or geometry)",
+    )
+    p.add_argument(
+        "--splice-patches-origin-xyz-um",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="origin in um added before scaling --splice-patches (default: patch meta or 0 0 0)",
+    )
     p.add_argument("--turns", nargs=2, type=int, required=True, metavar=("K0", "K1"))
     p.add_argument("--workers", type=int, default=1, help="parallel jobs (processes)")
     p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
@@ -961,10 +999,10 @@ def main(argv=None):
         help="fit and score a slow drift correction of the field from AFV fibres",
         description="Fit c(x) in sheets so that S + c stays constant along fibres "
         "(S = W/sheet_step - h*theta/2pi): train on even fibre ids, score on odd ids (median "
-        "|dS| at arclength lags, bootstrap over fibres). Writes OUTPUT/CORRECTION.json (+ "
-        "c.npy, support.npy) with status GAIN or NO_GAIN and OUTPUT/SATISFACTION.json (held-"
-        "out fibres before/after). Bound to the field, geometry, umbilicus, handedness and "
-        "sheet_step; pass it to extract-spiral or extract-range with --correction.",
+        "|dS| at arclength lags, bootstrap over fibres), optionally anchored with "
+        "--verified-patches. Writes OUTPUT/CORRECTION.json (+ c.npy, support.npy) with status "
+        "GAIN or NO_GAIN and OUTPUT/SATISFACTION.json. Bound to the field, geometry, umbilicus, "
+        "handedness and sheet_step; pass it to extract-spiral or extract-range with --correction.",
     )
     p.add_argument("--config", help="field/geometry/umbilicus recipe JSON (extract-spiral format)")
     field_arguments(p)
@@ -978,7 +1016,7 @@ def main(argv=None):
         type=float,
         help="raw field units per sheet; must equal the one extraction will use",
     )
-    p.add_argument("--fibres-afv", required=True, help="AFV fibres (one chain per fibre id)")
+    p.add_argument("--fibres-afv", help="AFV fibres (one chain per fibre id)")
     p.add_argument(
         "--fibres-afv-geometry",
         help="JSON with origin_xyz_um and spacing_xyz_um of the AFV points (default: its frame)",
@@ -987,6 +1025,24 @@ def main(argv=None):
         "--fibre-family",
         default="H",
         help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
+    )
+    p.add_argument(
+        "--verified-patches",
+        nargs="+",
+        metavar="DIR",
+        help="verified tifxyz patch directory (or parent of patches) anchoring c(x)",
+    )
+    p.add_argument(
+        "--verified-patches-voxel-um",
+        type=float,
+        help="voxel size in um of --verified-patches XYZ (default: patch meta or geometry)",
+    )
+    p.add_argument(
+        "--verified-patches-origin-xyz-um",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="origin in um added before scaling --verified-patches (default: patch meta or 0 0 0)",
     )
     fit = p.add_argument_group("correction settings", argument_default=argparse.SUPPRESS)
     fit.add_argument("--model", choices=("affine", "lattice"), help="c(x) model (lattice)")
@@ -1003,6 +1059,9 @@ def main(argv=None):
         ("decision_lag_um", float, "arclength lag of the GAIN decision (2000)"),
         ("max_lattice_nodes", int, "refuse a larger lattice (20000)"),
         ("bootstrap", int, "bootstrap replicates (1000)"),
+        ("patch_step_um", float, "verified-patch subsampling spacing (200)"),
+        ("patch_erosion_cells", int, "boundary cells eroded from verified patches (2)"),
+        ("patch_weight", float, "IRLS prior weight per verified-patch sample (4.0)"),
     ):
         fit.add_argument("--" + name.replace("_", "-"), type=kind, help=text)
     fit.add_argument(
@@ -1319,6 +1378,8 @@ def main(argv=None):
             "fibres_afv",
             "fibres_afv_geometry",
             "correction",
+            "verified_patches",
+            "splice_patches",
             "support_mask",
             "lasagna_model_path",
             "lasagna_geometry",
@@ -1621,6 +1682,19 @@ def main(argv=None):
                 correction = load_correction(
                     args.correction, request, allow_no_gain=args.allow_no_gain
                 )
+            splice_settings = {}
+            for flag, key in (
+                ("splice_erosion_cells", "erosion_cells"),
+                ("splice_max_distance_um", "max_distance_um"),
+                ("splice_min_quad_fraction", "min_quad_fraction"),
+                ("splice_blend_cells", "blend_cells"),
+            ):
+                if flag in vars(args):
+                    splice_settings[key] = vars(args)[flag]
+            splice_frame = dict(
+                voxel_um=args.splice_patches_voxel_um,
+                origin_xyz_um=args.splice_patches_origin_xyz_um,
+            )
             result = extract_spiral(
                 request,
                 args.turns,
@@ -1629,18 +1703,34 @@ def main(argv=None):
                 resume=args.resume,
                 keep_pieces=args.keep_pieces,
                 correction=correction,
+                splice_patches=args.splice_patches,
+                splice_settings=splice_settings or None,
+                splice_frame=splice_frame,
             )
             # Per-turn details are in SPIRAL.json.
-            result = {k: v for k, v in result.items() if k not in ("per_turn", "pairs")}
+            result = {k: v for k, v in result.items() if k not in ("per_turn", "pairs", "spliced")}
         elif args.command == "correct-field":
             from .export_settings import range_request
             from .correction_workflow import DEFAULTS as CORRECTION_DEFAULTS, correct_field
 
+            if not args.fibres_afv and not args.verified_patches:
+                raise ValueError("give --fibres-afv, --verified-patches, or both")
             settings = {k: vars(args)[k] for k in CORRECTION_DEFAULTS if k in vars(args)}
+            fibres = (
+                (args.fibres_afv, args.fibres_afv_geometry, args.fibre_family)
+                if args.fibres_afv
+                else None
+            )
+            patch_frame = dict(
+                voxel_um=args.verified_patches_voxel_um,
+                origin_xyz_um=args.verified_patches_origin_xyz_um,
+            )
             result = correct_field(
                 range_request(args),
                 args.output,
-                fibres=(args.fibres_afv, args.fibres_afv_geometry, args.fibre_family),
+                fibres=fibres,
+                verified_patches=args.verified_patches,
+                patch_frame=patch_frame,
                 settings=settings,
             )
         elif args.command == "calibrate-spiral":
