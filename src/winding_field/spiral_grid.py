@@ -151,6 +151,8 @@ def spiral_recipe(request, source, turns):
         "z_direction_is_top_to_bottom",
         "left_handed_coordinates",
         "spiral_outward_sense",
+        "surface_side",
+        "hv_offset_sheets",
     }
     allowed |= set(DEFAULTS) | set(RANGE_ONLY_KEYS)
     if not isinstance(request, dict) or set(request) - allowed:
@@ -213,6 +215,21 @@ def spiral_recipe(request, source, turns):
     elif h_val is None:
         raise ValueError("explicit handedness h must be -1 or +1")
 
+    surface_side = request.get("surface_side", "mid")
+    if surface_side not in ("mid", "recto", "verso"):
+        raise ValueError("surface_side must be 'mid', 'recto', or 'verso'")
+    hv_offset = request.get("hv_offset_sheets")
+    if hv_offset is not None:
+        if (
+            type(hv_offset) not in (int, float)
+            or not math.isfinite(hv_offset)
+            or abs(hv_offset) >= 1.0
+        ):
+            raise ValueError("hv_offset_sheets must be a finite number with abs < 1.0")
+        hv_offset = float(hv_offset)
+    if surface_side != "mid" and hv_offset is None:
+        raise ValueError("hv_offset_sheets is required when surface_side is 'recto' or 'verso'")
+
     settings = {k: request.get(k, v) for k, v in DEFAULTS.items()}
     phase = settings["phase"]
     if type(phase) not in (int, float) or not 0 <= phase < 1:
@@ -272,6 +289,9 @@ def spiral_recipe(request, source, turns):
     if orientation_entry is not None:
         recipe["grid_layout"] = "catalog"
         recipe["orientation"] = orientation_entry
+    if surface_side != "mid":
+        recipe["surface_side"] = surface_side
+        recipe["hv_offset_sheets"] = hv_offset
     return recipe
 
 
@@ -693,7 +713,13 @@ def _read_store(path, z0, z_lo_world, z_hi_world, dz):
 
 
 def _level(recipe, k):
-    return k + recipe["phase"]
+    side = recipe.get("surface_side", "mid")
+    offset = 0.0
+    if side == "recto":
+        offset = -0.5 * float(recipe["hv_offset_sheets"])
+    elif side == "verso":
+        offset = 0.5 * float(recipe["hv_offset_sheets"])
+    return k + recipe["phase"] + offset
 
 
 def run_job(field, geometry, recipe, job, output, correction=None):
@@ -1269,6 +1295,9 @@ def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(
     )
     if orient_meta is not None:
         meta[METADATA_KEY] = orient_meta
+    if recipe.get("surface_side", "mid") != "mid":
+        meta["surface_side"] = recipe["surface_side"]
+        meta["hv_offset_sheets"] = float(recipe["hv_offset_sheets"])
     atomic_json(folder / "meta.json", meta)
     tracked = (
         "x.tif",
@@ -1608,6 +1637,9 @@ def _write_combined_sheets(
         )
         if orient_meta is not None:
             meta[METADATA_KEY] = orient_meta
+        if recipe.get("surface_side", "mid") != "mid":
+            meta["surface_side"] = recipe["surface_side"]
+            meta["hv_offset_sheets"] = float(recipe["hv_offset_sheets"])
         atomic_json(sheet_dir / "meta.json", meta)
         tracked = ["x.tif", "y.tif", "z.tif", "mask.tif", "surface.npz", "meta.json"]
         tracked.append("splice_mask.tif" if is_spliced else "cut_recovered.tif")
@@ -1657,6 +1689,7 @@ def extract_spiral(
     splice_patches=None,
     splice_settings=None,
     splice_frame=None,
+    ct=None,
 ):
     """Extract turns K0..K1 (inclusive) as one 3D surface + cylindrical tifxyz per turn.
 
@@ -1668,6 +1701,9 @@ def extract_spiral(
     ``splice_patches`` optionally supplies verified ``tifxyz`` patch directories; after
     the turns are written, satisfied patches are snapped onto a parallel
     ``turns_spliced/`` variant while leaving ``turns/`` untouched.
+
+    ``ct`` is an optional ``(ct_line, step_um, identity)`` tuple used when
+    ``request['phase'] == 'auto'`` to estimate the sheet phase from CT before extraction.
     """
     if type(resume) is not bool or type(workers) is not int or workers < 1:
         raise ValueError("invalid spiral run settings")
@@ -1678,7 +1714,35 @@ def extract_spiral(
         raise ValueError("spiral output cannot be a symlink")
     loaded_splice = None
     splice_cfg = None
+    phase_calibration = None
     with FieldSource(request["field"], request["geometry"]) as source:
+        if request.get("phase") == "auto":
+            if ct is None:
+                raise ValueError("phase='auto' requires CT source (--source or --scroll)")
+            from .spiral_calibration import DEFAULTS as CAL_DEFAULTS, phase_from_ct
+
+            prelim = spiral_recipe(dict(request, phase=0.5), source, list(turns))
+            eval_source = (
+                _CorrectedView(source, correction, prelim["sheet_step"])
+                if correction is not None
+                else source
+            )
+            phase_val, phase_report = phase_from_ct(
+                eval_source,
+                prelim["umbilicus"],
+                prelim["h"],
+                prelim["sheet_step"],
+                ct[0],
+                ct[1],
+                CAL_DEFAULTS,
+            )
+            if phase_val is None:
+                raise ValueError(
+                    "automatic CT phase calibration was unusable: "
+                    + str(phase_report.get("reason", "low coherence"))
+                )
+            phase_calibration = dict(phase_report, ct=ct[2])
+            request = dict(request, phase=phase_val)
         recipe = spiral_recipe(request, source, list(turns))
         if correction is not None:
             recipe["correction"] = _correction_entry(correction)
@@ -1856,6 +1920,7 @@ def extract_spiral(
         if correction is None
         else dict(sha256=correction.sha256, status=getattr(correction, "status", None)),
         **(dict(spliced=spliced_report) if spliced_report is not None else {}),
+        **(dict(phase_calibration=phase_calibration) if phase_calibration is not None else {}),
         **(
             dict(
                 turns_per_sheet=recipe["turns_per_sheet"],
