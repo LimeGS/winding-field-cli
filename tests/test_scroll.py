@@ -876,3 +876,84 @@ def test_tile_kernel_fused_adds_the_field_kernel_run_flag(tmp_path, monkeypatch)
     scroll.plan(_plan_args(tmp_path / "f", coarse, "--tile-nodes", "128", "--tile-kernel", "fused"))
     run_args = json.loads((tmp_path / "f/plan/TILES.json").read_text())["run_args"]
     assert run_args[run_args.index("--field-kernel") + 1] == "fused"
+
+
+def test_scroll_plan_and_merge_winding_surface_validation(tmp_path):
+    fibres = tmp_path / "fibres.afv"
+    fibres.write_bytes(b"")
+    with pytest.raises(ValueError, match="coarse and --lasagna-input"):
+        scroll.plan(
+            scroll._parser().parse_args(
+                [
+                    "plan",
+                    "--surface-model",
+                    "lasagna",
+                    "--source",
+                    "ct.zarr",
+                    "--voxel-um",
+                    "8.64",
+                    "--field-spacing-um",
+                    "34.56",
+                    "--fibres",
+                    str(fibres),
+                    "--output",
+                    str(tmp_path / "bad_lasagna"),
+                ]
+            )
+        )
+    with pytest.raises(ValueError, match="lasagna-input"):
+        scroll.plan(
+            scroll._parser().parse_args(
+                [
+                    "plan",
+                    "--surface-model",
+                    "winding-surface",
+                    "--source",
+                    "ct.zarr",
+                    "--voxel-um",
+                    "8.64",
+                    "--field-spacing-um",
+                    "34.56",
+                    "--fibres",
+                    str(fibres),
+                    "--lasagna-input",
+                    str(tmp_path / "lasagna.json"),
+                    "--output",
+                    str(tmp_path / "bad_ws"),
+                ]
+            )
+        )
+
+    plan_dir = tmp_path / "ws_plan"
+    plan_dir.mkdir()
+    (plan_dir / "TILES.json").write_text(
+        json.dumps(
+            dict(
+                schema=scroll.PLAN_SCHEMA,
+                surface_model="winding-surface",
+                coarse=None,
+                overlap_nodes=16,
+                grid=dict(
+                    voxel_lo_zyx=[0, 0, 0],
+                    ratio=1,
+                    shape_zyx=[2, 2, 2],
+                    origin_zyx_um=[0.0, 0.0, 0.0],
+                    spacing_um=9.6,
+                ),
+                tiles=[],
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="--join coarse requires a plan with --coarse"):
+        scroll.merge(
+            scroll._parser().parse_args(
+                [
+                    "merge",
+                    str(plan_dir),
+                    "--join",
+                    "coarse",
+                    "--output",
+                    str(tmp_path / "bad_merge"),
+                ]
+            )
+        )
