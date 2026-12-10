@@ -246,19 +246,10 @@ def visible_gpus():
 AFV_APPLICATION_ID = 1447249475
 
 
-def split_afv(afv, boxes, out_dir, margin_um):
-    """Write one AFV per tile with every fibre whose stored bounds touch its µm box.
-
-    ``boxes`` maps tile id to (lo_xyz_um, hi_xyz_um). Fibres are copied whole with their
-    blocks, bounds index and original metadata, so ``run`` still clips them exactly to
-    its ROI; only the per-tile scan of the full scroll AFV is avoided. Counts in the
-    copied header are updated and a ``scroll_split`` provenance key is added.
-    """
+def _afv_geometry_and_bounds(afv, geometry_path=None):
     import sqlite3
 
     afv = Path(afv).resolve()
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     source_sha = file_sha(afv)
     uri = afv.as_uri() + "?mode=ro&immutable=1"
     src = sqlite3.connect(uri, uri=True)
@@ -267,10 +258,37 @@ def split_afv(afv, boxes, out_dir, margin_um):
             raise ValueError("not an AFV v1 file")
         header = {k: v for k, v in src.execute("SELECT key,value FROM metadata")}
         frame = json.loads(header.get("frame", "{}"))
-        origin = np.asarray(frame.get("origin_xyz_um", [np.nan] * 3), float)
-        spacing = np.asarray(frame.get("spacing_xyz_um", [np.nan] * 3), float)
-        if not (np.isfinite(origin).all() and np.isfinite(spacing).all() and (spacing > 0).all()):
-            raise ValueError("splitting needs an AFV with an embedded µm frame")
+        geom = (
+            json.loads(Path(geometry_path).expanduser().resolve().read_text())
+            if geometry_path is not None
+            else None
+        )
+        origin_raw = (
+            frame["origin_xyz_um"]
+            if "origin_xyz_um" in frame
+            else (geom or {}).get("origin_xyz_um")
+        )
+        spacing_raw = (
+            frame["spacing_xyz_um"]
+            if "spacing_xyz_um" in frame
+            else (geom or {}).get("spacing_xyz_um")
+        )
+        if origin_raw is None or spacing_raw is None:
+            raise ValueError(
+                "splitting needs an AFV with an embedded µm frame or --fibres-geometry"
+            )
+        origin = np.asarray(origin_raw, float)
+        spacing = np.asarray(spacing_raw, float)
+        if (
+            origin.shape != (3,)
+            or spacing.shape != (3,)
+            or not (
+                np.isfinite(origin).all() and np.isfinite(spacing).all() and (spacing > 0).all()
+            )
+        ):
+            raise ValueError(
+                "splitting needs an AFV with an embedded µm frame or --fibres-geometry"
+            )
         schema = [
             sql
             for (name, sql) in src.execute(
@@ -300,6 +318,58 @@ def split_afv(afv, boxes, out_dir, margin_um):
         page_size = src.execute("PRAGMA page_size").fetchone()[0]
     finally:
         src.close()
+    return dict(
+        afv=afv,
+        uri=uri,
+        source_sha=source_sha,
+        origin=origin,
+        spacing=spacing,
+        schema=schema,
+        has_bounds=has_bounds,
+        bounds=bounds,
+        page_size=page_size,
+    )
+
+
+def _afv_box_supported(info, lo_um, hi_um, margin_um):
+    bounds = info["bounds"]
+    if not len(bounds):
+        return False
+    origin, spacing = info["origin"], info["spacing"]
+    lo = (np.asarray(lo_um) - margin_um - origin) / spacing
+    hi = (np.asarray(hi_um) + margin_um - origin) / spacing
+    pick = (
+        (bounds[:, 2] >= lo[0]) & (bounds[:, 1] <= hi[0])
+        & (bounds[:, 4] >= lo[1]) & (bounds[:, 3] <= hi[1])
+        & (bounds[:, 6] >= lo[2]) & (bounds[:, 5] <= hi[2])
+    )  # fmt: skip
+    return bool(pick.any())
+
+
+def split_afv(afv, boxes, out_dir, margin_um, *, geometry_path=None, precomputed=None):
+    """Write one AFV per tile with every fibre whose stored bounds touch its µm box.
+
+    ``boxes`` maps tile id to (lo_xyz_um, hi_xyz_um). Fibres are copied whole with their
+    blocks, bounds index and original metadata, so ``run`` still clips them exactly to
+    its ROI; only the per-tile scan of the full scroll AFV is avoided. Counts in the
+    copied header are updated and a ``scroll_split`` provenance key is added.
+    """
+    import sqlite3
+
+    info = (
+        precomputed
+        if precomputed is not None
+        else _afv_geometry_and_bounds(afv, geometry_path=geometry_path)
+    )
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    origin, spacing = info["origin"], info["spacing"]
+    bounds = info["bounds"]
+    schema = info["schema"]
+    has_bounds = info["has_bounds"]
+    page_size = info["page_size"]
+    source_sha = info["source_sha"]
+    uri = info["uri"]
     counts = {}
     for tile_id, (lo_um, hi_um) in boxes.items():
         lo = (np.asarray(lo_um) - margin_um - origin) / spacing
@@ -367,9 +437,45 @@ def split_afv(afv, boxes, out_dir, margin_um):
     return counts
 
 
+_WINDING_PLAN_FLAGS = (
+    ("winding_model_path", "--winding-model-path", lambda v: str(Path(v).resolve())),
+    ("winding_tiles", "--winding-tiles", lambda v: str(Path(v).resolve())),
+    ("winding_tile_size", "--winding-tile-size", str),
+    ("winding_tile_stride", "--winding-tile-stride", str),
+    ("phase_pair_weight", "--phase-pair-weight", repr),
+    ("max_phase_span_turns", "--max-phase-span-turns", repr),
+    ("embedding_pair_weight", "--embedding-pair-weight", repr),
+    ("embedding_min_cosine", "--embedding-min-cosine", repr),
+    ("afv_cut_phase_turns", "--afv-cut-phase-turns", repr),
+    ("afv_cut_min_cosine", "--afv-cut-min-cosine", repr),
+)
+
+
 def plan(args):
     from .surface_sources import FieldSource
     from .workflow import open_volume
+
+    surface_model = getattr(args, "surface_model", "lasagna")
+    if surface_model not in ("lasagna", "winding-surface"):
+        raise ValueError("invalid --surface-model")
+    winding_set = [
+        attr for attr, _, _ in _WINDING_PLAN_FLAGS if getattr(args, attr, None) is not None
+    ]
+    if surface_model == "lasagna":
+        if not getattr(args, "coarse", None) or not getattr(args, "lasagna_input", None):
+            raise ValueError("lasagna scroll plans require --coarse and --lasagna-input")
+        if winding_set:
+            raise ValueError("--surface-model lasagna conflicts with winding-surface options")
+    else:
+        if getattr(args, "lasagna_input", None):
+            raise ValueError("--surface-model winding-surface conflicts with --lasagna-input")
+        if getattr(args, "winding_tiles", None) and any(
+            getattr(args, k, None) is not None
+            for k in ("winding_model_path", "winding_tile_size", "winding_tile_stride")
+        ):
+            raise ValueError(
+                "--winding-tiles conflicts with --winding-model-path, --winding-tile-size and --winding-tile-stride"
+            )
 
     output = Path(args.output).resolve()
     if output.exists():
@@ -387,7 +493,11 @@ def plan(args):
         if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0):
             raise ValueError("scroll tiles require isotropic CT spacing")
         ratio = _integer_ratio(args.field_spacing_um, float(spacing[0]))
-        stride = args.stride if args.stride is not None else ratio
+        stride = (
+            args.stride
+            if args.stride is not None
+            else (1 if surface_model == "winding-surface" else ratio)
+        )
         if ratio % stride:
             raise ValueError("--stride must divide the field/CT spacing ratio")
         shape = list(volume.shape)
@@ -410,21 +520,31 @@ def plan(args):
         close = getattr(volume, "close", None)
         if close:
             close()
-    coarse_dir = Path(args.coarse).resolve()
-    coarse_meta = _json(coarse_dir / "FIELD.json")
-    coarse = FieldSource(
-        dict(
-            kind="chunks",
-            path=str(coarse_dir / "field/CHECKPOINT.json"),
-            sha256=coarse_meta["checkpoint_sha256"],
-            support_policy="observed",
-        ),
-        coarse_meta["geometry"],
-        # Hold the decoded coarse in memory across tiles: a one-block coarse is a single
-        # chunk (PHerc0175A: 625 x 404 x 482 nodes, ~1.1 GB decoded); with a smaller budget
-        # every tile decoded it again (336 tiles: 48 min of planning instead of seconds).
-        cache_bytes=4 << 30,
+
+    coarse_dir = Path(args.coarse).resolve() if getattr(args, "coarse", None) else None
+    coarse_meta = _json(coarse_dir / "FIELD.json") if coarse_dir is not None else None
+    coarse = (
+        FieldSource(
+            dict(
+                kind="chunks",
+                path=str(coarse_dir / "field/CHECKPOINT.json"),
+                sha256=coarse_meta["checkpoint_sha256"],
+                support_policy="observed",
+            ),
+            coarse_meta["geometry"],
+            # Hold the decoded coarse in memory across tiles: a one-block coarse is a single
+            # chunk (PHerc0175A: 625 x 404 x 482 nodes, ~1.1 GB decoded); with a smaller budget
+            # every tile decoded it again (336 tiles: 48 min of planning instead of seconds).
+            cache_bytes=4 << 30,
+        )
+        if coarse_dir is not None
+        else None
     )
+    afv_geom = getattr(args, "fibres_geometry", None)
+    afv_precomputed = (
+        _afv_geometry_and_bounds(args.fibres, geometry_path=afv_geom) if coarse is None else None
+    )
+
     tile_memory = None
     tile_nodes = args.tile_nodes
     if str(tile_nodes) == "auto":
@@ -465,8 +585,35 @@ def plan(args):
         else ("jacobi" if args.tile_preconditioner == "auto" else args.tile_preconditioner)
     )
     axes = [tile_ranges(n, tile_nodes, args.overlap_nodes) for n in grid["shape_zyx"]]
+    grid_origin_xyz = np.asarray(grid["origin_zyx_um"])[::-1]
+    margin_um = 2 * grid["spacing_um"]
     tiles = []
-    with coarse:
+    if coarse is not None:
+        with coarse:
+            for key in itertools.product(*(range(len(a)) for a in axes)):
+                nodes_lo = [axes[i][k]["nodes"][0] for i, k in enumerate(key)]
+                nodes_hi = [axes[i][k]["nodes"][1] for i, k in enumerate(key)]
+                core_lo = [axes[i][k]["core"][0] for i, k in enumerate(key)]
+                core_hi = [axes[i][k]["core"][1] for i, k in enumerate(key)]
+                roi = []
+                for i in range(3):
+                    start = grid["voxel_lo_zyx"][i] + nodes_lo[i] * ratio
+                    roi += [start, grid["voxel_lo_zyx"][i] + nodes_hi[i] * ratio + 1]
+                tiles.append(
+                    dict(
+                        id="-".join(f"{k:03d}" for k in key),
+                        key=list(key),
+                        nodes_lo=nodes_lo,
+                        nodes_hi=nodes_hi,
+                        core_lo=core_lo,
+                        core_hi=core_hi,
+                        roi=roi,
+                        supported=_coarse_supported(
+                            (coarse, coarse_meta["geometry"]), grid, nodes_lo, nodes_hi
+                        ),
+                    )
+                )
+    else:
         for key in itertools.product(*(range(len(a)) for a in axes)):
             nodes_lo = [axes[i][k]["nodes"][0] for i, k in enumerate(key)]
             nodes_hi = [axes[i][k]["nodes"][1] for i, k in enumerate(key)]
@@ -476,6 +623,8 @@ def plan(args):
             for i in range(3):
                 start = grid["voxel_lo_zyx"][i] + nodes_lo[i] * ratio
                 roi += [start, grid["voxel_lo_zyx"][i] + nodes_hi[i] * ratio + 1]
+            t_lo_um = grid_origin_xyz + np.asarray(nodes_lo)[::-1] * grid["spacing_um"]
+            t_hi_um = grid_origin_xyz + np.asarray(nodes_hi)[::-1] * grid["spacing_um"]
             tiles.append(
                 dict(
                     id="-".join(f"{k:03d}" for k in key),
@@ -485,29 +634,60 @@ def plan(args):
                     core_lo=core_lo,
                     core_hi=core_hi,
                     roi=roi,
-                    supported=_coarse_supported(
-                        (coarse, coarse_meta["geometry"]), grid, nodes_lo, nodes_hi
-                    ),
+                    supported=_afv_box_supported(afv_precomputed, t_lo_um, t_hi_um, margin_um),
                 )
             )
-    run_args = [
-        "--source", str(args.source),
-        "--voxel-um", repr(args.voxel_um),
-        "--level", str(args.level),
-        "--stride", str(stride),
-        "--field-spacing-um", repr(args.field_spacing_um),
-        "--fibres", str(Path(args.fibres).resolve()),
-        "--lasagna-input", str(Path(args.lasagna_input).resolve()),
-        "--field-prior", str(coarse_dir),
-        "--field-scope", "supported",
-        # Tiles orient sheets from the scroll centre and use the coarse's spacing.
-        "--field-prior-calibration", "inherit",
-        "--sweeps", str(1 if tile_memory else args.sweeps),
-        "--device", args.device,
-        "--threads", str(args.threads),
-        "--import-workers", str(args.import_workers),
-        "--until", "field",
-    ]  # fmt: skip
+    if surface_model == "lasagna":
+        run_args = [
+            "--source", str(args.source),
+            "--voxel-um", repr(args.voxel_um),
+            "--level", str(args.level),
+            "--stride", str(stride),
+            "--field-spacing-um", repr(args.field_spacing_um),
+            "--fibres", str(Path(args.fibres).resolve()),
+            "--lasagna-input", str(Path(args.lasagna_input).resolve()),
+            "--field-prior", str(coarse_dir),
+            "--field-scope", "supported",
+            # Tiles orient sheets from the scroll centre and use the coarse's spacing.
+            "--field-prior-calibration", "inherit",
+            "--sweeps", str(1 if tile_memory else args.sweeps),
+            "--device", args.device,
+            "--threads", str(args.threads),
+            "--import-workers", str(args.import_workers),
+            "--until", "field",
+        ]  # fmt: skip
+        if afv_geom:
+            run_args += ["--fibres-geometry", str(Path(afv_geom).resolve())]
+    else:
+        run_args = [
+            "--source", str(args.source),
+            "--voxel-um", repr(args.voxel_um),
+            "--level", str(args.level),
+            "--stride", str(stride),
+            "--field-spacing-um", repr(args.field_spacing_um),
+            "--prediction", "winding-surface",
+            "--field-orientation", "tile-sync",
+            "--fibres", str(Path(args.fibres).resolve()),
+        ]  # fmt: skip
+        if afv_geom:
+            run_args += ["--fibres-geometry", str(Path(afv_geom).resolve())]
+        if coarse_dir is not None:
+            run_args += [
+                "--field-prior", str(coarse_dir),
+                "--field-scope", "supported",
+                "--field-prior-calibration", "inherit",
+            ]  # fmt: skip
+        for attr, flag, fmt in _WINDING_PLAN_FLAGS:
+            val = getattr(args, attr, None)
+            if val is not None:
+                run_args += [flag, fmt(val)]
+        run_args += [
+            "--sweeps", str(1 if tile_memory else args.sweeps),
+            "--device", args.device,
+            "--threads", str(args.threads),
+            "--import-workers", str(args.import_workers),
+            "--until", "field",
+        ]  # fmt: skip
     if tile_memory:
         # One block per tile: the largest tile edge is the solver block.
         edge = max(t["nodes_hi"][i] - t["nodes_lo"][i] + 1 for t in tiles for i in range(3))
@@ -526,10 +706,16 @@ def plan(args):
         tile_nodes=tile_nodes,
         overlap_nodes=args.overlap_nodes,
         tile_memory=tile_memory,
-        coarse=dict(path=str(coarse_dir), checkpoint_sha256=coarse_meta["checkpoint_sha256"]),
+        coarse=(
+            dict(path=str(coarse_dir), checkpoint_sha256=coarse_meta["checkpoint_sha256"])
+            if coarse_dir is not None
+            else None
+        ),
         run_args=run_args,
         tiles=tiles,
     )
+    if surface_model == "winding-surface":
+        document["surface_model"] = "winding-surface"
     output.mkdir(parents=True)
     supported_tiles = [t for t in tiles if t["supported"]]
     if args.split_fibres and supported_tiles:
@@ -541,7 +727,14 @@ def plan(args):
             )
             for t in supported_tiles
         }
-        split = split_afv(args.fibres, boxes, output / "fibres", 2 * grid["spacing_um"])
+        split = split_afv(
+            args.fibres,
+            boxes,
+            output / "fibres",
+            margin_um,
+            geometry_path=afv_geom,
+            precomputed=afv_precomputed,
+        )
         for tile in supported_tiles:
             tile["fibres"] = split[tile["id"]]
     atomic_json(output / "TILES.json", document)
@@ -590,6 +783,14 @@ def _tile_prepared(run, until):
     return until in state.get("stages", {})
 
 
+def _cleanup_tile_surface_cache(run):
+    tiles_dir = Path(run) / "winding-surface-source" / "tiles"
+    if not tiles_dir.is_dir():
+        return
+    for item in tiles_dir.glob("*.npz"):
+        item.unlink(missing_ok=True)
+
+
 def run_tiles(args):
     root = Path(args.plan).resolve()
     document = _json(root / "TILES.json")
@@ -603,6 +804,7 @@ def run_tiles(args):
         list(args.executable) if args.executable else [sys.executable, "-m", "winding_field"]
     )
     run_args = list(document.get("run_args", []))
+    cleanup_surface = bool(getattr(args, "cleanup_surface_cache", False))
     on_cpu = "--device" in run_args and run_args[run_args.index("--device") + 1].startswith("cpu")
     if args.gpus is not None:
         gpus = [g.strip() for g in args.gpus.split(",") if g.strip()]
@@ -631,6 +833,8 @@ def run_tiles(args):
                 tile = pending.pop(0)
                 run = root / "tiles" / tile["id"]
                 if _tile_done(run):
+                    if cleanup_surface:
+                        _cleanup_tile_surface_cache(run)
                     results[tile["id"]] = "DONE"
                     continue
                 if (run / "RUN.json").exists():
@@ -680,6 +884,8 @@ def run_tiles(args):
                 run = root / "tiles" / tile_id
                 if _tile_done(run):
                     state = "DONE"
+                    if cleanup_surface:
+                        _cleanup_tile_surface_cache(run)
                 elif code == 0 and _tile_prepared(run, until):
                     state = "PREPARED"
                 else:
@@ -843,6 +1049,417 @@ def tile_correction(task):
         tile.close()
 
 
+def _tile_sign(tile_id):
+    return float(_WORKER["corrections"].get(tile_id, {}).get("affine", {}).get("sign", 1))
+
+
+def _join_map(fn, tasks, workers):
+    if not tasks:
+        return []
+    count = max(1, int(workers or 1))
+    if count <= 1 or len(tasks) <= 1:
+        return [fn(task) for task in tasks]
+    import concurrent.futures
+    import multiprocessing as mp
+
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=min(count, len(tasks)),
+        mp_context=mp.get_context("spawn"),
+    ) as pool:
+        return list(pool.map(fn, tasks))
+
+
+def _observed_gradient(values, seen, spacing_xyz):
+    vals = np.asarray(values, dtype=np.float64)
+    mask = np.asarray(seen, dtype=bool) & np.isfinite(vals)
+    spacing_zyx = np.asarray(spacing_xyz, dtype=np.float64)[::-1]
+    grad_zyx = np.zeros(vals.shape + (3,), dtype=np.float64)
+    ok = mask.copy()
+    for axis in range(3):
+        n = vals.shape[axis]
+        step = float(spacing_zyx[axis])
+        if n < 2 or step <= 0.0:
+            ok.fill(False)
+            break
+        d = np.zeros_like(vals)
+        axis_ok = np.zeros(vals.shape, dtype=bool)
+        if n >= 3:
+            c_mid = tuple(slice(1, n - 1) if k == axis else slice(None) for k in range(3))
+            c_lo = tuple(slice(0, n - 2) if k == axis else slice(None) for k in range(3))
+            c_hi = tuple(slice(2, n) if k == axis else slice(None) for k in range(3))
+            both = mask[c_mid] & mask[c_lo] & mask[c_hi]
+            d[c_mid] = np.where(both, (vals[c_hi] - vals[c_lo]) / (2.0 * step), 0.0)
+            axis_ok[c_mid] = both
+        f_lo = tuple(slice(0, n - 1) if k == axis else slice(None) for k in range(3))
+        f_hi = tuple(slice(1, n) if k == axis else slice(None) for k in range(3))
+        diff_fwd = vals[f_hi] - vals[f_lo]
+        fwd = mask[f_lo] & mask[f_hi] & ~axis_ok[f_lo]
+        d[f_lo] = np.where(fwd, diff_fwd / step, d[f_lo])
+        axis_ok[f_lo] |= fwd
+        bwd = mask[f_lo] & mask[f_hi] & ~axis_ok[f_hi]
+        d[f_hi] = np.where(bwd, diff_fwd / step, d[f_hi])
+        axis_ok[f_hi] |= bwd
+        grad_zyx[..., axis] = d
+        ok &= axis_ok
+    return grad_zyx[..., ::-1], ok
+
+
+def pair_sign_coupling(task):
+    plan_root, first, second, grid = task
+    overlap_lo = np.maximum(first["nodes_lo"], second["nodes_lo"])
+    overlap_hi = np.minimum(first["nodes_hi"], second["nodes_hi"])
+    ext = overlap_hi - overlap_lo + 1
+    if (ext < 2).any():
+        return None
+    ta, tb = _Tile(plan_root, first, grid), _Tile(plan_root, second, grid)
+    a_off = overlap_lo - ta.lo
+    b_off = overlap_lo - tb.lo
+    block = 128
+    cos_sum = 0.0
+    dot_sum = 0.0
+    count = 0
+    try:
+        for z0 in range(0, int(ext[0]), block):
+            for y0 in range(0, int(ext[1]), block):
+                for x0 in range(0, int(ext[2]), block):
+                    blk_lo = np.array([z0, y0, x0], dtype=np.int64)
+                    blk_hi = np.minimum(blk_lo + block, ext)
+                    pad_lo = np.maximum(blk_lo - 1, 0)
+                    pad_hi = np.minimum(blk_hi + 1, ext)
+                    va, sa = ta.observed.read((a_off + pad_lo).tolist(), (a_off + pad_hi).tolist())
+                    if not sa.any():
+                        continue
+                    vb, sb = tb.observed.read((b_off + pad_lo).tolist(), (b_off + pad_hi).tolist())
+                    if not (sa & sb).any():
+                        continue
+                    ga, oka = _observed_gradient(va, sa, ta.geometry["spacing_xyz"])
+                    gb, okb = _observed_gradient(vb, sb, tb.geometry["spacing_xyz"])
+                    sub = tuple(
+                        slice(int(blk_lo[k] - pad_lo[k]), int(blk_hi[k] - pad_lo[k]))
+                        for k in range(3)
+                    )
+                    valid = oka[sub] & okb[sub]
+                    if not valid.any():
+                        continue
+                    ga_v = ga[sub][valid]
+                    gb_v = gb[sub][valid]
+                    na = np.linalg.norm(ga_v, axis=-1)
+                    nb = np.linalg.norm(gb_v, axis=-1)
+                    good = (na > 1e-9) & (nb > 1e-9)
+                    if not good.any():
+                        continue
+                    dots = np.sum(ga_v[good] * gb_v[good], axis=-1)
+                    cos = np.clip(dots / (na[good] * nb[good]), -1.0, 1.0)
+                    cos_sum += float(cos.sum())
+                    dot_sum += float(dots.sum())
+                    count += int(good.sum())
+    finally:
+        ta.close()
+        tb.close()
+    if count == 0 or abs(cos_sum) <= 1e-9:
+        return None
+    return first["id"], second["id"], cos_sum, count, dot_sum
+
+
+def _tile_anchor_stats(task):
+    from .field_prior import FieldPrior
+
+    plan_root, tile_info, grid, coarse_dir = task
+    tile = _Tile(plan_root, tile_info, grid)
+    prior = FieldPrior(coarse_dir, tile.geometry, tile.prepared.get("source"))
+    cos_sum = 0.0
+    count = 0
+    try:
+        shape = np.asarray(tile.geometry["shape_zyx"], dtype=np.int64)
+        spacing = np.asarray(tile.geometry["spacing_xyz"], dtype=np.float64)
+        origin = np.asarray(tile.geometry["origin_xyz"], dtype=np.float64)
+        for key in tile.chunks:
+            lo = np.asarray(key, dtype=np.int64) * tile.chunk
+            hi = np.minimum(lo + tile.chunk, shape)
+            pad_lo = np.maximum(lo - 1, 0)
+            pad_hi = np.minimum(hi + 1, shape)
+            values, seen = tile.observed.read(pad_lo.tolist(), pad_hi.tolist())
+            if not seen.any():
+                continue
+            grad, ok = _observed_gradient(values, seen, spacing)
+            sub = tuple(slice(int(lo[k] - pad_lo[k]), int(hi[k] - pad_lo[k])) for k in range(3))
+            grad = grad[sub]
+            ok = ok[sub]
+            zyx = np.argwhere(ok)
+            if len(zyx) == 0:
+                continue
+            stride = max(1, len(zyx) // 2048)
+            zyx_s = zyx[::stride]
+            g_s = grad[zyx_s[:, 0], zyx_s[:, 1], zyx_s[:, 2]]
+            na = np.linalg.norm(g_s, axis=-1)
+            nz = na > 1e-9
+            if not nz.any():
+                continue
+            zyx_s = zyx_s[nz]
+            g_s = g_s[nz]
+            na = na[nz]
+            xyz = (zyx_s[:, ::-1] + lo[::-1]) * spacing + origin
+            g_prior, defined = prior.gradient(xyz)
+            g_prior = np.asarray(g_prior, dtype=np.float64)
+            mask = np.asarray(defined, dtype=bool) & np.all(np.isfinite(g_prior), axis=-1)
+            if not mask.any():
+                continue
+            nb = np.linalg.norm(g_prior[mask], axis=-1)
+            good = nb > 1e-9
+            if not good.any():
+                continue
+            dots = np.sum(g_s[mask][good] * g_prior[mask][good], axis=-1)
+            cos = np.clip(dots / (na[mask][good] * nb[good]), -1.0, 1.0)
+            cos_sum += float(cos.sum()) * stride
+            count += int(good.sum()) * stride
+    finally:
+        prior.close()
+        tile.close()
+    return tile_info["id"], cos_sum, count
+
+
+def _tile_radial_flux(task):
+    plan_root, tile_info, grid = task
+    tile = _Tile(plan_root, tile_info, grid)
+    count = 0
+    sum_pos = np.zeros(3, dtype=np.float64)
+    sum_u = np.zeros(3, dtype=np.float64)
+    sum_u_dot_r_xy = 0.0
+    sum_u_dot_r_xyz = 0.0
+    try:
+        shape = np.asarray(tile.geometry["shape_zyx"], dtype=np.int64)
+        spacing = np.asarray(tile.geometry["spacing_xyz"], dtype=np.float64)
+        origin = np.asarray(tile.geometry["origin_xyz"], dtype=np.float64)
+        grid_center = np.asarray(grid["origin_zyx_um"], dtype=np.float64)[::-1] + 0.5 * (
+            np.asarray(grid["shape_zyx"], dtype=np.float64)[::-1] - 1.0
+        ) * float(grid["spacing_um"])
+        for key in tile.chunks:
+            lo = np.asarray(key, dtype=np.int64) * tile.chunk
+            hi = np.minimum(lo + tile.chunk, shape)
+            pad_lo = np.maximum(lo - 1, 0)
+            pad_hi = np.minimum(hi + 1, shape)
+            values, seen = tile.observed.read(pad_lo.tolist(), pad_hi.tolist())
+            if not seen.any():
+                continue
+            grad, ok = _observed_gradient(values, seen, spacing)
+            sub = tuple(slice(int(lo[k] - pad_lo[k]), int(hi[k] - pad_lo[k])) for k in range(3))
+            grad = grad[sub]
+            ok = ok[sub]
+            zyx = np.argwhere(ok)
+            if len(zyx) == 0:
+                continue
+            g = grad[zyx[:, 0], zyx[:, 1], zyx[:, 2]]
+            norm = np.linalg.norm(g, axis=-1)
+            nz = norm > 1e-9
+            if not nz.any():
+                continue
+            zyx = zyx[nz]
+            u = g[nz] / norm[nz, None]
+            xyz = (zyx[:, ::-1] + lo[::-1]) * spacing + origin
+            rel = xyz - grid_center
+            count += len(rel)
+            sum_pos += rel.sum(axis=0)
+            sum_u += u.sum(axis=0)
+            sum_u_dot_r_xy += float(np.sum(u[:, 0] * rel[:, 0] + u[:, 1] * rel[:, 1]))
+            sum_u_dot_r_xyz += float(np.sum(u * rel))
+    finally:
+        tile.close()
+    return (
+        tile_info["id"],
+        count,
+        sum_pos.tolist(),
+        sum_u.tolist(),
+        sum_u_dot_r_xy,
+        sum_u_dot_r_xyz,
+    )
+
+
+def _solve_component_z2_signs(count, edges):
+    if count <= 1:
+        return [1] * count, dict(solver="trivial", frustrated=0)
+    from winding_surface_observations import synchronize_tile_signs
+
+    from . import winding_surface
+
+    couplings: dict[tuple[int, int], float] = {}
+    for u, v, w, _cnt in edges:
+        a, b = (int(u), int(v)) if int(u) < int(v) else (int(v), int(u))
+        if a != b and float(w) != 0.0:
+            couplings[(a, b)] = couplings.get((a, b), 0.0) + float(w)
+    if not couplings:
+        return [1] * count, dict(solver="trivial")
+    if count > 2048:
+        signs = winding_surface._solve_large_component_z2(couplings, list(range(count)))
+        return [1 if int(s) >= 0 else -1 for s in signs], dict(solver="sparse_spectral")
+    stubs = [winding_surface._TileIdStub(str(i)) for i in range(count)]
+    signs_raw, _audit = synchronize_tile_signs(
+        stubs, mode="tile_sync", pairwise_couplings=couplings
+    )
+    return [1 if int(s) >= 0 else -1 for s in signs_raw], dict(solver="dense_spectral")
+
+
+def _sync_join_signs(plan_root, tiles, grid, workers, coarse_dir):
+    if not tiles:
+        return {}, dict(
+            enabled=True,
+            tiles=0,
+            pairs_tested=0,
+            pairs_coupled=0,
+            components=0,
+            flipped_tiles=0,
+            anchor_source="coarse" if coarse_dir is not None else "radial_flux",
+            signs={},
+        )
+    index = {t["id"]: k for k, t in enumerate(tiles)}
+    pair_tasks = [
+        (str(plan_root), a, b, grid)
+        for a, b in itertools.combinations(tiles, 2)
+        if (np.asarray(a["nodes_lo"]) <= b["nodes_hi"]).all()
+        and (np.asarray(b["nodes_lo"]) <= a["nodes_hi"]).all()
+    ]
+    raw_couplings = _join_map(pair_sign_coupling, pair_tasks, workers)
+    couplings = [c for c in raw_couplings if c is not None]
+    adj = [[] for _ in range(len(tiles))]
+    edge_tuples = []
+    for aid, bid, cos_sum, cnt, _dot_sum in couplings:
+        u, v = index[aid], index[bid]
+        adj[u].append(v)
+        adj[v].append(u)
+        edge_tuples.append((u, v, cos_sum, cnt))
+    visited = [False] * len(tiles)
+    components = []
+    for start in range(len(tiles)):
+        if visited[start]:
+            continue
+        comp = []
+        stack = [start]
+        visited[start] = True
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if not visited[nxt]:
+                    visited[nxt] = True
+                    stack.append(nxt)
+        comp.sort()
+        components.append(comp)
+    comp_id = [0] * len(tiles)
+    for cid, comp in enumerate(components):
+        for g in comp:
+            comp_id[g] = cid
+    comp_edges = [[] for _ in components]
+    for u, v, w, cnt in edge_tuples:
+        cid = comp_id[u]
+        comp_edges[cid].append((u, v, w, cnt))
+    rel_signs = [1] * len(tiles)
+    solver_modes = []
+    for cid, comp in enumerate(components):
+        loc = {g: i for i, g in enumerate(comp)}
+        local_edges = [(loc[u], loc[v], w, cnt) for u, v, w, cnt in comp_edges[cid]]
+        local_signs, meta = _solve_component_z2_signs(len(comp), local_edges)
+        solver_modes.append(meta["solver"])
+        for g, s in zip(comp, local_signs, strict=True):
+            rel_signs[g] = s
+
+    anchor_map = {}
+    if coarse_dir is not None:
+        anchor_tasks = [(str(plan_root), t, grid, str(coarse_dir)) for t in tiles]
+        for tid, score, cnt in _join_map(_tile_anchor_stats, anchor_tasks, workers):
+            anchor_map[tid] = (score, cnt)
+
+    flux_map = None
+    center_xy = np.zeros(2, dtype=np.float64)
+    center_xyz = np.zeros(3, dtype=np.float64)
+
+    def _ensure_flux():
+        nonlocal flux_map, center_xy, center_xyz
+        if flux_map is not None:
+            return
+        flux_map = {}
+        tot_cnt = 0
+        tot_pos = np.zeros(3, dtype=np.float64)
+        for tid, cnt, pos, u, xy, xyz in _join_map(
+            _tile_radial_flux, [(str(plan_root), t, grid) for t in tiles], workers
+        ):
+            flux_map[tid] = (
+                cnt,
+                np.asarray(u, dtype=np.float64),
+                float(xy),
+                float(xyz),
+            )
+            tot_cnt += cnt
+            tot_pos += np.asarray(pos, dtype=np.float64)
+        if tot_cnt > 0:
+            center_xyz = tot_pos / float(tot_cnt)
+            center_xy = center_xyz[:2]
+
+    if coarse_dir is None:
+        _ensure_flux()
+
+    signs = {}
+    component_details = []
+    for cid, comp in enumerate(components):
+        comp_flip = None
+        anchor_used = "canonical"
+        if coarse_dir is not None:
+            c_score = sum(rel_signs[g] * anchor_map[tiles[g]["id"]][0] for g in comp)
+            c_cnt = sum(anchor_map[tiles[g]["id"]][1] for g in comp)
+            if c_cnt > 0 and abs(c_score) > 1e-9:
+                comp_flip = 1 if c_score >= 0.0 else -1
+                anchor_used = "coarse"
+        if comp_flip is None:
+            _ensure_flux()
+            flux_xy = 0.0
+            flux_3d = 0.0
+            comp_cnt = 0
+            comp_u = np.zeros(3, dtype=np.float64)
+            for g in comp:
+                cnt, sum_u, dot_xy, dot_xyz = flux_map[tiles[g]["id"]]
+                comp_cnt += cnt
+                comp_u += rel_signs[g] * sum_u
+                flux_xy += rel_signs[g] * (dot_xy - float(np.dot(center_xy, sum_u[:2])))
+                flux_3d += rel_signs[g] * (dot_xyz - float(np.dot(center_xyz, sum_u)))
+            radial_tol = 1e-3 * comp_cnt * float(grid["spacing_um"])
+            if abs(flux_xy) > radial_tol:
+                comp_flip = 1 if flux_xy >= 0.0 else -1
+                anchor_used = "radial_xy"
+            elif abs(flux_3d) > radial_tol:
+                comp_flip = 1 if flux_3d >= 0.0 else -1
+                anchor_used = "radial_3d"
+            elif comp_cnt > 0 and float(np.linalg.norm(comp_u)) > 1e-6 * comp_cnt:
+                axis = int(np.argmax(np.abs(comp_u)))
+                comp_flip = 1 if comp_u[axis] >= 0.0 else -1
+                anchor_used = "planar_axis"
+            else:
+                comp_flip = rel_signs[comp[0]]
+                anchor_used = "canonical"
+        for g in comp:
+            signs[tiles[g]["id"]] = int(comp_flip * rel_signs[g])
+        component_details.append(
+            dict(
+                size=len(comp),
+                anchor=anchor_used,
+                solver=solver_modes[cid],
+                flipped=int(sum(1 for g in comp if signs[tiles[g]["id"]] < 0)),
+            )
+        )
+    frustrated = sum(
+        1 for u, v, w, _cnt in edge_tuples if signs[tiles[u]["id"]] * signs[tiles[v]["id"]] * w < 0
+    )
+    return signs, dict(
+        enabled=True,
+        tiles=len(tiles),
+        pairs_tested=len(pair_tasks),
+        pairs_coupled=len(couplings),
+        components=len(components),
+        frustrated_pairs=int(frustrated),
+        flipped_tiles=int(sum(1 for v in signs.values() if v < 0)),
+        anchor_source="coarse" if coarse_dir is not None else "radial_flux",
+        component_details=component_details,
+        signs=signs,
+    )
+
+
 JOIN_STEP = 4
 JOIN_MINIMUM = 16
 JOIN_TILT_WEIGHT = 0.1
@@ -856,7 +1473,12 @@ def pair_moments(task):
     Nodes are taken every JOIN_STEP on the global grid; positions are measured from each
     tile's centre in half-tiles, so the four unknowns of a tile have comparable scale.
     """
-    plan_root, first, second, grid = task
+    if len(task) == 4:
+        plan_root, first, second, grid = task
+        sign_a = 1
+        sign_b = 1
+    else:
+        plan_root, first, second, grid, sign_a, sign_b = task
     a, b = _Tile(plan_root, first, grid), _Tile(plan_root, second, grid)
     gram, rhs, count, square = np.zeros((8, 8)), np.zeros(8), 0, 0.0
     try:
@@ -894,7 +1516,7 @@ def pair_moments(task):
                 design[:, column + 1 : column + 4] = sign * (
                     (nodes - centre) / np.maximum((tile.hi - tile.lo) / 2, 1.0)
                 )
-            difference = (va - vb[pick])[seen]
+            difference = (float(sign_a) * va - float(sign_b) * vb[pick])[seen]
             gram += design.T @ design
             rhs += design.T @ difference
             count += len(difference)
@@ -905,7 +1527,15 @@ def pair_moments(task):
     return first["id"], second["id"], gram, rhs, count, square
 
 
-def join_tiles(plan_root, tiles, grid, workers, tilt_weight=JOIN_TILT_WEIGHT):
+def join_tiles(
+    plan_root,
+    tiles,
+    grid,
+    workers,
+    tilt_weight=JOIN_TILT_WEIGHT,
+    allow_sign_flip=False,
+    coarse_dir=None,
+):
     """One constant and one tilt per tile, from every overlap at once.
 
     A tile solved on its own follows the sheets inside it, but its level and a gentle
@@ -919,9 +1549,17 @@ def join_tiles(plan_root, tiles, grid, workers, tilt_weight=JOIN_TILT_WEIGHT):
     from scipy.sparse import coo_matrix, diags
     from scipy.sparse.linalg import spsolve
 
+    signs = {}
+    sign_sync = None
+    if allow_sign_flip:
+        signs, sign_sync = _sync_join_signs(plan_root, tiles, grid, workers, coarse_dir)
     index = {t["id"]: k for k, t in enumerate(tiles)}
     jobs = [
-        (str(plan_root), a, b, grid)
+        (
+            (str(plan_root), a, b, grid, signs[a["id"]], signs[b["id"]])
+            if allow_sign_flip
+            else (str(plan_root), a, b, grid)
+        )
         for a, b in itertools.combinations(tiles, 2)
         if (np.asarray(a["nodes_lo"]) <= b["nodes_hi"]).all()
         and (np.asarray(b["nodes_lo"]) <= a["nodes_hi"]).all()
@@ -964,14 +1602,15 @@ def join_tiles(plan_root, tiles, grid, workers, tilt_weight=JOIN_TILT_WEIGHT):
     for tile in tiles:
         constant, *tilt = solution[4 * index[tile["id"]] :][:4].tolist()
         extent = np.asarray(tile["nodes_hi"]) - tile["nodes_lo"]
-        corrections[tile["id"]] = dict(
-            affine=dict(
-                constant=constant,
-                tilt=tilt,
-                centre=(extent / 2).tolist(),
-                scale=np.maximum(extent / 2, 1.0).tolist(),
-            )
+        affine = dict(
+            constant=constant,
+            tilt=tilt,
+            centre=(extent / 2).tolist(),
+            scale=np.maximum(extent / 2, 1.0).tolist(),
         )
+        if allow_sign_flip:
+            affine["sign"] = int(signs[tile["id"]])
+        corrections[tile["id"]] = dict(affine=affine)
     summary = dict(
         method="overlap",
         step=JOIN_STEP,
@@ -984,6 +1623,8 @@ def join_tiles(plan_root, tiles, grid, workers, tilt_weight=JOIN_TILT_WEIGHT):
         if pairs
         else None,
     )
+    if allow_sign_flip:
+        summary = dict(summary, sign_sync=sign_sync)
     return corrections, summary
 
 
@@ -1067,7 +1708,7 @@ def _merge_chunk(task):
         _, seen = tile.observed.read(local_lo.tolist(), local_hi.tolist())
         if not stored.any():
             continue
-        values = values - _correction(tile_id, local_lo, local_hi)
+        values = _tile_sign(tile_id) * values - _correction(tile_id, local_lo, local_hi)
         axes = [np.arange(first[i], last[i]) for i in range(3)]
         w = (
             _ramp(axes[0], tile.lo[0], tile.hi[0], shape[0] - 1, width)[:, None, None]
@@ -1152,6 +1793,11 @@ def merge(args):
     output = Path(args.output).resolve()
     if output.exists():
         raise ValueError("merge output must be a new directory")
+    method = getattr(args, "join", "overlap")
+    if method not in JOINS:
+        raise ValueError("--join must be one of " + ", ".join(JOINS))
+    if method == "coarse" and document.get("coarse") is None:
+        raise ValueError("--join coarse requires a plan with --coarse")
     grid = document["grid"]
     tiles = [t for t in document["tiles"] if t["supported"]]
     missing = [t["id"] for t in tiles if not _tile_done(root / "tiles" / t["id"])]
@@ -1202,11 +1848,22 @@ def merge(args):
     started = time.time()
     corrections = {}
     join = None
-    method = getattr(args, "join", "overlap")
-    if method not in JOINS:
-        raise ValueError("--join must be one of " + ", ".join(JOINS))
     if method == "overlap":
-        corrections, join = join_tiles(root, tiles, grid, args.workers)
+        coarse_doc = document.get("coarse")
+        if document.get("surface_model") == "winding-surface" and coarse_doc is not None:
+            if (
+                file_sha(Path(coarse_doc["path"]) / "field/CHECKPOINT.json")
+                != coarse_doc["checkpoint_sha256"]
+            ):
+                raise ValueError("coarse field changed since the plan")
+        corrections, join = join_tiles(
+            root,
+            tiles,
+            grid,
+            args.workers,
+            allow_sign_flip=(document.get("surface_model") == "winding-surface"),
+            coarse_dir=(coarse_doc["path"] if coarse_doc else None),
+        )
     elif method == "coarse" and args.coarse_sigma_mm > 0:
         correction_dir = output / "corrections"
         correction_dir.mkdir()
@@ -1965,9 +2622,30 @@ def _parser():
         default=DEFAULT_OVERLAP,
         help=f"extra nodes per side (x{OVERLAP_STEP}, default {DEFAULT_OVERLAP})",
     )
-    p.add_argument("--coarse", required=True, help="completed coarse field run (the prior)")
+    p.add_argument(
+        "--surface-model",
+        choices=("lasagna", "winding-surface"),
+        default="lasagna",
+        help="surface prediction input for tiles: lasagna (default) or winding-surface",
+    )
+    p.add_argument("--coarse", default=None, help="completed coarse field run (the prior)")
     p.add_argument("--fibres", required=True)
-    p.add_argument("--lasagna-input", required=True)
+    p.add_argument(
+        "--fibres-geometry",
+        default=None,
+        help="optional geometry JSON for AFVs without header geometry (origin/spacing um)",
+    )
+    p.add_argument("--lasagna-input", default=None)
+    p.add_argument("--winding-model-path", default=None)
+    p.add_argument("--winding-tiles", default=None)
+    p.add_argument("--winding-tile-size", type=int, default=None)
+    p.add_argument("--winding-tile-stride", type=int, default=None)
+    p.add_argument("--phase-pair-weight", type=float, default=None)
+    p.add_argument("--max-phase-span-turns", type=float, default=None)
+    p.add_argument("--embedding-pair-weight", type=float, default=None)
+    p.add_argument("--embedding-min-cosine", type=float, default=None)
+    p.add_argument("--afv-cut-phase-turns", type=float, default=None)
+    p.add_argument("--afv-cut-min-cosine", type=float, default=None)
     p.add_argument("--sweeps", type=int, default=8)
     p.add_argument("--device", default="cuda")
     p.add_argument("--threads", type=int, default=2)
@@ -1999,6 +2677,11 @@ def _parser():
         "--cache",
         help="one CT cache shared by every tile (e.g. a prefetched level, with --run-arg "
         "--offline at plan time); default: a private cache per tile",
+    )
+    p.add_argument(
+        "--cleanup-surface-cache",
+        action="store_true",
+        help="remove each completed tile's inferred winding-surface cache after it finishes",
     )
 
     p = sub.add_parser("merge", help="blend completed tiles into one field checkpoint")
@@ -2141,7 +2824,10 @@ def main(argv=None):
             "source",
             "coarse",
             "fibres",
+            "fibres_geometry",
             "lasagna_input",
+            "winding_model_path",
+            "winding_tiles",
             "output",
             "plan",
             "mesh",
