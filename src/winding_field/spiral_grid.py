@@ -23,8 +23,10 @@ follows one physical sheet. The grid is a cylindrical unwrap, not a flattening.
 """
 
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, nullcontext
 import hashlib
 from importlib.metadata import version
+import itertools
 import json
 import math
 import os
@@ -35,7 +37,7 @@ import sqlite3
 import time
 
 import numpy as np
-from scipy import ndimage
+from scipy import fft, ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -53,6 +55,7 @@ from .spiral_orientation import (
     radial_w_sign,
     resolve_orientation,
 )
+from .surface_mesh import _format_lattice_keys, _prepare_tile, _tile_mesh_packed
 from .surface_sources import FieldSource, chunk_cache_floor
 from .util import atomic_json, file_sha
 
@@ -89,18 +92,19 @@ def _int(value, name, low, high):
     return value
 
 
-def _write_deterministic_npz(path, arrays, *, compressed=True):
+def _write_deterministic_npz(path, arrays, *, compressed=True, compresslevel=1):
     """Atomic NPZ writer with fixed ZIP timestamps so bytes depend only on arrays."""
     path = Path(path)
     part = path.with_name(f".{path.name}.part")
     mode = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
-    with zipfile.ZipFile(part, "w", compression=mode) as archive:
+    kw = {"compresslevel": compresslevel} if compressed else {}
+    with zipfile.ZipFile(part, "w", compression=mode, **kw) as archive:
         for name, array in arrays.items():
             buf = io.BytesIO()
             np.lib.format.write_array(buf, np.ascontiguousarray(array), allow_pickle=False)
             info = zipfile.ZipInfo(f"{name}.npy", date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = mode
-            archive.writestr(info, buf.getvalue())
+            archive.writestr(info, buf.getvalue(), **kw)
     os.replace(part, path)
 
 
@@ -128,10 +132,11 @@ def _write_tiled_tiff(path, array, *, fill=0):
             dtype=array.dtype,
             tile=(256, 256),
             compression="deflate",
+            compressionargs={"level": 1},
             photometric="minisblack",
             metadata=None,
             software=False,
-            maxworkers=1,
+            maxworkers=min(4, os.cpu_count() or 1),
         )
     os.replace(part, path)
 
@@ -338,16 +343,36 @@ class SpiralSource:
     def read(self, lo, hi):
         lo2, hi2 = [lo[0] + self.z0, lo[1], lo[2]], [hi[0] + self.z0, hi[1], hi[2]]
         values, valid = self.base.read(lo2, hi2)
+        if not valid.any():
+            return values, valid
         o, d = self.base.origin, self.base.spacing
         z = o[2] + np.arange(lo2[0], hi2[0])[:, None, None] * d[2]
         y = o[1] + np.arange(lo2[1], hi2[1])[None, :, None] * d[1]
         x = o[0] + np.arange(lo2[2], hi2[2])[None, None, :] * d[0]
+        valid &= ~seam_mask(x, y, z, self.recipe["umbilicus"], d)
+        if not valid.any():
+            return values, valid
         cx, cy = _centre(self.recipe["umbilicus"], z)
-        theta = np.mod(np.arctan2(y - cy, x - cx), 2 * np.pi)
+        h_val = self.recipe["h"]
+        step = self.recipe["sheet_step"]
         with np.errstate(over="ignore", invalid="ignore"):
-            s = values / self.recipe["sheet_step"] - self.recipe["h"] * theta / (2 * np.pi)
-        inadmissible = seam_mask(x, y, z, self.recipe["umbilicus"], d)
-        return s, valid & ~inadmissible
+            s = values / step
+            if int(valid.sum()) * 4 < valid.size * 3:
+                iz, iy, ix = np.nonzero(valid)
+                dy_v = y - cy
+                dx_v = x - cx
+                th = np.arctan2(dy_v[iz, iy, 0], dx_v[iz, 0, ix])
+                np.mod(th, 2 * np.pi, out=th)
+                th *= h_val
+                th /= 2 * np.pi
+                s[iz, iy, ix] -= th
+            else:
+                th = np.arctan2(y - cy, x - cx)
+                np.mod(th, 2 * np.pi, out=th)
+                th *= h_val
+                th /= 2 * np.pi
+                s -= th
+        return s, valid
 
 
 class _CorrectedView(_CorrectedSource):
@@ -420,8 +445,10 @@ def _filter_3d_components(vertices, faces, min_area_mm2, voxel_um, *, return_ver
         if return_vertex_map:
             return (*out, np.full(len(vertices), -1, dtype=np.int64))
         return out
-    v = vertices[faces]
-    areas = 0.5 * np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1)
+    v0 = vertices[faces[:, 0]]
+    areas = 0.5 * np.linalg.norm(
+        np.cross(vertices[faces[:, 1]] - v0, vertices[faces[:, 2]] - v0), axis=1
+    )
     non_deg = (
         (faces[:, 0] != faces[:, 1])
         & (faces[:, 1] != faces[:, 2])
@@ -497,7 +524,55 @@ def _filter_3d_components(vertices, faces, min_area_mm2, voxel_um, *, return_ver
     return out
 
 
-def rasterise(vertices, faces, areas, recipe, rows_origin):
+def _gaussian_filter1d_exact(arr, sigma, axis=-1, truncate=4.0):
+    sd = float(sigma)
+    if sd <= 0.0:
+        return np.array(arr, dtype=np.float64, copy=True)
+    lw = int(truncate * sd + 0.5)
+    if lw <= 32 or lw > 5_000_000:
+        return ndimage.gaussian_filter1d(arr, sd, axis=axis, mode="nearest", truncate=truncate)
+    x = np.arange(-lw, lw + 1, dtype=np.float64)
+    phi_x = np.exp(-0.5 / (sd * sd) * x * x)
+    k = phi_x / phi_x.sum()
+
+    a = np.moveaxis(np.asarray(arr, dtype=np.float64), axis, -1)
+    n = a.shape[-1]
+    if n == 1:
+        return np.array(arr, dtype=np.float64, copy=True)
+
+    k_pos = k[lw:]
+    csum_rev = np.cumsum(k_pos[::-1])[::-1]
+    idx = np.arange(1, n + 1)
+    left_tail = np.where(idx <= lw, csum_rev[np.minimum(idx, lw)], 0.0)
+    right_tail = left_tail[::-1]
+
+    m = min(lw, n - 1)
+    n_fft = fft.next_fast_len(n + m, real=True)
+    k_pad = np.zeros(n_fft, dtype=np.float64)
+    k_pad[: m + 1] = k[lw : lw + m + 1]
+    if m > 0:
+        k_pad[n_fft - m :] = k[lw - m : lw]
+    k_fft = fft.rfft(k_pad)
+
+    orig_shape = a.shape
+    flat = a.reshape(-1, n)
+    out = np.empty_like(flat)
+    chunk_rows = 256
+    for start in range(0, len(flat), chunk_rows):
+        chunk = flat[start : start + chunk_rows]
+        conv = fft.irfft(fft.rfft(chunk, n=n_fft, axis=-1) * k_fft, n=n_fft, axis=-1)[:, :n]
+        out[start : start + chunk_rows] = (
+            conv + chunk[:, :1] * left_tail + chunk[:, -1:] * right_tail
+        )
+    return np.moveaxis(out.reshape(orig_shape), -1, axis)
+
+
+def _gaussian_filter_2d_exact(arr, sigma, truncate=4.0):
+    out = _gaussian_filter1d_exact(arr, sigma[0], axis=0, truncate=truncate)
+    return _gaussian_filter1d_exact(out, sigma[1], axis=1, truncate=truncate)
+
+
+def rasterise(vertices, faces, areas, recipe, rows_origin, *, precomputed_ranks=None):
     """Rasterise one turn's triangles (world XYZ) onto the global theta x z grid.
 
     Returns None when nothing is kept, else dict(rows=[r0, r1], xyz (rows, nth, 3) world
@@ -508,129 +583,256 @@ def rasterise(vertices, faces, areas, recipe, rows_origin):
     z_origin, dz = rows_origin
     if not len(vertices) or not len(faces):
         return None
-    n = len(vertices)
-    graph = coo_matrix(
-        (
-            np.ones(3 * len(faces), dtype=np.int8),
+    if precomputed_ranks is not None:
+        rank = np.asarray(precomputed_ranks, dtype=np.float64)
+        stats = dict(
+            kept_area_mm2=float(np.asarray(areas, dtype=np.float64).sum() * voxel_um**2 / 1e6),
+            dropped_components=0,
+            dropped_area_mm2=0.0,
+        )
+    else:
+        n = len(vertices)
+        graph = coo_matrix(
             (
-                np.r_[faces[:, 0], faces[:, 1], faces[:, 2]],
-                np.r_[faces[:, 1], faces[:, 2], faces[:, 0]],
+                np.ones(3 * len(faces), dtype=np.int8),
+                (
+                    np.r_[faces[:, 0], faces[:, 1], faces[:, 2]],
+                    np.r_[faces[:, 1], faces[:, 2], faces[:, 0]],
+                ),
             ),
-        ),
-        shape=(n, n),
-    )
-    _, label = connected_components(graph, directed=False)
-    component_mm2 = (
-        np.bincount(label[faces[:, 0]], weights=areas, minlength=label.max() + 1)
-        * voxel_um**2
-        / 1e6
-    )
-    kept_components = component_mm2 >= recipe["min_area_mm2"]
-    stats = dict(
-        kept_area_mm2=float(component_mm2[kept_components].sum()),
-        dropped_components=int((~kept_components).sum()),
-        dropped_area_mm2=float(component_mm2[~kept_components].sum()),
-    )
-    keep = kept_components[label[faces[:, 0]]]
-    if not keep.any():
-        return None
-    faces = faces[keep]
-    rank = component_mm2[label[faces[:, 0]]]
+            shape=(n, n),
+        )
+        _, label = connected_components(graph, directed=False)
+        component_mm2 = (
+            np.bincount(label[faces[:, 0]], weights=areas, minlength=label.max() + 1)
+            * voxel_um**2
+            / 1e6
+        )
+        kept_components = component_mm2 >= recipe["min_area_mm2"]
+        stats = dict(
+            kept_area_mm2=float(component_mm2[kept_components].sum()),
+            dropped_components=int((~kept_components).sum()),
+            dropped_area_mm2=float(component_mm2[~kept_components].sum()),
+        )
+        keep = kept_components[label[faces[:, 0]]]
+        if not keep.any():
+            return None
+        faces = faces[keep]
+        rank = component_mm2[label[faces[:, 0]]]
     cx, cy = _centre(recipe["umbilicus"], vertices[:, 2])
-    theta = np.mod(np.arctan2(vertices[:, 1] - cy, vertices[:, 0] - cx), 2 * np.pi)
+    theta = np.arctan2(vertices[:, 1] - cy, vertices[:, 0] - cx)
+    np.mod(theta, 2 * np.pi, out=theta)
     u = theta / (2 * np.pi) * nth - 0.5  # column centres at integers
     w = (vertices[:, 2] - z_origin) / dz  # global field Z node index
-    U, Wt = u[faces], w[faces]
+    f0_all, f1_all, f2_all = faces[:, 0], faces[:, 1], faces[:, 2]
+    u0, u1, u2 = u[f0_all], u[f1_all], u[f2_all]
+    w0, w1, w2 = w[f0_all], w[f1_all], w[f2_all]
+    umin = np.minimum(np.minimum(u0, u1), u2)
+    umax = np.maximum(np.maximum(u0, u1), u2)
     # A turn is open at theta = 0; drop any rogue triangle straddling the branch cut.
-    no_wrap = (U.max(1) - U.min(1)) <= nth / 2
+    no_wrap = (umax - umin) <= nth / 2
     if not no_wrap.any():
         return None
-    faces, rank, U, Wt = faces[no_wrap], rank[no_wrap], U[no_wrap], Wt[no_wrap]
-    c0 = np.maximum(np.ceil(U.min(1) - EPS).astype(np.int64), 0)
-    c1 = np.minimum(np.floor(U.max(1) + EPS).astype(np.int64), nth - 1)
-    q0 = np.ceil(Wt.min(1) - EPS).astype(np.int64)
-    q1 = np.floor(Wt.max(1) + EPS).astype(np.int64)
-    nc, nq = np.maximum(c1 - c0 + 1, 0), np.maximum(q1 - q0 + 1, 0)
+    wmin = np.minimum(np.minimum(w0, w1), w2)
+    wmax = np.maximum(np.maximum(w0, w1), w2)
+    c0 = np.maximum(np.ceil(umin - EPS).astype(np.int64), 0)
+    c1 = np.minimum(np.floor(umax + EPS).astype(np.int64), nth - 1)
+    q0 = np.ceil(wmin - EPS).astype(np.int64)
+    q1 = np.floor(wmax + EPS).astype(np.int64)
+    nc = np.maximum(c1 - c0 + 1, 0)
+    nq = np.maximum(q1 - q0 + 1, 0)
     count = nc * nq
-    tri = np.repeat(np.arange(len(faces)), count)
-    if not len(tri):
+    a1 = w1 - w2
+    b1 = u2 - u1
+    a2 = w2 - w0
+    b2 = u0 - u2
+    det = a1 * b2 + b1 * (w0 - w2)
+    idx_tri = np.flatnonzero(no_wrap & (count > 0) & (np.abs(det) > 1e-12))
+    if not len(idx_tri):
         return None
-    offset = np.arange(len(tri)) - np.repeat(np.cumsum(count) - count, count)
-    cc = c0[tri] + offset % nc[tri]
-    qq = q0[tri] + offset // nc[tri]
-    ua, ub, uc = U[tri, 0], U[tri, 1], U[tri, 2]
-    wa, wb, wc = Wt[tri, 0], Wt[tri, 1], Wt[tri, 2]
-    det = (wb - wc) * (ua - uc) + (uc - ub) * (wa - wc)
-    ok = np.abs(det) > 1e-12
-    det = np.where(ok, det, 1.0)
-    l1 = ((wb - wc) * (cc - uc) + (uc - ub) * (qq - wc)) / det
-    l2 = ((wc - wa) * (cc - uc) + (ua - uc) * (qq - wc)) / det
-    l3 = 1 - l1 - l2
-    inside = ok & (l1 >= -EPS) & (l2 >= -EPS) & (l3 >= -EPS)
-    tri, cc, qq = tri[inside], cc[inside], qq[inside]
-    l1, l2, l3 = l1[inside], l2[inside], l3[inside]
-    if not len(tri):
+
+    c0_s = c0[idx_tri]
+    nc_s = nc[idx_tri]
+    q0_s = q0[idx_tri]
+    cnt_s = count[idx_tri]
+    a1_s, b1_s = a1[idx_tri], b1[idx_tri]
+    a2_s, b2_s = a2[idx_tri], b2[idx_tri]
+    det_s = det[idx_tri]
+    uc_s, wc_s = u2[idx_tri], w2[idx_tri]
+    f_sub = faces[idx_tri]
+    r_sub = rank[idx_tri]
+
+    tri_chunks, cc_chunks, qq_chunks, p_chunks = [], [], [], []
+    block_size = 65536
+    for s in range(0, len(idx_tri), block_size):
+        e = min(s + block_size, len(idx_tri))
+        cnt_b = cnt_s[s:e]
+        total_c = int(cnt_b.sum())
+        if not total_c:
+            continue
+        idx_dtype = np.int32 if total_c < (1 << 30) else np.int64
+        loc = np.repeat(np.arange(e - s, dtype=np.int32), cnt_b)
+        off = np.arange(total_c, dtype=idx_dtype) - np.repeat(
+            np.cumsum(cnt_b, dtype=idx_dtype) - cnt_b.astype(idx_dtype, copy=False), cnt_b
+        )
+        nc_b = nc_s[s:e]
+        nc_loc = nc_b[loc].astype(idx_dtype, copy=False)
+        qq = q0_s[s:e][loc] + (off // nc_loc)
+        cc = c0_s[s:e][loc] + (off % nc_loc)
+        du = cc - uc_s[s:e][loc]
+        dw = qq - wc_s[s:e][loc]
+        det_loc = det_s[s:e][loc]
+        l1 = (a1_s[s:e][loc] * du + b1_s[s:e][loc] * dw) / det_loc
+        m1 = l1 >= -EPS
+        if not m1.any():
+            continue
+        loc = loc[m1]
+        cc = cc[m1]
+        qq = qq[m1]
+        du = du[m1]
+        dw = dw[m1]
+        det_loc = det_loc[m1]
+        l1 = l1[m1]
+        l2 = (a2_s[s:e][loc] * du + b2_s[s:e][loc] * dw) / det_loc
+        l3 = 1 - l1 - l2
+        m2 = (l2 >= -EPS) & (l3 >= -EPS)
+        if not m2.any():
+            continue
+        loc = loc[m2]
+        cc = cc[m2]
+        qq = qq[m2]
+        l1 = l1[m2]
+        l2 = l2[m2]
+        l3 = l3[m2]
+        g_tri = loc.astype(np.int64) + s
+        P_b = (
+            l1[:, None] * vertices[f_sub[g_tri, 0]]
+            + l2[:, None] * vertices[f_sub[g_tri, 1]]
+            + l3[:, None] * vertices[f_sub[g_tri, 2]]
+        )
+        tri_chunks.append(g_tri)
+        cc_chunks.append(cc.astype(np.int64, copy=False))
+        qq_chunks.append(qq.astype(np.int64, copy=False))
+        p_chunks.append(P_b)
+
+    if not tri_chunks:
         return None
-    P = (
-        l1[:, None] * vertices[faces[tri, 0]]
-        + l2[:, None] * vertices[faces[tri, 1]]
-        + l3[:, None] * vertices[faces[tri, 2]]
-    )
+    if len(tri_chunks) == 1:
+        tri, cc, qq, P = tri_chunks[0], cc_chunks[0], qq_chunks[0], p_chunks[0]
+    else:
+        tri = np.concatenate(tri_chunks)
+        cc = np.concatenate(cc_chunks)
+        qq = np.concatenate(qq_chunks)
+        P = np.concatenate(p_chunks)
+
     r0, r1 = int(qq.min()), int(qq.max()) + 1
     node = (qq - r0) * nth + cc
+    nrow = r1 - r0
+    order = np.argsort(node, kind="stable")
+    sorted_node = node[order]
+    change = np.empty(len(sorted_node), dtype=bool)
+    change[0] = True
+    change[1:] = sorted_node[1:] != sorted_node[:-1]
+    start = np.flatnonzero(change)
+    unique = sorted_node[start]
+    hits = np.diff(np.append(start, len(sorted_node)))
+    multi_mask = hits > 1
+    n_multi = int(multi_mask.sum())
+
+    if n_multi == 0:
+        stats.update(
+            nodes=int(len(unique)),
+            multi_hit_nodes=0,
+            multi_hit_sep_lt10um=0,
+            multi_hit_sep_10_80um=0,
+            multi_hit_sep_gt80um=0,
+            multi_hit_share=0.0,
+        )
+        xyz = np.full((nrow * nth, 3), np.nan)
+        xyz[unique] = P[order[start]]
+        return dict(rows=[r0, r1], xyz=xyz.reshape(nrow, nth, 3), stats=stats)
+
     px, py = _centre(recipe["umbilicus"], P[:, 2])
     radius = np.hypot(P[:, 0] - px, P[:, 1] - py)
     # Several triangles can hit one node (shared edges or folds). Build the smooth reference
     # radius from all unambiguous nodes (single-hit or radial spread < 25 um) without wrapping
     # across the open theta = 0 cut.
-    order = np.argsort(node, kind="stable")
-    unique, start, hits = np.unique(node[order], return_index=True, return_counts=True)
     sorted_radius = radius[order]
     min_r = np.minimum.reduceat(sorted_radius, start)
     max_r = np.maximum.reduceat(sorted_radius, start)
     all_spread_um = (max_r - min_r) * voxel_um
-    nrow = r1 - r0
     ref = np.zeros(nrow * nth)
     weight = np.zeros(nrow * nth)
     unambiguous = all_spread_um < UNAMBIGUOUS_SPREAD_UM
     if unambiguous.any():
-        ref[unique[unambiguous]] = 0.5 * (min_r[unambiguous] + max_r[unambiguous])
-        weight[unique[unambiguous]] = 1.0
-    median = float(np.median(radius))
-    # Angular 1-D fallback profile so folded openings far from single-hit anchors still follow
-    # the spiral's monotone radial ramp rather than a single turn-wide median.
-    fallback_col = np.full(nth, median)
-    if unambiguous.any():
-        u_cols = unique[unambiguous] % nth
         u_vals = 0.5 * (min_r[unambiguous] + max_r[unambiguous])
-        col_order = np.argsort(u_cols)
-        c_sorted, v_sorted = u_cols[col_order], u_vals[col_order]
-        c_uniq, c_start, c_cnt = np.unique(c_sorted, return_index=True, return_counts=True)
-        c_med = np.array(
-            [np.median(v_sorted[s : s + n_c]) for s, n_c in zip(c_start, c_cnt)], np.float64
-        )
-        fallback_col = np.interp(np.arange(nth, dtype=np.float64), c_uniq, c_med)
-    fallback = np.broadcast_to(fallback_col[None, :], (nrow, nth)).ravel()
+        u_idx = unique[unambiguous]
+        ref[u_idx] = u_vals
+        weight[u_idx] = 1.0
     smooth = recipe["smoothing_um"] / voxel_um
+    median = float(np.median(radius))
     sigma = (smooth / dz, smooth / max(2 * np.pi * median / nth, 1e-12))
-    mode = ("nearest", "nearest")
-    R = ndimage.gaussian_filter(ref.reshape(nrow, nth), sigma, mode=mode).ravel()
-    S = ndimage.gaussian_filter(weight.reshape(nrow, nth), sigma, mode=mode).ravel()
-    reference = np.where(S > 1e-3, R / np.maximum(S, 1e-9), fallback)
-    spread = all_spread_um[hits > 1]
+    R = _gaussian_filter_2d_exact(ref.reshape(nrow, nth), sigma).ravel()
+    S = _gaussian_filter_2d_exact(weight.reshape(nrow, nth), sigma).ravel()
+    good_s = S > 1e-3
+    if good_s.all():
+        reference = R / S
+    else:
+        # Angular 1-D fallback profile so folded openings far from single-hit anchors still follow
+        # the spiral's monotone radial ramp rather than a single turn-wide median.
+        fallback_col = np.full(nth, median)
+        if unambiguous.any():
+            u_cols = u_idx % nth
+            col_order = np.argsort(u_cols)
+            c_sorted, v_sorted = u_cols[col_order], u_vals[col_order]
+            c_change = np.empty(len(c_sorted), dtype=bool)
+            c_change[0] = True
+            c_change[1:] = c_sorted[1:] != c_sorted[:-1]
+            c_start = np.flatnonzero(c_change)
+            c_uniq = c_sorted[c_start]
+            c_cnt = np.diff(np.append(c_start, len(c_sorted)))
+            c_med = np.array(
+                [np.median(v_sorted[s : s + n_c]) for s, n_c in zip(c_start, c_cnt)], np.float64
+            )
+            fallback_col = np.interp(np.arange(nth, dtype=np.float64), c_uniq, c_med)
+        fallback = np.broadcast_to(fallback_col[None, :], (nrow, nth)).ravel()
+        reference = np.where(good_s, R / np.maximum(S, 1e-9), fallback)
+    spread = all_spread_um[multi_mask]
     total = max(len(unique), 1)
     stats.update(
         nodes=int(len(unique)),
-        multi_hit_nodes=int((hits > 1).sum()),
+        multi_hit_nodes=n_multi,
         multi_hit_sep_lt10um=int((spread < 10).sum()),
         multi_hit_sep_10_80um=int(((spread >= 10) & (spread <= 80)).sum()),
         multi_hit_sep_gt80um=int((spread > 80).sum()),
-        multi_hit_share=round(float((hits > 1).sum() / total), 6),
+        multi_hit_share=round(float(n_multi / total), 6),
     )
-    key = np.lexsort((-rank[tri], np.abs(radius - reference[node]), node))
-    first = key[np.r_[True, node[key][1:] != node[key][:-1]]]
     xyz = np.full((nrow * nth, 3), np.nan)
-    xyz[node[first]] = P[first]
+    single = hits == 1
+    if single.any():
+        xyz[unique[single]] = P[order[start[single]]]
+    two = hits == 2
+    if two.any():
+        s2 = start[two]
+        a = order[s2]
+        b = order[s2 + 1]
+        ra, rb = r_sub[tri[a]], r_sub[tri[b]]
+        ref2 = reference[unique[two]]
+        ea = np.abs(radius[a] - ref2)
+        eb = np.abs(radius[b] - ref2)
+        b_wins = (eb < ea) | ((eb == ea) & (rb > ra))
+        xyz[unique[two]] = P[np.where(b_wins, b, a)]
+    ge3 = hits >= 3
+    if ge3.any():
+        m_start = start[ge3]
+        m_hits = hits[ge3]
+        m_off = np.arange(int(m_hits.sum())) - np.repeat(np.cumsum(m_hits) - m_hits, m_hits)
+        m_idx = order[np.repeat(m_start, m_hits) + m_off]
+        m_node = node[m_idx]
+        m_key = np.lexsort((-r_sub[tri[m_idx]], np.abs(radius[m_idx] - reference[m_node]), m_node))
+        m_first_sel = m_key[np.r_[True, m_node[m_key][1:] != m_node[m_key][:-1]]]
+        m_first = m_idx[m_first_sel]
+        xyz[node[m_first]] = P[m_first]
     return dict(rows=[r0, r1], xyz=xyz.reshape(nrow, nth, 3), stats=stats)
 
 
@@ -651,11 +853,11 @@ def _rebase_key(key, z0):
     return key
 
 
-def _border_vertices(vertices, faces, raw_keys, z0, z_lo_world, z_hi_world, dz):
-    """Indices and rebased global keys of vertices on open boundary edges or slab Z-planes."""
+def _border_vertex_indices(vertices, faces, z_lo_world, z_hi_world, dz):
+    """Indices of vertices on open boundary edges or slab Z-planes."""
     n = len(vertices)
     if not n or not len(faces):
-        return np.empty(0, np.int32), np.empty(0, dtype="U1")
+        return np.empty(0, np.int32)
     tail = faces.ravel()
     head = np.roll(faces, -1, axis=1).ravel()
     lo, hi = np.minimum(tail, head), np.maximum(tail, head)
@@ -681,13 +883,165 @@ def _border_vertices(vertices, faces, raw_keys, z0, z_lo_world, z_hi_world, dz):
     is_border |= (np.abs(vertices[:, 2] - z_lo_world) <= tol) | (
         np.abs(vertices[:, 2] - z_hi_world) <= tol
     )
-    idx = np.flatnonzero(is_border).astype(np.int32)
-    bkeys = (
-        np.array([_rebase_key(raw_keys[int(i)], z0) for i in idx])
-        if len(idx)
-        else np.empty(0, dtype="U1")
-    )
+    return np.flatnonzero(is_border).astype(np.int32)
+
+
+def _border_vertices(vertices, faces, raw_keys, z0, z_lo_world, z_hi_world, dz):
+    """Indices and rebased global keys of vertices on open boundary edges or slab Z-planes."""
+    idx = _border_vertex_indices(vertices, faces, z_lo_world, z_hi_world, dz)
+    if not len(idx):
+        return idx, np.empty(0, dtype="U1")
+    bkeys = np.array([_rebase_key(raw_keys[int(i)], z0) for i in idx])
     return idx, bkeys
+
+
+def _extract_slab_direct(source, levels, tile, z0, z_lo_world, z_hi_world, dz):
+    """Extract per-level welded 3D meshes and border keys directly in memory without SQLite."""
+    source.validate(hashes=False)
+    grid = tuple((n - 2) // tile + 1 for n in source.shape)
+    acc = [[] for _ in levels]
+    shape_arr = np.asarray(source.shape, dtype=np.int64) - 1
+    for key in itertools.product(*(range(n) for n in grid)):
+        low = np.asarray(key, dtype=np.int64) * tile
+        high = np.minimum(low + tile, shape_arr)
+        values, valid = source.read(low, high + 1)
+        prepared = _prepare_tile(values, valid)
+        if prepared[0] is None:
+            continue
+        minimum, maximum = prepared[1], prepared[2]
+        for j, level in enumerate(levels):
+            if not (minimum <= level <= maximum):
+                continue
+            kind, coord, pos, world, faces = _tile_mesh_packed(
+                values,
+                valid,
+                low,
+                level,
+                source.origin,
+                source.spacing,
+                prepared=prepared,
+            )
+            if len(faces):
+                acc[j].append((kind, coord, pos, world, faces))
+    source.validate()
+
+    for j, level in sorted(enumerate(levels), key=lambda pair: pair[1]):
+        chunks = acc[j]
+        if not chunks:
+            continue
+        acc[j] = []
+        if len(chunks) == 1:
+            kind_all, coord_all, pos_all, world_all, faces_all = chunks[0]
+        else:
+            kinds, coords, poss, worlds, faces_list = [], [], [], [], []
+            offset = 0
+            for kd, c, p, w, f in chunks:
+                kinds.append(kd)
+                coords.append(c)
+                poss.append(p)
+                worlds.append(w)
+                faces_list.append(f + offset)
+                offset += len(w)
+            kind_all = np.concatenate(kinds)
+            coord_all = np.concatenate(coords)
+            pos_all = np.concatenate(poss)
+            world_all = np.concatenate(worlds)
+            faces_all = np.concatenate(faces_list)
+        packable = (
+            (kind_all < 4) & (coord_all >= 0).all(axis=1) & (coord_all < (1 << 20)).all(axis=1)
+        )
+        if packable.all():
+            packed_keys = (
+                (kind_all.astype(np.int64) << 60)
+                | (coord_all[:, 0] << 40)
+                | (coord_all[:, 1] << 20)
+                | coord_all[:, 2]
+            )
+            _, first_idx, inv = np.unique(packed_keys, return_index=True, return_inverse=True)
+            order_verts = np.argsort(first_idx)
+            keep_idx = first_idx[order_verts]
+            inv_perm = np.empty(len(keep_idx), dtype=np.int32)
+            inv_perm[order_verts] = np.arange(len(keep_idx), dtype=np.int32)
+            remap = inv_perm[inv]
+        elif packable.any():
+            p_idx = np.flatnonzero(packable)
+            u_idx = np.flatnonzero(~packable)
+            p_coord = coord_all[p_idx]
+            packed_keys = (
+                (kind_all[p_idx].astype(np.int64) << 60)
+                | (p_coord[:, 0] << 40)
+                | (p_coord[:, 1] << 20)
+                | p_coord[:, 2]
+            )
+            _, p_first, p_inv = np.unique(packed_keys, return_index=True, return_inverse=True)
+            p_first_orig = p_idx[p_first]
+
+            u_keys = _format_lattice_keys(kind_all[u_idx], coord_all[u_idx], pos_all[u_idx])
+            key_to_uid = {}
+            u_first_list = []
+            u_inv = np.empty(len(u_idx), dtype=np.int64)
+            for loc_i, kstr in enumerate(u_keys):
+                uid = key_to_uid.get(kstr)
+                if uid is None:
+                    uid = len(u_first_list)
+                    key_to_uid[kstr] = uid
+                    u_first_list.append(int(u_idx[loc_i]))
+                u_inv[loc_i] = uid
+            u_first_orig = np.asarray(u_first_list, dtype=np.int64)
+
+            all_first = np.concatenate((p_first_orig, u_first_orig))
+            order_verts = np.argsort(all_first)
+            keep_idx = all_first[order_verts]
+            inv_perm = np.empty(len(keep_idx), dtype=np.int32)
+            inv_perm[order_verts] = np.arange(len(keep_idx), dtype=np.int32)
+            remap = np.empty(len(kind_all), dtype=np.int32)
+            remap[p_idx] = inv_perm[p_inv]
+            remap[u_idx] = inv_perm[len(p_first_orig) + u_inv]
+        else:
+            raw_keys = _format_lattice_keys(kind_all, coord_all, pos_all)
+            key_to_uid = {}
+            keep_idx_list = []
+            remap = np.empty(len(raw_keys), dtype=np.int32)
+            for i, kstr in enumerate(raw_keys):
+                uid = key_to_uid.get(kstr)
+                if uid is None:
+                    uid = len(keep_idx_list)
+                    key_to_uid[kstr] = uid
+                    keep_idx_list.append(i)
+                remap[i] = uid
+            keep_idx = np.asarray(keep_idx_list, dtype=np.int64)
+        verts_u = np.ascontiguousarray(world_all[keep_idx], dtype=np.float64)
+        if not np.array_equal(world_all, verts_u[remap]):
+            raise ValueError("shared lattice vertex coordinates differ")
+        kind_u = kind_all[keep_idx]
+        coord_u = coord_all[keep_idx]
+        pos_u = pos_all[keep_idx]
+        triangles = remap[faces_all]
+        v0 = verts_u[triangles[:, 0]]
+        areas = (
+            np.linalg.norm(
+                np.cross(verts_u[triangles[:, 1]] - v0, verts_u[triangles[:, 2]] - v0), axis=1
+            )
+            / 2
+        )
+        valid_f = (
+            (triangles[:, 0] != triangles[:, 1])
+            & (triangles[:, 0] != triangles[:, 2])
+            & (triangles[:, 1] != triangles[:, 2])
+            & (areas > 0)
+        )
+        triangles = triangles[valid_f]
+        areas = areas[valid_f]
+        if not np.isfinite(areas).all():
+            raise ValueError("mesh area exceeds numerical capacity")
+        if not len(triangles):
+            continue
+        border_idx = _border_vertex_indices(verts_u, triangles, z_lo_world, z_hi_world, dz)
+        bkeys_list = _format_lattice_keys(
+            kind_u[border_idx], coord_u[border_idx], pos_u[border_idx], z_offset=z0
+        )
+        border_key = np.array(bkeys_list) if bkeys_list else np.empty(0, dtype="U1")
+        yield float(level), verts_u, triangles.astype(np.int32, copy=False), border_idx, border_key
 
 
 def _read_store(path, z0, z_lo_world, z_hi_world, dz):
@@ -729,10 +1083,8 @@ def _level(recipe, k):
     return k + recipe["phase"] + offset
 
 
-def run_job(field, geometry, recipe, job, output, correction=None):
+def run_job(field, geometry, recipe, job, output, correction=None, base_source=None):
     """Extract one slab x turn-group 3D mesh job; idempotent through its done marker."""
-    from .native_mesh import extract_mesh
-
     output = Path(output)
     done = output / "jobs" / (_job_id(job) + ".json")
     if done.exists():
@@ -742,38 +1094,40 @@ def run_job(field, geometry, recipe, job, output, correction=None):
             return previous
     z0, z1, k0, k1 = job
     started = time.monotonic()
-    store = output / "work" / _job_id(job)
-    if store.exists():
-        shutil.rmtree(store)
-    store.parent.mkdir(parents=True, exist_ok=True)
     levels = [_level(recipe, k) for k in range(k0, k1 + 1)]
     turn_of = {lv: k for k, lv in zip(range(k0, k1 + 1), levels)}
-    with FieldSource(field, geometry) as base:
+    cache = max(256 << 20, chunk_cache_floor(field, geometry))
+    ctx_src = (
+        nullcontext(base_source)
+        if base_source is not None
+        else FieldSource(field, geometry, cache_bytes=cache)
+    )
+    with ctx_src as base:
         source = SpiralSource(_corrected(base, recipe, correction), recipe, z0, z1)
-        extract_mesh(source, store, levels, tile=recipe["tile"], level_batch=len(levels))
         z_origin, dz = float(base.origin[2]), float(base.spacing[2])
-    z_lo_world = z_origin + z0 * dz
-    z_hi_world = z_origin + (z1 - 1) * dz
-    turns, written = {}, []
-    for value, vertices, faces, border_idx, border_key in _read_store(
-        store / "mesh.sqlite", z0, z_lo_world, z_hi_world, dz
-    ):
-        k = turn_of[min(turn_of, key=lambda lv: abs(lv - value))]
-        target = output / "pieces" / f"turn_{k}" / f"rows_{z0:05d}-{z1:05d}_{_job_id(job)}.npz"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _write_deterministic_npz(
-            target,
-            dict(
-                vertices=vertices,
-                faces=faces,
-                border_idx=border_idx,
-                border_key=border_key,
-            ),
-            compressed=True,
-        )
-        written.append(str(target.relative_to(output)))
-        turns[str(k)] = dict(z_nodes=[z0, z1], vertices=int(len(vertices)), faces=int(len(faces)))
-    shutil.rmtree(store)
+        z_lo_world = z_origin + z0 * dz
+        z_hi_world = z_origin + (z1 - 1) * dz
+        turns, written = {}, []
+        for value, vertices, faces, border_idx, border_key in _extract_slab_direct(
+            source, levels, recipe["tile"], z0, z_lo_world, z_hi_world, dz
+        ):
+            k = turn_of[min(turn_of, key=lambda lv: abs(lv - value))]
+            target = output / "pieces" / f"turn_{k}" / f"rows_{z0:05d}-{z1:05d}_{_job_id(job)}.npz"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write_deterministic_npz(
+                target,
+                dict(
+                    vertices=vertices,
+                    faces=faces,
+                    border_idx=border_idx,
+                    border_key=border_key,
+                ),
+                compressed=False,
+            )
+            written.append(str(target.relative_to(output)))
+            turns[str(k)] = dict(
+                z_nodes=[z0, z1], vertices=int(len(vertices)), faces=int(len(faces))
+            )
     result = dict(
         job=list(job), turns=turns, pieces=written, wall_s=round(time.monotonic() - started, 2)
     )
@@ -845,8 +1199,13 @@ def turn_qc(xyz, valid, recipe, rows_origin, *, recovered=None):
         stretch_z_p50_p99=pct(stretch_z, [50, 99]),
         degenerate_edge_share=round(
             float(
-                np.mean(np.r_[stretch_theta, stretch_z] > 5)
-                + np.mean(np.r_[stretch_theta, stretch_z] < 0.2)
+                (
+                    int((stretch_theta > 5).sum())
+                    + int((stretch_z > 5).sum())
+                    + int((stretch_theta < 0.2).sum())
+                    + int((stretch_z < 0.2).sum())
+                )
+                / (len(stretch_theta) + len(stretch_z))
             ),
             5,
         )
@@ -869,7 +1228,20 @@ def _pieces(output, k):
 def _deduplicate_faces(faces):
     if len(faces) <= 1:
         return faces
-    _, unique_idx = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
+    a = faces[:, 0].astype(np.int64)
+    b = faces[:, 1].astype(np.int64)
+    c = faces[:, 2].astype(np.int64)
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    a, b = lo, hi
+    lo, hi = np.minimum(b, c), np.maximum(b, c)
+    b, c = lo, hi
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    a, b = lo, hi
+    if int(a.min()) >= 0 and int(c.max()) < (1 << 21):
+        packed = (a << 42) | (b << 21) | c
+        _, unique_idx = np.unique(packed, return_index=True)
+    else:
+        _, unique_idx = np.unique(np.stack((a, b, c), axis=1), axis=0, return_index=True)
     return faces[np.sort(unique_idx)]
 
 
@@ -900,14 +1272,17 @@ def _weld_turn_slabs(pieces):
         if not n or not len(faces):
             continue
         remap = np.full(n, -1, dtype=np.int64)
+        new_border_idx = []
         for local_i, k in zip(border_idx.tolist(), border_key.tolist()):
             gid = key_to_global.get(k)
             if gid is None:
                 gid = next_id
                 key_to_global[k] = gid
                 next_id += 1
-                vert_chunks.append(verts[local_i : local_i + 1])
+                new_border_idx.append(local_i)
             remap[local_i] = gid
+        if new_border_idx:
+            vert_chunks.append(verts[new_border_idx])
         interior = remap < 0
         n_int = int(interior.sum())
         if n_int:
@@ -992,66 +1367,31 @@ def _prepare_turn(output, recipe, k, rows_origin):
         )
     raw_v, raw_f, key_to_raw = _weld_turn_slabs(pieces)
     voxel_um = recipe["geometry"]["voxel_um"]
-    kept_v, kept_f, kept_areas, _, stats_3d = _filter_3d_components(
-        raw_v, raw_f, recipe["min_area_mm2"], voxel_um
+    kept_v, kept_f, kept_areas, kept_ranks, stats_3d, vmap = _filter_3d_components(
+        raw_v, raw_f, recipe["min_area_mm2"], voxel_um, return_vertex_map=True
     )
     if not len(kept_f):
         return dict(turn=k, empty=True, slabs=len(pieces), stats=stats_3d)
+    seam_idx_list, seam_key_list = [], []
+    for key_str, rid in key_to_raw.items():
+        nid = int(vmap[rid])
+        if nid >= 0:
+            seam_idx_list.append(nid)
+            seam_key_list.append(key_str)
+    seam_idx = np.asarray(seam_idx_list, dtype=np.int32)
+    seam_key = np.asarray(seam_key_list) if seam_key_list else np.empty(0, dtype="U1")
+    del raw_v, raw_f, key_to_raw, vmap
     raster = rasterise(
         kept_v,
         kept_f,
         kept_areas,
         dict(recipe, min_area_mm2=0.0),
         rows_origin,
+        precomputed_ranks=kept_ranks,
     )
     if raster is None:
         return dict(turn=k, empty=True, slabs=len(pieces), stats=stats_3d)
     stats = dict(raster["stats"], **stats_3d)
-    # Map surviving border keys into the compacted kept_v index space.
-    # _filter_3d_components compacts via np.unique(kept_orig_f); rebuild via exact coordinate lookup
-    # on the border vertices that survived into kept_v.
-    used_raw = np.unique(raw_f)
-    # Recompute old_to_new directly through vertex indices by matching border raw indices:
-    # to avoid coordinate collisions, track raw vertex indices directly.
-    v_tri = raw_v[raw_f]
-    areas_raw = 0.5 * np.linalg.norm(
-        np.cross(v_tri[:, 1] - v_tri[:, 0], v_tri[:, 2] - v_tri[:, 0]), axis=1
-    )
-    non_deg = (
-        (raw_f[:, 0] != raw_f[:, 1])
-        & (raw_f[:, 1] != raw_f[:, 2])
-        & (raw_f[:, 0] != raw_f[:, 2])
-        & (areas_raw > 0)
-    )
-    f_nd, a_nd = raw_f[non_deg], areas_raw[non_deg]
-    u_nd, lf_nd = np.unique(f_nd, return_inverse=True)
-    lf_nd = lf_nd.reshape(-1, 3)
-    graph = coo_matrix(
-        (
-            np.ones(3 * len(lf_nd), dtype=np.int8),
-            (
-                np.r_[lf_nd[:, 0], lf_nd[:, 1], lf_nd[:, 2]],
-                np.r_[lf_nd[:, 1], lf_nd[:, 2], lf_nd[:, 0]],
-            ),
-        ),
-        shape=(len(u_nd), len(u_nd)),
-    )
-    _, lbl = connected_components(graph, directed=False)
-    comp_mm2 = (
-        np.bincount(lbl[lf_nd[:, 0]], weights=a_nd, minlength=lbl.max() + 1) * voxel_um**2 / 1e6
-    )
-    keep_face = (comp_mm2 >= recipe["min_area_mm2"])[lbl[lf_nd[:, 0]]]
-    comp_used = np.unique(f_nd[keep_face])
-    old_to_new = np.full(len(raw_v), -1, dtype=np.int64)
-    old_to_new[comp_used] = np.arange(len(comp_used), dtype=np.int64)
-    seam_idx_list, seam_key_list = [], []
-    for key_str, rid in key_to_raw.items():
-        nid = int(old_to_new[rid])
-        if nid >= 0:
-            seam_idx_list.append(nid)
-            seam_key_list.append(key_str)
-    seam_idx = np.asarray(seam_idx_list, dtype=np.int32)
-    seam_key = np.asarray(seam_key_list) if seam_key_list else np.empty(0, dtype="U1")
 
     r0, r1 = raster["rows"]
     xyz = raster["xyz"].astype(np.float32)
@@ -1073,7 +1413,7 @@ def _prepare_turn(output, recipe, k, rows_origin):
             seam_idx=seam_idx,
             seam_key=seam_key,
         ),
-        compressed=True,
+        compressed=False,
     )
     _write_deterministic_npz(
         edges_dir / f"turn_{k}.npz",
@@ -1082,9 +1422,8 @@ def _prepare_turn(output, recipe, k, rows_origin):
             edges=edges,
             occupied=occupied,
         ),
-        compressed=True,
+        compressed=False,
     )
-    del used_raw
     return dict(turn=k, empty=False, slabs=len(pieces), rows=[r0, r1], stats=stats)
 
 
@@ -1105,7 +1444,7 @@ def _read_turn_edges(output, k, lo, hi, width):
     return xyz, occupied
 
 
-def _cut_slab(field, geometry, recipe, output, start, stop, correction=None):
+def _cut_slab(field, geometry, recipe, output, start, stop, correction=None, base_source=None):
     """Use the full-scroll native flanks to recover 2D cut columns and 3D seam-bridge ribbons."""
     nz = geometry["shape_zyx"][0]
     dz = float(geometry["spacing_xyz"][2])
@@ -1133,7 +1472,12 @@ def _cut_slab(field, geometry, recipe, output, start, stop, correction=None):
         return {}, {}
     cache = max(64 << 20, chunk_cache_floor(field, geometry))
     owned = (start - lo, min(stop, nz - 1) - lo)
-    with FieldSource(field, geometry, cache_bytes=cache) as raw:
+    ctx_src = (
+        nullcontext(base_source)
+        if base_source is not None
+        else FieldSource(field, geometry, cache_bytes=cache)
+    )
+    with ctx_src as raw:
         source = _corrected(raw, recipe, correction)
         z = source.origin[2] + np.arange(lo, hi) * source.spacing[2]
         centres = np.column_stack(_centre(recipe["umbilicus"], z))
@@ -1230,7 +1574,7 @@ def stitch_turn(output, recipe, k, rows_origin, cut_updates=(), bridge_patches=(
                 plus_idx=np.array([v for _, v in p_items], dtype=np.int32),
                 plus_key=np.array([ks for ks, _ in p_items]) if p_items else np.empty(0, "U1"),
             ),
-            compressed=True,
+            compressed=False,
         )
 
     voxel_um = float(recipe["geometry"]["voxel_um"])
@@ -1690,6 +2034,8 @@ def extract_spiral(
     output,
     *,
     workers=1,
+    turn_workers=None,
+    validate_hashes=True,
     resume=False,
     keep_pieces=False,
     correction=None,
@@ -1712,7 +2058,13 @@ def extract_spiral(
     ``ct`` is an optional ``(ct_line, step_um, identity)`` tuple used when
     ``request['phase'] == 'auto'`` to estimate the sheet phase from CT before extraction.
     """
-    if type(resume) is not bool or type(workers) is not int or workers < 1:
+    if (
+        type(resume) is not bool
+        or type(validate_hashes) is not bool
+        or type(workers) is not int
+        or workers < 1
+        or (turn_workers is not None and (type(turn_workers) is not int or turn_workers < 1))
+    ):
         raise ValueError("invalid spiral run settings")
     if not isinstance(request, dict) or not {"field", "geometry"} <= request.keys():
         raise ValueError("spiral recipe requires field and geometry")
@@ -1722,7 +2074,10 @@ def extract_spiral(
     loaded_splice = None
     splice_cfg = None
     phase_calibration = None
-    with FieldSource(request["field"], request["geometry"]) as source:
+    init_cache = max(256 << 20, chunk_cache_floor(request["field"], request["geometry"]))
+    source = FieldSource(request["field"], request["geometry"], cache_bytes=init_cache)
+    try:
+        source.validate()
         if request.get("phase") == "auto":
             if ct is None:
                 raise ValueError("phase='auto' requires CT source (--source or --scroll)")
@@ -1772,77 +2127,119 @@ def extract_spiral(
             )
         nz = source.shape[0]
         rows_origin = (float(source.origin[2]), float(source.spacing[2]))
-        source.validate(hashes=True)
-    recipe_path = output / "SPIRAL_RECIPE.json"
-    if resume:
-        if not recipe_path.exists() or json.loads(recipe_path.read_text()) != recipe:
-            raise ValueError("resume requires the identical spiral recipe in the same output")
-    else:
-        output.mkdir(parents=False, exist_ok=False)
-        atomic_json(recipe_path, recipe)
-    (output / "SPIRAL.json").unlink(missing_ok=True)
-    shutil.rmtree(output / "work", ignore_errors=True)
-    started = time.monotonic()
-    jobs = _jobs(recipe, nz)
-    field, geometry = request["field"], request["geometry"]
-    k0, k1 = recipe["turns"]
-    um = recipe["geometry"]["voxel_um"]
+        source.validate(hashes=validate_hashes)
+        if workers > 1:
+            source.close()
+            source = None
 
-    def run_all(pool):
-        def each(function, items):
-            if pool is None:
-                return [function(*item) for item in items]
-            return [f.result() for f in [pool.submit(function, *item) for item in items]]
+        recipe_path = output / "SPIRAL_RECIPE.json"
+        if resume:
+            if not recipe_path.exists() or json.loads(recipe_path.read_text()) != recipe:
+                raise ValueError("resume requires the identical spiral recipe in the same output")
+        else:
+            output.mkdir(parents=False, exist_ok=False)
+            atomic_json(recipe_path, recipe)
+        (output / "SPIRAL.json").unlink(missing_ok=True)
+        shutil.rmtree(output / "work", ignore_errors=True)
+        started = time.monotonic()
+        jobs = _jobs(recipe, nz)
+        field, geometry = request["field"], request["geometry"]
+        k0, k1 = recipe["turns"]
+        um = recipe["geometry"]["voxel_um"]
 
-        results = each(
-            run_job, [(field, geometry, recipe, job, output, correction) for job in jobs]
-        )
-        prepared = {
-            p["turn"]: p
-            for p in each(
-                _prepare_turn, [(output, recipe, k, rows_origin) for k in range(k0, k1 + 1)]
+        def run_all(slab_pool, turn_pool):
+            nonlocal source
+
+            def each(pool, function, items):
+                if pool is None:
+                    return [function(*item) for item in items]
+                return [f.result() for f in [pool.submit(function, *item) for item in items]]
+
+            base_src = source if slab_pool is None else None
+            job_suffix = (base_src,) if base_src is not None else ()
+            results = each(
+                slab_pool,
+                run_job,
+                [(field, geometry, recipe, job, output, correction) + job_suffix for job in jobs],
             )
-        }
-        patches, bridges = {}, {}
-        if k0 < k1 and field.get("support_policy") != "stored":
-            slabs = [
-                (field, geometry, recipe, output, z, min(z + recipe["slab"], nz), correction)
-                for z in range(0, nz, recipe["slab"])
+            prepared = {
+                p["turn"]: p
+                for p in each(
+                    turn_pool,
+                    _prepare_turn,
+                    [(output, recipe, k, rows_origin) for k in range(k0, k1 + 1)],
+                )
+            }
+            patches, bridges = {}, {}
+            if k0 < k1 and field.get("support_policy") != "stored":
+                slabs = [
+                    (
+                        field,
+                        geometry,
+                        recipe,
+                        output,
+                        z,
+                        min(z + recipe["slab"], nz),
+                        correction,
+                    )
+                    + job_suffix
+                    for z in range(0, nz, recipe["slab"])
+                ]
+                for updates, slab_bridges in each(slab_pool, _cut_slab, slabs):
+                    for k, parts in updates.items():
+                        patches.setdefault(k, []).extend(parts)
+                    for k, parts in slab_bridges.items():
+                        bridges.setdefault(k, []).extend(parts)
+            if source is not None:
+                source.close()
+                source = None
+            turn_tasks = [
+                (
+                    output,
+                    recipe,
+                    k,
+                    rows_origin,
+                    patches.get(k, ()),
+                    bridges.get(k, ()),
+                    prepared[k]["slabs"],
+                )
+                for k in range(k0, k1 + 1)
+                if not prepared[k]["empty"]
             ]
-            for updates, slab_bridges in each(_cut_slab, slabs):
-                for k, parts in updates.items():
-                    patches.setdefault(k, []).extend(parts)
-                for k, parts in slab_bridges.items():
-                    bridges.setdefault(k, []).extend(parts)
-        turn_tasks = [
-            (
-                output,
-                recipe,
-                k,
-                rows_origin,
-                patches.get(k, ()),
-                bridges.get(k, ()),
-                prepared[k]["slabs"],
+            stitched = [s for s in each(turn_pool, stitch_turn, turn_tasks) if s is not None]
+            present = {s["turn"] for s in stitched}
+            pairs = each(
+                slab_pool,
+                _pair_gap,
+                [(output, recipe, k, um) for k in sorted(present) if k + 1 in present],
             )
-            for k in range(k0, k1 + 1)
-            if not prepared[k]["empty"]
-        ]
-        stitched = [s for s in each(stitch_turn, turn_tasks) if s is not None]
-        present = {s["turn"] for s in stitched}
-        pairs = each(
-            _pair_gap, [(output, recipe, k, um) for k in sorted(present) if k + 1 in present]
-        )
-        return results, prepared, stitched, pairs
+            return results, prepared, stitched, pairs
 
-    if workers == 1:
-        _, prepared, stitched, pairs = run_all(None)
-    else:
-        import multiprocessing
+        eff_turn_workers = workers if turn_workers is None else turn_workers
+        if workers == 1 and eff_turn_workers == 1:
+            _, prepared, stitched, pairs = run_all(None, None)
+        else:
+            import multiprocessing
 
-        with ProcessPoolExecutor(
-            max_workers=workers, mp_context=multiprocessing.get_context("spawn")
-        ) as pool:
-            _, prepared, stitched, pairs = run_all(pool)
+            ctx = multiprocessing.get_context("spawn")
+            with ExitStack() as stack:
+                slab_pool = (
+                    stack.enter_context(ProcessPoolExecutor(max_workers=workers, mp_context=ctx))
+                    if workers > 1
+                    else None
+                )
+                if eff_turn_workers == 1:
+                    turn_pool = None
+                elif eff_turn_workers == workers:
+                    turn_pool = slab_pool
+                else:
+                    turn_pool = stack.enter_context(
+                        ProcessPoolExecutor(max_workers=eff_turn_workers, mp_context=ctx)
+                    )
+                _, prepared, stitched, pairs = run_all(slab_pool, turn_pool)
+    finally:
+        if source is not None:
+            source.close()
     if not keep_pieces:
         shutil.rmtree(output / "pieces", ignore_errors=True)
     spliced_report = None

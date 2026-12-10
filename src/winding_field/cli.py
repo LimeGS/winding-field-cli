@@ -1111,6 +1111,17 @@ def main(argv=None):
     p.add_argument("--cache", help="catalog or CT cache directory")
     p.add_argument("--turns", nargs=2, type=int, required=True, metavar=("K0", "K1"))
     p.add_argument("--workers", type=int, default=1, help="parallel jobs (processes)")
+    p.add_argument(
+        "--turn-workers",
+        type=int,
+        default=None,
+        help="parallel workers for full-turn weld/rasterise/stitch stages (defaults to --workers)",
+    )
+    p.add_argument(
+        "--no-validate-all-hashes",
+        action="store_true",
+        help="skip upfront SHA-256 scan of all chunks before extraction (manifest and every read chunk are still verified)",
+    )
     p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
     p.add_argument("--output", required=True)
     p.add_argument("--resume", action="store_true")
@@ -1937,6 +1948,8 @@ def main(argv=None):
                     args.turns,
                     args.output,
                     workers=args.workers,
+                    turn_workers=args.turn_workers,
+                    validate_hashes=not args.no_validate_all_hashes,
                     resume=args.resume,
                     keep_pieces=args.keep_pieces,
                     correction=correction,
