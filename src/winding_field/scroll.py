@@ -1089,7 +1089,11 @@ def _merge_chunk(task):
             from .field import map_axes
 
             meta = tile.prepared
-            channel = "surface_phase" if meta.get("surface_method") == "lasagna" else "presence"
+            channel = (
+                "surface_phase"
+                if meta.get("surface_method") in ("lasagna", "winding-surface")
+                else "presence"
+            )
             presence = tile.maps.sample(
                 (channel,), map_axes(meta, tile.geometry, own_lo - tile.lo, own_hi - tile.lo)
             )[channel]

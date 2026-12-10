@@ -79,11 +79,16 @@ def snapshot_exports(root, stage):
             # Streamed manifests import into lasagna-import; reuse requires its provenance.
             "lasagna-import/IDENTITY.json",
             "lasagna-import/document-*.json",
+            "WINDING_SURFACE.json",
+            "winding-surface-source/IDENTITY.json",
+            "winding-surface-source/WORK.json",
+            "winding-surface-source/winding_tiles.json",
+            "winding-surface-import/IDENTITY.json",
             "coarse/IDENTITY.json",
             "coarse/COARSE.json",
             "coarse/CALIBRATION.json",
         ],
-        "fibres": ["fibres/*.afv"],
+        "fibres": ["fibres/*.afv", "fibres/AFV_CUTS.json"],
         "field": [],
         "mesh": ["meshes/*.obj"],
         "flatten": ["flat/*.obj", "flat/*.png", "flat/atlas.sqlite"],
@@ -180,7 +185,20 @@ def plan(config, volume=None, stages=()):
             raise ValueError("ROI needs at least two observation samples per axis")
         validate_observations(config, volume, shape)
         method = "external-afv" if config.get("fibres") else config.get("prediction", "classical")
-        halo = 0 if method == "external-afv" and config.get("lasagna_input") else 40 * stride
+        from .config import effective_surface_model
+
+        surface_kind = effective_surface_model(config)
+        halo = (
+            0
+            if (
+                (
+                    surface_kind == "winding-surface"
+                    and method in ("external-afv", "winding-surface")
+                )
+                or (method == "external-afv" and config.get("lasagna_input"))
+            )
+            else 40 * stride
+        )
         input_lo = np.maximum(0, lo - halo)
         input_hi = np.minimum(volume.shape, hi + halo)
         if method in ("sd2", "qual-v2"):
@@ -202,7 +220,21 @@ def plan(config, volume=None, stages=()):
         lasagna_staging = lasagna_workspace = lasagna_import = lasagna_products = 0
         lasagna_input = None
         lasagna_grids = {}
-        if config.get("lasagna_input"):
+        winding_tiles_input = None
+        winding_tiles_bytes = 0
+        if surface_kind == "winding-surface":
+            from . import winding_surface
+
+            if config.get("winding_tiles"):
+                winding_tiles_input = winding_surface.source_identity(
+                    config["winding_tiles"], volume.identity, observations
+                )
+                winding_tiles_bytes = math.prod(shape.tolist()) * 16
+            else:
+                tile_info = winding_surface.tile_plan(shape, config)
+                voxel_total = sum(math.prod(t["shape_zyx"]) for t in tile_info["tiles"])
+                winding_tiles_bytes = voxel_total * 24
+        elif config.get("lasagna_input"):
             from .lasagna_input import source_identity, streamed
 
             if streamed(config):
@@ -293,6 +325,7 @@ def plan(config, volume=None, stages=()):
             + lasagna_workspace
             + lasagna_import
             + lasagna_products
+            + winding_tiles_bytes
         )
         fibre_bytes = observation_nodes * 12
         if config.get("fibres"):
@@ -334,6 +367,8 @@ def plan(config, volume=None, stages=()):
             "maps",
             "lasagna",
             "lasagna-source",
+            "winding-surface-source",
+            "winding-surface-import",
             "fibres",
             "field",
             "meshes",
@@ -362,7 +397,16 @@ def plan(config, volume=None, stages=()):
             if config.get("bounded_preparation"):
                 products["field"] = output_bytes - prepare_bytes - fibre_bytes
             output_bytes = sum(products.values())
-            folders = ("maps", "lasagna", "lasagna-source", "fibres", "field", "tifxyz")
+            folders = (
+                "maps",
+                "lasagna",
+                "lasagna-source",
+                "winding-surface-source",
+                "winding-surface-import",
+                "fibres",
+                "field",
+                "tifxyz",
+            )
             product_reserve = max(product_reserve, reserve)
             extra.update(
                 stages=[name for name, _ in path],
@@ -384,6 +428,8 @@ def plan(config, volume=None, stages=()):
             )
         if config.get("bounded_preparation") and terminal == "tifxyz":
             folders = (*folders, "coarse", "pairs")
+        if surface_kind == "winding-surface":
+            extra["winding_tiles_input"] = winding_tiles_input
         output = Path(config["output"])
         parent = output if output.exists() else output.parent
         written = sum(
@@ -414,7 +460,9 @@ def plan(config, volume=None, stages=()):
             roi_lo_zyx=lo.tolist(),
             roi_hi_zyx=hi.tolist(),
             shape_zyx=shape.tolist(),
-            surface_method="external-lasagna"
+            surface_method="winding-surface"
+            if surface_kind == "winding-surface"
+            else "external-lasagna"
             if lasagna_input
             else "classical"
             if method == "classical"
@@ -452,9 +500,11 @@ def plan(config, volume=None, stages=()):
 def _validate_products(root, state, stop=None, volume=None, *, verified_fibres=None):
     from .artifacts import Tiles
     from .lasagna import validate_retained as validate_lasagna
+    from .winding_surface import validate_retained as validate_winding
     from .afv import validate_retained as validate_afv
 
     validate_lasagna(root, state.get("config", {}), volume=volume)
+    validate_winding(root, state.get("config", {}), volume=volume)
     bounded = state.get("config", {}).get("bounded_preparation", False)
     if (
         bounded
@@ -953,8 +1003,12 @@ def run(
                         state["tifxyz_result"] = result
             estimate = plan(config, volume, state["stages"])
             state["plan"] = estimate
+            from .config import effective_surface_model
+
+            surface_kind = effective_surface_model(config)
             if (
                 not resume
+                and surface_kind == "lasagna"
                 and not config.get("lasagna_input")
                 and (config.get("fibres") or config.get("prediction", "classical") != "classical")
             ):
@@ -966,10 +1020,25 @@ def run(
                     config.get("offline", False),
                     prediction="lasagna",
                 )
+            if not resume and surface_kind == "winding-surface" and not config.get("winding_tiles"):
+                from . import models
+
+                models.checkpoint(
+                    config.get("winding_model_path"),
+                    config.get("offline", False),
+                    prediction="winding-surface",
+                )
             if estimate["lasagna_input"]:
                 if "lasagna_input" in state and state["lasagna_input"] != estimate["lasagna_input"]:
                     raise ValueError("external Lasagna input identity changed")
                 state["lasagna_input"] = estimate["lasagna_input"]
+            if estimate.get("winding_tiles_input"):
+                if (
+                    "winding_tiles_input" in state
+                    and state["winding_tiles_input"] != estimate["winding_tiles_input"]
+                ):
+                    raise ValueError("external winding tiles input identity changed")
+                state["winding_tiles_input"] = estimate["winding_tiles_input"]
             reserve = max(estimate["reserve_bytes"], estimate.get("tifxyz_reserve_disk_bytes", 0))
             # The estimate assumes uncompressed products; a measured ratio may scale it.
             required = int(
@@ -1014,7 +1083,20 @@ def run(
                         else:
                             imported = estimate["lasagna_input"]
                             verified = imported if imported and "path" in imported else None
-                            result = prepare(volume, root, config, stop, verified_lasagna=verified)
+                            imported_winding = estimate.get("winding_tiles_input")
+                            verified_winding = (
+                                imported_winding
+                                if imported_winding and "manifest_path" in imported_winding
+                                else None
+                            )
+                            result = prepare(
+                                volume,
+                                root,
+                                config,
+                                stop,
+                                verified_lasagna=verified,
+                                verified_winding=verified_winding,
+                            )
                         if result["status"] == "PREPARED" and not config.get("bounded_preparation"):
                             if (
                                 export_lasagna(
@@ -1120,6 +1202,13 @@ def run(
                 config["fibres"], config.get("fibres_geometry"), volume.identity
             ):
                 raise ValueError("external AFV input changed during run")
+            if config.get("winding_tiles"):
+                from . import winding_surface
+
+                if winding_surface.source_identity(
+                    config["winding_tiles"], volume.identity, estimate["observations"]
+                ) != estimate.get("winding_tiles_input"):
+                    raise ValueError("external winding tiles changed during run")
             state.update(
                 status="COMPLETE" if terminal in state["stages"] else "PAUSED",
                 updated=time.time(),

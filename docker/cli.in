@@ -1,3 +1,3 @@
 # Compile together with pyproject.toml --extra plot --extra tifxyz.
-winding-field @ git+https://github.com/LimeGS/winding-field@e0a29b15cf77cd237e76bc3d80a62224e06c5006
+winding-field @ git+https://github.com/LimeGS/winding-field@16b95c1b9d6879c9128b86315ba09368a0c8f649
 torch==2.10.0
