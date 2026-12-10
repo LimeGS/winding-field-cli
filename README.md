@@ -445,6 +445,7 @@ See [flattening setup and advanced reference](docs/FLATTENING.md) for details.
 | Experimental: choose LSCM/SLIM and patches/whole sheet | `export-sheets --flattening-solver lscm-slim\|lscm\|slim --scope patches\|sheet` — [configuration](docs/FLATTENING.md#experimental-solver--scope-matrix) |
 | Extract and join continuous W ranges | `extract-range`, `join-ranges` — [recipe](docs/RANGES.md) |
 | Measure the umbilicus and estimate handedness and sheet step of a scroll | `calibrate-spiral` — [SPIRAL.md](docs/SPIRAL.md#calibration-calibrate-spiral) |
+| Fit and score a slow drift correction of the field from fibres | `correct-field`, then `--correction` — [SPIRAL.md](docs/SPIRAL.md#drift-correction-correct-field---correction) |
 | Extract whole spiral turns as one tifxyz per turn | `extract-spiral` — [method and limits](docs/SPIRAL.md) |
 | Flatten those turns | `export-sheets --mesh-bundle SPIRAL_DIR` — [SPIRAL.md](docs/SPIRAL.md#flattening-the-turns) |
 | Relative-winding crossings for villa's spiral fit | `export-spiral-crossings` — [format and use](docs/SPIRAL-CROSSINGS.md) |

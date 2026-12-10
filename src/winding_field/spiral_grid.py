@@ -42,6 +42,7 @@ from scipy.sparse.csgraph import connected_components
 import io
 import zipfile
 
+from .range_surface import _CorrectedSource
 from .spiral_cut import SEAM_HALF_WIDTH_CELLS, centre_xy, cut_width, recover_cuts, seam_mask
 from .surface_sources import FieldSource, chunk_cache_floor
 from .util import atomic_json, file_sha
@@ -262,6 +263,48 @@ class SpiralSource:
             s = values / self.recipe["sheet_step"] - self.recipe["h"] * theta / (2 * np.pi)
         inadmissible = seam_mask(x, y, z, self.recipe["umbilicus"], d)
         return s, valid & ~inadmissible
+
+
+class _CorrectedView(_CorrectedSource):
+    """``range_surface._CorrectedSource`` that forwards other attributes (``voxel_um``)."""
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._source, name)
+
+
+def _corrected(source, recipe, correction):
+    """``source`` reading ``W + sheet_step * c`` when the recipe names a correction.
+
+    The recipe and the object must agree: a recipe with a correction never reads the raw
+    field, and a correction never enters a recipe that does not record it.
+    """
+    expected = recipe.get("correction")
+    if expected is None and correction is None:
+        return source
+    if expected is None or correction is None or correction.sha256 != expected["sha256"]:
+        raise ValueError("spiral recipe and field correction disagree")
+    return _CorrectedView(source, correction, recipe["sheet_step"])
+
+
+def _correction_entry(correction):
+    """Recipe identity of a correction: its sha256, the formula and the evaluating code."""
+    code = getattr(correction, "sha256", None)
+    if (
+        type(code) is not str
+        or len(code) != 64
+        or set(code) - set("0123456789abcdef")
+        or not callable(getattr(correction, "values", None))
+    ):
+        raise ValueError("correction requires a sha256 and a values(z, y, x) method")
+    here = Path(__file__)
+    return dict(
+        sha256=code,
+        application="s = (W + sheet_step * c(global node index zyx)) / sheet_step "
+        "- h * theta / 2pi",
+        code={n: file_sha(here.with_name(n)) for n in ("field_correction.py", "range_surface.py")},
+    )
 
 
 def _jobs(recipe, nz):
@@ -581,7 +624,7 @@ def _level(recipe, k):
     return k + recipe["phase"]
 
 
-def run_job(field, geometry, recipe, job, output):
+def run_job(field, geometry, recipe, job, output, correction=None):
     """Extract one slab x turn-group 3D mesh job; idempotent through its done marker."""
     from .native_mesh import extract_mesh
 
@@ -601,7 +644,7 @@ def run_job(field, geometry, recipe, job, output):
     levels = [_level(recipe, k) for k in range(k0, k1 + 1)]
     turn_of = {lv: k for k, lv in zip(range(k0, k1 + 1), levels)}
     with FieldSource(field, geometry) as base:
-        source = SpiralSource(base, recipe, z0, z1)
+        source = SpiralSource(_corrected(base, recipe, correction), recipe, z0, z1)
         extract_mesh(source, store, levels, tile=recipe["tile"], level_batch=len(levels))
         z_origin, dz = float(base.origin[2]), float(base.spacing[2])
     z_lo_world = z_origin + z0 * dz
@@ -943,7 +986,7 @@ def _read_turn_edges(output, k, lo, hi, width):
     return xyz, occupied
 
 
-def _cut_slab(field, geometry, recipe, output, start, stop):
+def _cut_slab(field, geometry, recipe, output, start, stop, correction=None):
     """Use the full-scroll native flanks to recover 2D cut columns and 3D seam-bridge ribbons."""
     nz = geometry["shape_zyx"][0]
     dz = float(geometry["spacing_xyz"][2])
@@ -971,7 +1014,8 @@ def _cut_slab(field, geometry, recipe, output, start, stop):
         return {}, {}
     cache = max(64 << 20, chunk_cache_floor(field, geometry))
     owned = (start - lo, min(stop, nz - 1) - lo)
-    with FieldSource(field, geometry, cache_bytes=cache) as source:
+    with FieldSource(field, geometry, cache_bytes=cache) as raw:
+        source = _corrected(raw, recipe, correction)
         z = source.origin[2] + np.arange(lo, hi) * source.spacing[2]
         centres = np.column_stack(_centre(recipe["umbilicus"], z))
         grids = np.stack(grids)
@@ -1164,8 +1208,16 @@ def _pair_gap(output, recipe, k, um):
     )
 
 
-def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_pieces=False):
-    """Extract turns K0..K1 (inclusive) as one 3D surface + cylindrical tifxyz per turn."""
+def extract_spiral(
+    request, turns, output, *, workers=1, resume=False, keep_pieces=False, correction=None
+):
+    """Extract turns K0..K1 (inclusive) as one 3D surface + cylindrical tifxyz per turn.
+
+    ``correction`` is an optional loaded field correction (``correction_workflow.
+    load_correction``): every read then returns ``W + sheet_step * c``, so the turn is the
+    level set of ``S + c``. Its sha256 and evaluating code enter the recipe, so resume
+    refuses an output written with another correction or without one.
+    """
     if type(resume) is not bool or type(workers) is not int or workers < 1:
         raise ValueError("invalid spiral run settings")
     if not isinstance(request, dict) or not {"field", "geometry"} <= request.keys():
@@ -1175,6 +1227,8 @@ def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_piec
         raise ValueError("spiral output cannot be a symlink")
     with FieldSource(request["field"], request["geometry"]) as source:
         recipe = spiral_recipe(request, source, list(turns))
+        if correction is not None:
+            recipe["correction"] = _correction_entry(correction)
         nz = source.shape[0]
         rows_origin = (float(source.origin[2]), float(source.spacing[2]))
         source.validate(hashes=True)
@@ -1199,7 +1253,9 @@ def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_piec
                 return [function(*item) for item in items]
             return [f.result() for f in [pool.submit(function, *item) for item in items]]
 
-        results = each(run_job, [(field, geometry, recipe, job, output) for job in jobs])
+        results = each(
+            run_job, [(field, geometry, recipe, job, output, correction) for job in jobs]
+        )
         prepared = {
             p["turn"]: p
             for p in each(
@@ -1209,7 +1265,7 @@ def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_piec
         patches, bridges = {}, {}
         if k0 < k1 and field.get("support_policy") != "stored":
             slabs = [
-                (field, geometry, recipe, output, z, min(z + recipe["slab"], nz))
+                (field, geometry, recipe, output, z, min(z + recipe["slab"], nz), correction)
                 for z in range(0, nz, recipe["slab"])
             ]
             for updates, slab_bridges in each(_cut_slab, slabs):
@@ -1282,6 +1338,9 @@ def extract_spiral(request, turns, output, *, workers=1, resume=False, keep_piec
         pairs=[p for p in pairs if p is not None],
         wall_s=round(time.monotonic() - started, 1),
         ignored_range_keys=sorted(set(request) & set(RANGE_ONLY_KEYS)),
+        correction=None
+        if correction is None
+        else dict(sha256=correction.sha256, status=getattr(correction, "status", None)),
         physical_acceptance=False,
     )
     atomic_json(output / "SPIRAL.json", result)

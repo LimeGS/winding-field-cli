@@ -122,8 +122,12 @@ with RangeReader("joined") as reader:
   The key is recipe identity: it survives `join-ranges`, and ranges with
   different values, or with and without the key, do not resume or join. The
   value belongs to one field; the recipe already binds that field's SHA256.
-- Python callers can pass `extract_range(..., correction=obj)`, an optional
-  drift correction applied at extraction (no CLI flag yet). `obj.sha256` is 64
+- `--correction DIR` (a `correct-field` sidecar, see
+  [SPIRAL.md](SPIRAL.md#drift-correction-correct-field---correction)) applies a drift
+  correction at extraction. It is checked against this request's field, geometry,
+  umbilicus, `h` and effective `sheet_step`, and a `NO_GAIN` sidecar is refused unless
+  `--allow-no-gain`. Python callers can pass `extract_range(..., correction=obj)`
+  directly (`correction_workflow.load_correction` returns such an object). `obj.sha256` is 64
   lowercase hex characters; `obj.values(z, y, x)` receives **global** source
   node indices as integer arrays that broadcast against each other and returns
   `c` in sheets. Every value the extractor reads becomes
