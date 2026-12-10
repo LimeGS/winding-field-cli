@@ -821,6 +821,7 @@ def _raster_charts(cut, uv, face_ids, source_ids, cut_base, chart_faces):
 def _save_mapped(store, component, charts, quality):
     """Persist raster charts as MAPPED with their global UV; returns mapped area."""
     records, edges, total = [], [], 0.0
+    pending = []
     for chart in charts:
         store.check()
         v, f, uv = chart["vertices"], chart["faces"], chart["uv"]
@@ -829,7 +830,7 @@ def _save_mapped(store, component, charts, quality):
             np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1).sum()
             / 2
         )
-        store.save_arrays(
+        store.stage_arrays(
             "charts/" + name + ".npz",
             vertices=v,
             faces=f,
@@ -837,7 +838,13 @@ def _save_mapped(store, component, charts, quality):
             face_ids=chart["face_ids"],
             vertex_ids=chart["vertex_ids"],
         )
-        store.save_arrays("uv/" + name + ".npz", uv=uv)
+        # Whole-sheet charts already contain their final UV. The renderer reads
+        # the named payload's "uv" array, so a second identical file is unnecessary.
+        uv_path = "charts/" + name + ".npz"
+        pending.append(uv_path)
+        if len(pending) >= 32:
+            store.register_many(pending)
+            pending.clear()
         low, high = uv.min(0), uv.max(0)
         records.append(
             (
@@ -845,7 +852,7 @@ def _save_mapped(store, component, charts, quality):
                 int(component),
                 area,
                 len(f),
-                "uv/" + name + ".npz",
+                uv_path,
                 float(low[0]),
                 float(high[0]),
                 float(low[1]),
@@ -872,6 +879,7 @@ def _save_mapped(store, component, charts, quality):
                 )
             )
         total += area
+    store.register_many(pending)
     with store.db:
         store.db.executemany(
             "INSERT OR IGNORE INTO charts(name,component,area,faces,status,uv_path,minx,maxx,miny,maxy,quality) "
@@ -1313,7 +1321,7 @@ def flatten_sheet(
             )
         quality = dict(
             method="SLIM",
-            backend="flatboi",
+            backend=solver.get("backend", "flatboi"),
             scope="sheet",
             iterations=solver["steps"],
             converged=solver["converged"],

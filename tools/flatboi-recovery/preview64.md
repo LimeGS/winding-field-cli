@@ -11,7 +11,7 @@ python tools/flatboi-recovery/make_preview64.py /path/to/squashfs-root/AppRun /p
 export WINDING_FLATBOI_PREVIEW64=/path/to/preview64/AppRun
 ```
 
-Run the existing native SLIM command in this environment. Both sheet and chart scope record `historical-preview64` and its binary hash in the export identity. Use a fresh output directory the first time this recipe is selected. Unsetting the variable selects the standard recipe for future exports. The CUDA prototype remains a separate benchmark executable.
+Run the existing native SLIM command in this environment. Both sheet and chart scope record `historical-preview64` and its binary hash in the export identity. Use a fresh output directory the first time this recipe is selected. Unsetting the variable selects the standard recipe for future exports. The original hybrid CUDA prototype remains a separate benchmark executable. The newer [resident CUDA backend](slim-cuda.md) is available separately and accepts numerical differences.
 
 ## Pin and audit
 
