@@ -102,6 +102,10 @@ def test_inward_rays_are_reversed_onto_the_same_points(tmp_path):
 
 def test_drop_ambiguous_removes_tangent_rays_from_every_array(tmp_path):
     src = store(tmp_path / "in", RAYS)
+    man = json.loads((src / "manifest.json").read_text())
+    man["crossings_per_ray"] = dict(min=1, max=99)
+    man["fingerprint"] = sc.manifest_fingerprint(man)
+    (src / "manifest.json").write_text(json.dumps(man))
     out = tmp_path / "out"
     orient.main(
         [str(src), "--umbilicus", str(umbilicus(tmp_path)), "--output", str(out)]
@@ -111,4 +115,10 @@ def test_drop_ambiguous_removes_tangent_rays_from_every_array(tmp_path):
     # the tangent ray and the obliquely inward one (trend between -0.5 and 0) are both ambiguous
     assert len(b["ray_origin_zyx"]) == 2 and b["crossing_offsets"].tolist() == [0, 4, 7]
     assert b["manifest"]["source_attributes"]["orientation"]["rays_dropped"] == 2
+    assert b["manifest"]["crossings_per_ray"] == dict(min=3, max=4)
     assert np.load(out / "confidence" / "median_gap_um.npy").tolist() == [0, 1]
+    lookup = orient.umbilicus_lookup(umbilicus(tmp_path))
+    empty = orient.radius_trend(
+        np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), np.array([0], np.int64), lookup
+    )
+    assert len(empty) == 0

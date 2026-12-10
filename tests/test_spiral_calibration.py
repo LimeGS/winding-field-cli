@@ -276,3 +276,91 @@ def test_cli_calibrate_spiral_keeps_a_given_axis_and_handedness(tmp_path, capsys
     recipe = json.loads((tmp_path / "c/recipe.json").read_text())
     assert recipe["umbilicus"] == axis and report["umbilicus"]["method"] == "given"
     assert recipe["h"] == -1 and report["h"]["source"] == "request"
+
+
+def test_double_wall_ct_profile_picks_fundamental_sheet_period_over_subpeak(tmp_path):
+    """Two bright epidermal walls per sheet (0.38 * P apart) must yield P, not 0.38 * P."""
+    r = request(tmp_path)
+
+    def ct_line(xyz):
+        cx, cy = centre(xyz[:, 2])
+        rad = np.hypot(xyz[:, 0] - cx, xyz[:, 1] - cy)
+        phase = (rad % PITCH) / PITCH
+        wall_a = np.exp(-0.5 * (np.minimum(phase, 1.0 - phase) / 0.06) ** 2)
+        wall_b = 0.85 * np.exp(-0.5 * ((phase - 0.38) / 0.06) ** 2)
+        return 40.0 + 160.0 * (wall_a + wall_b)
+
+    settings = dict(SETTINGS, min_pitch_um=1.5 * UM, max_pitch_um=14 * UM)
+    with FieldSource(r["field"], r["geometry"]) as source:
+        step, report = sheet_step_from_ct(source, UMB, ct_line, 0.25 * UM, settings)
+    assert step == pytest.approx(STEP, rel=0.04)
+    assert report["pitch_um_p25_p50_p75"][1] == pytest.approx(PITCH * UM, rel=0.04)
+
+
+def test_exterior_masked_scroll_rim_artifact_is_not_mistaken_for_core(tmp_path):
+    """Unconstrained extreme W touching the exterior ~ok scroll mask must be rejected."""
+    r = request(tmp_path)
+    values = np.load(r["field"]["path"])
+    _, y, x = np.indices(values.shape).astype(float)
+    dist = np.hypot(x - 32.0, y - 32.0)
+    mask = dist <= 26.0  # circular scroll support inside 64x64 box; never touches box edge!
+    # Put an unconstrained extreme-low-W artifact along one arc of the scroll's outer rim.
+    rim_artifact = mask & (dist > 22.0) & (x > 40.0)
+    values[rim_artifact] = -80.0
+    mask_path = tmp_path / "mask.npy"
+    np.save(r["field"]["path"], values)
+    np.save(mask_path, mask)
+    r["field"]["sha256"] = file_sha(r["field"]["path"])
+    r["field"]["mask"] = dict(path=str(mask_path), sha256=file_sha(mask_path))
+    with FieldSource(r["field"], r["geometry"]) as source:
+        polyline, report = umbilicus_from_field(source, SETTINGS)
+    assert report["core"] == "low W"
+    cx, cy = centre(polyline[:, 2])
+    assert np.hypot(polyline[:, 0] - cx, polyline[:, 1] - cy).max() < 0.4
+
+
+def test_apply_estimates_writes_directly_runnable_recipe(tmp_path, capsys):
+    from winding_field.cli import main
+    from winding_field.spiral_grid import extract_spiral
+
+    r = request(tmp_path)
+    # Use 100 um world units so default fibre_r_min_um=1000 um sits inside r >= 12 world units.
+    r["geometry"]["voxel_um"] = 100.0
+    r["geometry"]["sheet_step"] = 9.0  # deliberately uncalibrated geometry step
+    (tmp_path / "config.json").write_text(json.dumps(r))
+    afv = tmp_path / "fibres.afv"
+    write_afv(afv, list(spiral_chains(-1)), spacing_um=UM)
+    # Set AFV frame spacing to 100 um so AFV voxels (= world units) map back 1:1 to world units.
+    db = sqlite3.connect(afv)
+    db.execute(
+        "UPDATE metadata SET value=? WHERE key='frame'",
+        (json.dumps(dict(origin_xyz_um=[0.0, 0.0, 0.0], spacing_xyz_um=[100.0] * 3)),),
+    )
+    db.commit()
+    db.close()
+    argv = [
+        "calibrate-spiral",
+        "--config",
+        str(tmp_path / "config.json"),
+        "--fibres-afv",
+        str(afv),
+        "--apply-estimates",
+        "--inner-w",
+        "6",
+        "--slab-um",
+        "400",
+        "--smooth-um",
+        "800",
+        "--plane-stride",
+        "1",
+        "--output",
+        str(tmp_path / "c"),
+    ]
+    assert main(argv) == 0, capsys.readouterr().err
+    recipe = json.loads((tmp_path / "c/recipe.json").read_text())
+    report = json.loads((tmp_path / "c/SPIRAL-CALIBRATION.json").read_text())
+    assert recipe["h"] == -1 and report["h"]["source"] == "fibres_estimate"
+    assert recipe["sheet_step"] == pytest.approx(STEP, rel=0.03)
+    assert report["sheet_step"]["source"] == "fibres_estimate"
+    done = extract_spiral(dict(recipe, nth=128, slab=20, min_area_mm2=0.0), [2, 2], tmp_path / "s")
+    assert done["status"] == "SPIRAL_READY"
