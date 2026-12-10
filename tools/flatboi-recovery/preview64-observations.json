@@ -1822,7 +1822,127 @@
     "preview64-omp4-0306B": {
       "candidate_omp_num_threads": 4,
       "pastix_threads": 1
+    },
+    "local_preview64_pastix4_0306B": {
+      "host": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "machine": "x86_64",
+      "effective_threads": 1,
+      "executables": {
+        "reference": {
+          "path": "/workspace/scratch/78276338a5fc/wf-tools/preview64/AppRun",
+          "executable_sha256": "c1e0ca2ea1616967f6da5907c60ea3fe114e840834154ccde758856f85510517",
+          "binary_sha256": "8314a0a2c50de54a20255d408e67e71fb76e3b87e9a514647860f4f4767f17ad"
+        },
+        "candidate": {
+          "path": "/workspace/scratch/78276338a5fc/wf-tools/preview64-smp4",
+          "executable_sha256": "bb98868f8c6adf4c0d3a1fdbe89f1b44cdb57b9267d1479e961d6c5d386380b5",
+          "binary_sha256": "bb98868f8c6adf4c0d3a1fdbe89f1b44cdb57b9267d1479e961d6c5d386380b5"
+        }
+      },
+      "mesh_sha256": "e2675b0987b3d2c9c36ce5c1a41e3ac32b507eedddf4e0c985183571babb467c",
+      "synthetic_grid": null,
+      "iterations": 200,
+      "tolerance": 1e-06,
+      "candidate_args": [],
+      "records": [
+        {
+          "backend": "reference",
+          "rep": 0,
+          "wall_s": 8.237633098000515,
+          "marks_s": {
+            "start_iterations": 0.4119400610006778,
+            "finish_iterations_and_metrics": 8.151426477000314,
+            "wrote_obj": 8.197770921000483
+          },
+          "steps": 162,
+          "converged": true,
+          "obj_sha256": "e3dcb56de6a94fd94231739d26a5d6d572365a184d918f21f33cbf05500f7d6b",
+          "energy_sha256": "8c421e65a765cad155ebe7d334b5b50664eb25188890157848998e3081b1c884",
+          "energy_last": 9.528098119
+        },
+        {
+          "backend": "candidate",
+          "rep": 0,
+          "wall_s": 7.746365175999927,
+          "marks_s": {
+            "start_iterations": 0.1237137480002275,
+            "finish_iterations_and_metrics": 7.664529685000161,
+            "wrote_obj": 7.710975402999793
+          },
+          "steps": 162,
+          "converged": true,
+          "obj_sha256": "28db9d3359ebe19e858fa04c16e4a8180c835ca782054e2f5f0050565dc70e3b",
+          "energy_sha256": "154d1c2237574e3ea6ce9161337284e2b6aaac1b6442f39962d5b16ac365e458",
+          "energy_last": 9.5280981189
+        },
+        {
+          "backend": "candidate",
+          "rep": 1,
+          "wall_s": 7.273057718999553,
+          "marks_s": {
+            "start_iterations": 0.13274344699948415,
+            "finish_iterations_and_metrics": 7.186368444999971,
+            "wrote_obj": 7.234284828999989
+          },
+          "steps": 162,
+          "converged": true,
+          "obj_sha256": "5325d9f03a38466ef435558e28503d03008e36bdfaa37a75d14eb94a687b1a3d",
+          "energy_sha256": "d0fbfc485c50be21679012f3762f17456da721ca87c8d83852f37c1a2ba3e8d2",
+          "energy_last": 9.5280981189
+        },
+        {
+          "backend": "reference",
+          "rep": 1,
+          "wall_s": 7.998561893000442,
+          "marks_s": {
+            "start_iterations": 0.11497595800028648,
+            "finish_iterations_and_metrics": 7.929463399000269,
+            "wrote_obj": 7.9730675680002605
+          },
+          "steps": 162,
+          "converged": true,
+          "obj_sha256": "e3dcb56de6a94fd94231739d26a5d6d572365a184d918f21f33cbf05500f7d6b",
+          "energy_sha256": "8c421e65a765cad155ebe7d334b5b50664eb25188890157848998e3081b1c884",
+          "energy_last": 9.528098119
+        },
+        {
+          "backend": "reference",
+          "rep": 2,
+          "wall_s": 7.779737028999989,
+          "marks_s": {
+            "start_iterations": 0.09780917399984901,
+            "finish_iterations_and_metrics": 7.7102476720001505,
+            "wrote_obj": 7.752541457000007
+          },
+          "steps": 162,
+          "converged": true,
+          "obj_sha256": "e3dcb56de6a94fd94231739d26a5d6d572365a184d918f21f33cbf05500f7d6b",
+          "energy_sha256": "8c421e65a765cad155ebe7d334b5b50664eb25188890157848998e3081b1c884",
+          "energy_last": 9.528098119
+        },
+        {
+          "backend": "candidate",
+          "rep": 2,
+          "wall_s": 7.446439392000684,
+          "marks_s": {
+            "start_iterations": 0.10977797299983649,
+            "finish_iterations_and_metrics": 7.374140339000405,
+            "wrote_obj": 7.420554600999822
+          },
+          "steps": 162,
+          "converged": true,
+          "obj_sha256": "ec1bb69647c6ea099c1fa86887a2f06a19b8f556d62111bf6f5992fffa03e997",
+          "energy_sha256": "6fc48fa715dfde263c231fd68be8deeb1f1a15e63f2190b2178f05f32ae8b37b",
+          "energy_last": 9.5280981185
+        }
+      ],
+      "median_wall_s": {
+        "reference": 7.998561893000442,
+        "candidate": 7.446439392000684
+      },
+      "all_exact": false,
+      "speedup_medians": 1.0741458396334862
     }
   },
-  "notes": "The 4-thread candidate overrides the harness OMP_NUM_THREADS in its wrapper. Other recorded tests use one host thread. Every fresh native call includes native I/O. Only staging and result hashes are excluded."
+  "notes": "Thread sweep wrappers override the harness environment: preview64-omp4 uses OMP_NUM_THREADS=4 with PASTIX_NUM_THREADS=1, and local_preview64_pastix4_0306B sets both to 4. All other recorded native benchmark invocations request one host thread. Every fresh native call includes native I/O. Only staging and result hashes are excluded."
 }
