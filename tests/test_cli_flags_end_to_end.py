@@ -34,6 +34,7 @@ ROOT_COMMANDS = {
     "cut-range",
     "extract-spiral",
     "calibrate-spiral",
+    "correct-field",
     "export-sheets",
     "export-spiral-crossings",
     "export-uvw",

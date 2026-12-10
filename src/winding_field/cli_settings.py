@@ -418,3 +418,18 @@ def field_overrides(args):
         if flag in values:
             result.setdefault("geometry", {})[name] = values[flag]
     return result
+
+
+def correction_arguments(parser) -> None:
+    """``--correction DIR`` and ``--allow-no-gain`` for an extraction command."""
+    parser.add_argument(
+        "--correction",
+        metavar="DIR",
+        help="correct-field sidecar: read W + sheet_step * c; checked against the field, "
+        "geometry, umbilicus, handedness and sheet_step of this request; part of the recipe",
+    )
+    parser.add_argument(
+        "--allow-no-gain",
+        action="store_true",
+        help="accept a NO_GAIN correction (held-out fibres did not improve); diagnostics only",
+    )
