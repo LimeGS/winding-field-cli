@@ -39,25 +39,43 @@ def _json(path):
         return {}
 
 
-def spiral_root(path):
-    """``(root, turns)`` for an ``extract-spiral`` output or one of its turn folders, else None.
-
-    ``turns`` is None for the whole output and ``[k]`` for a single turn folder
-    (``<root>/turns/turn_<k>``), so one turn can be exported on its own.
-    """
+def _spiral_source(path):
+    """``(root, variant, selection)`` for a spiral output, variant directory, or piece folder."""
     path = Path(path)
     if (path / "SPIRAL_RECIPE.json").is_file():
-        return path, None
+        variant = "sheets" if _json(path / "SPIRAL.json").get("per_sheet") else "turns"
+        return path, variant, None
+    if (
+        path.name in ("turns", "turns_spliced", "sheets", "sheets_spliced")
+        and (path.parent / "SPIRAL_RECIPE.json").is_file()
+    ):
+        return path.parent, path.name, None
     meta = _json(path / "meta.json")
     root = path.parent.parent
     if (
-        path.parent.name == "turns"
+        path.parent.name in ("turns", "turns_spliced")
         and (root / "SPIRAL_RECIPE.json").is_file()
         and isinstance(meta.get("turn"), int)
         and path.name == f"turn_{meta['turn']}"
     ):
-        return root, [meta["turn"]]
+        return root, path.parent.name, [meta["turn"]]
+    if (
+        path.parent.name in ("sheets", "sheets_spliced")
+        and (root / "SPIRAL_RECIPE.json").is_file()
+        and isinstance(meta.get("sheet_index"), int)
+    ):
+        return root, path.parent.name, [path.name]
     return None
+
+
+def spiral_root(path):
+    """``(root, selection)`` for an ``extract-spiral`` output or one of its turn/sheet folders, else None.
+
+    ``selection`` is None for the whole output (or variant subdirectory) and ``[k]`` or
+    ``[sheet_name]`` for a single turn/sheet folder, so one item can be exported on its own.
+    """
+    found = _spiral_source(path)
+    return None if found is None else (found[0], found[2])
 
 
 def _receipt(root):
@@ -75,8 +93,8 @@ def _receipt(root):
     return receipt, recipe
 
 
-def read_turn(folder):
-    """XYZ (rows, columns, 3; NaN where empty) and meta of one written turn."""
+def read_turn(folder, *, spiral_order=False):
+    """XYZ (rows, columns, 3; NaN where empty) and meta of one written turn or sheet."""
     import tifffile
 
     folder = Path(folder)
@@ -91,6 +109,10 @@ def read_turn(folder):
         sentinel = meta.get("invalid_xyz_sentinel", -1.0)
         empty = (xyz == sentinel).all(-1) | ~np.isfinite(xyz).all(-1) | (xyz < 0).any(-1)
     xyz[empty] = np.nan
+    if spiral_order:
+        from .spiral_orientation import GridLayout
+
+        xyz = GridLayout.from_metadata(meta).apply(xyz)
     return xyz, meta
 
 
@@ -146,13 +168,11 @@ def _write_npz(path, arrays):
     write(path, arrays)
 
 
-def _turn_piece(root, recipe, k, output, decimate):
-    """One turn as a bundle under ``output/turn_<k>``; returns its record."""
+def _bundle_piece(folder, meta, record_base, recipe, output, decimate):
+    """Build and import one turn or combined sheet bundle into ``output/<name>``."""
     from .native_mesh import import_mesh
     from .scroll import DecimationRefused, decimate_arrays
 
-    folder = root / "turns" / f"turn_{k}"
-    meta = json.loads((folder / "meta.json").read_text())
     surface_path = folder / "surface.npz"
     tracked = ["x.tif", "y.tif", "z.tif", "meta.json"]
     if (folder / "mask.tif").is_file():
@@ -164,7 +184,7 @@ def _turn_piece(root, recipe, k, output, decimate):
             faces = np.asarray(data["faces"], np.int64)
         mesh_source = "surface_3d"
     else:
-        xyz, meta = read_turn(folder)
+        xyz, meta = read_turn(folder, spiral_order=True)
         out_um = float(recipe["output_voxel_um"])
         voxel_um = float(recipe["geometry"]["voxel_um"])
         origin_um = np.asarray(recipe.get("output_origin_xyz_um", [0.0, 0.0, 0.0]), float)
@@ -172,10 +192,7 @@ def _turn_piece(root, recipe, k, output, decimate):
         vertices, faces, _ = grid_mesh(world_xyz)
         mesh_source = "grid"
     record = dict(
-        name=f"turn_{k}",
-        turn=k,
-        level_s=meta["level_s"],
-        grid_rows=meta["grid"]["rows"],
+        record_base,
         mesh_source=mesh_source,
         turn_files={n: file_sha(folder / n) for n in tracked},
         grid_vertices=len(vertices),
@@ -192,7 +209,7 @@ def _turn_piece(root, recipe, k, output, decimate):
             vertices, faces = out_v / recipe["geometry"]["voxel_um"], out_f
             record["decimation"] = dict(factor=decimate, **stats)
         except DecimationRefused as error:
-            # Flatten the turn from its full surface rather than lose it.
+            # Flatten the piece from its full surface rather than lose it.
             record["decimation"] = dict(factor=1, requested_factor=decimate, reason=str(error))
     else:
         record["decimation"] = dict(factor=1)
@@ -201,7 +218,7 @@ def _turn_piece(root, recipe, k, output, decimate):
     digest = file_sha(source)
     geometry = {key: recipe["geometry"][key] for key in GEOMETRY_KEYS}
     geometry["spiral"] = dict(
-        turn=int(k),
+        turn=int(record["turn"]),
         level_s=float(meta["level_s"]),
         h=int(recipe["h"]),
         umbilicus_xyz=[[float(v) for v in p] for p in recipe["umbilicus"]],
@@ -214,7 +231,7 @@ def _turn_piece(root, recipe, k, output, decimate):
     )
     level = result["levels"][0] if result.get("status") == "MESH_READY" else {}
     if level.get("faces") != len(faces) or level.get("vertices") != len(vertices):
-        raise ValueError(f"turn {k}: mesh import did not keep every vertex and face")
+        raise ValueError(f"{record['name']}: mesh import did not keep every vertex and face")
     record.update(
         vertices=len(vertices),
         faces=len(faces),
@@ -226,32 +243,90 @@ def _turn_piece(root, recipe, k, output, decimate):
     return record
 
 
-def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
-    """Bundle every turn of an ``extract-spiral`` output (or one turn folder) for flattening.
+def _turn_piece(root, recipe, k, output, decimate, *, variant="turns"):
+    """One turn as a bundle under ``output/turn_<k>``; returns its record."""
+    folder = root / variant / f"turn_{k}"
+    meta = json.loads((folder / "meta.json").read_text())
+    record_base = dict(
+        name=f"turn_{k}",
+        turn=k,
+        level_s=meta["level_s"],
+        grid_rows=meta["grid"]["rows"],
+    )
+    return _bundle_piece(folder, meta, record_base, recipe, output, decimate)
 
-    Writes ``output/turn_<k>/mesh`` and ``output/SPIRAL-PIECES.json`` (written last). A
-    resumed call keeps the turns already bundled and refuses a different request.
+
+def _sheet_piece(root, recipe, entry, output, decimate, *, variant="sheets"):
+    """One combined sheet as a bundle under ``output/<name>``; returns its record."""
+    name = entry["name"]
+    folder = root / variant / name
+    meta = json.loads((folder / "meta.json").read_text())
+    record_base = dict(
+        name=name,
+        turn=int(meta["turn"]),
+        turns=[int(t) for t in entry["turns"]],
+        turn_column_ranges=entry["turn_column_ranges"],
+        level_s=float(meta["level_s"]),
+        grid_rows=meta["grid"]["rows"],
+    )
+    return _bundle_piece(folder, meta, record_base, recipe, output, decimate)
+
+
+def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
+    """Bundle every turn or combined sheet of an ``extract-spiral`` output for flattening.
+
+    Writes ``output/<piece>/mesh`` and ``output/SPIRAL-PIECES.json`` (written last). A
+    resumed call keeps the pieces already bundled and refuses a different request.
     """
     if type(decimate) is not int or decimate < 1:
         raise ValueError("decimate must be a positive integer (1: no decimation)")
-    found = spiral_root(source)
+    found = _spiral_source(source)
     if found is None:
         raise ValueError(f"{source} is neither an extract-spiral output nor one of its turns")
-    root, turns = found
+    root, variant, selection = found
     receipt, recipe = _receipt(root)
-    written = [t["turn"] for t in receipt["per_turn"] if t.get("files")]
-    if turns is None:
-        turns = written
-    elif turns[0] not in written:
-        raise ValueError(f"turn {turns[0]} has no written grid in {root}")
-    identity = dict(
-        schema=SCHEMA,
-        spiral_receipt_sha256=file_sha(root / "SPIRAL.json"),
-        recipe_sha256=file_sha(root / "SPIRAL_RECIPE.json"),
-        turns=turns,
-        decimate=decimate,
-        code_sha256=file_sha(__file__),
-    )
+    is_sheet_variant = variant in ("sheets", "sheets_spliced")
+    if is_sheet_variant:
+        if variant == "sheets_spliced":
+            available = (receipt.get("spliced") or {}).get("sheets") or receipt.get("per_sheet")
+        else:
+            available = receipt.get("per_sheet")
+        if not available:
+            raise ValueError(f"{root} has no combined sheets in {variant}/")
+        by_name = {e["name"]: e for e in available if e.get("files")}
+        if selection is None:
+            selected_entries = list(by_name.values())
+        else:
+            if selection[0] not in by_name:
+                raise ValueError(f"sheet {selection[0]} has no written grid in {root}/{variant}")
+            selected_entries = [by_name[selection[0]]]
+        turns_covered = [int(t) for e in selected_entries for t in e["turns"]]
+        identity = dict(
+            schema=SCHEMA,
+            spiral_receipt_sha256=file_sha(root / "SPIRAL.json"),
+            recipe_sha256=file_sha(root / "SPIRAL_RECIPE.json"),
+            turns=turns_covered,
+            sheets=[e["name"] for e in selected_entries],
+            variant=variant,
+            decimate=decimate,
+            code_sha256=file_sha(__file__),
+        )
+    else:
+        written = [t["turn"] for t in receipt["per_turn"] if t.get("files")]
+        turns = written if selection is None else selection
+        if selection is not None and turns[0] not in written:
+            raise ValueError(f"turn {turns[0]} has no written grid in {root}")
+        identity = dict(
+            schema=SCHEMA,
+            spiral_receipt_sha256=file_sha(root / "SPIRAL.json"),
+            recipe_sha256=file_sha(root / "SPIRAL_RECIPE.json"),
+            turns=turns,
+            decimate=decimate,
+            code_sha256=file_sha(__file__),
+        )
+        if variant != "turns":
+            identity["variant"] = variant
+
     output = Path(output)
     output.mkdir(parents=True, exist_ok=resume)
     with (output / ".lock").open("a") as lock:
@@ -265,16 +340,28 @@ def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
         if done.get("identity") == identity:
             return done
         pieces = []
-        for k in turns:
-            target = output / f"turn_{k}"
-            record = _json(target / "PIECE.json")
-            if not record:
-                if target.exists():
-                    import shutil
+        if is_sheet_variant:
+            for entry in selected_entries:
+                target = output / entry["name"]
+                record = _json(target / "PIECE.json")
+                if not record:
+                    if target.exists():
+                        import shutil
 
-                    shutil.rmtree(target)  # an interrupted bundle of this turn
-                record = _turn_piece(root, recipe, k, output, decimate)
-            pieces.append(record)
+                        shutil.rmtree(target)
+                    record = _sheet_piece(root, recipe, entry, output, decimate, variant=variant)
+                pieces.append(record)
+        else:
+            for k in turns:
+                target = output / f"turn_{k}"
+                record = _json(target / "PIECE.json")
+                if not record:
+                    if target.exists():
+                        import shutil
+
+                        shutil.rmtree(target)  # an interrupted bundle of this turn
+                    record = _turn_piece(root, recipe, k, output, decimate, variant=variant)
+                pieces.append(record)
         result = dict(
             identity=identity,
             spiral=str(root),
