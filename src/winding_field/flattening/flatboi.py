@@ -59,6 +59,23 @@ def cache_root():
     return Path(configured or "~/.cache/winding-field/flatboi").expanduser()
 
 
+def native_slim_recipe():
+    return "historical-preview64" if os.environ.get("WINDING_FLATBOI_PREVIEW64") else "historical"
+
+
+def native_slim_app(app_run, recipe, *, offline=False):
+    """Resolve the install corresponding to the recipe recorded in the native export."""
+    from .patches import check_flatboi
+
+    if recipe == "historical-preview64":
+        app_run = app_run or os.environ.get("WINDING_FLATBOI_PREVIEW64")
+        if not app_run:
+            raise ValueError("historical-preview64 needs its separately provisioned AppRun")
+    else:
+        app_run = resolve_app_run(app_run, offline=offline)
+    return check_flatboi(str(app_run), recipe)["app_run"]
+
+
 def cached_app_run():
     return cache_root() / APPIMAGE_SHA256[:16] / "squashfs-root" / "AppRun"
 

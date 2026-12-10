@@ -1118,7 +1118,15 @@ def _prepare_task(task):
 
 
 def flatten_sheet(
-    reader, store, chart_faces=1024, *, app_run=None, offline=False, workers=1, main_only=False
+    reader,
+    store,
+    chart_faces=1024,
+    *,
+    app_run=None,
+    offline=False,
+    workers=1,
+    main_only=False,
+    native_recipe="historical",
 ):
     """Flatten every edge-connected piece of a single-level mesh as one map.
 
@@ -1130,8 +1138,7 @@ def flatten_sheet(
     pieces, and the faces the main piece gives up (handles, folds), stay unflattened and
     are counted in the receipt's ``skipped``.
     """
-    from .flatboi import resolve_app_run, smoke_test, solve_batch
-    from .patches import check_flatboi
+    from .flatboi import native_slim_app, smoke_test, solve_batch
 
     if type(chart_faces) is not int or not 1 <= chart_faces <= 8192:
         raise ValueError("chart_faces must be1..8192")
@@ -1140,7 +1147,7 @@ def flatten_sheet(
     _schema(store)
     if store.get("flatten_complete", False) and store.get("sheet_flatten") is not None:
         return store.get("sheet_flatten")
-    app_run = check_flatboi(str(resolve_app_run(app_run, offline=offline)), "historical")["app_run"]
+    app_run = native_slim_app(app_run, native_recipe, offline=offline)
     smoke_test(app_run)
     store.phase = "flatten"
     started = time.monotonic()

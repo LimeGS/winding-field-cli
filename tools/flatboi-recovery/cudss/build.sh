@@ -26,5 +26,6 @@ read -r -a eigen_args <<< "$eigenflags"
   -I"$self" -I"$out" -I"$igl/include" -I"$igl/include/igl" "${eigen_args[@]}" \
   -I"$nvdir/cu12/include" -I"$nvdir/cuda_runtime/include" -I"$nvdir/cuda_nvcc/include" \
   "$out/frontend.cpp" -L"$nvdir/cu12/lib" -L"$nvdir/cuda_runtime/lib" \
-  -Wl,-rpath,"$nvdir/cu12/lib:$nvdir/cuda_runtime/lib:$nvdir/cublas/lib" \
+  -Wl,-rpath-link,"$nvdir/cublas/lib:$nvdir/cuda_nvrtc/lib" \
+  -Wl,-rpath,"$nvdir/cu12/lib:$nvdir/cuda_runtime/lib:$nvdir/cublas/lib:$nvdir/cuda_nvrtc/lib" \
   -l:libcudss.so.1 -l:libcudart.so.12 "${cv_args[@]}" -o "$out/flatboi-cudss"

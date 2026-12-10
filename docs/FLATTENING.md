@@ -161,6 +161,12 @@ platforms SLIM is rejected before a run is created and native runs default to LS
 The vendored `installed-2f89bfc9` binary lacks its runtime libraries, so that recipe
 requires an explicit `app_run` from an installation that provides them.
 
+For native chart and sheet exports, set `WINDING_FLATBOI_PREVIEW64` to the
+verified sidecar launcher to compute 64-pixel diagnostic heatmaps. This
+opt-in recipe uses the pinned historical solver and records a separate binary
+hash in the export identity. Start with a fresh output directory. See the
+[installation and measured CPU/GPU comparisons](../tools/flatboi-recovery/preview64.md).
+
 ## Native run flattening
 
 New `winding-field run` and `plan` requests with `--surface-output native`
