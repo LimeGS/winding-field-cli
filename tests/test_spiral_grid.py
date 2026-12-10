@@ -439,3 +439,205 @@ def test_steeply_tilted_umbilicus_has_no_seam_bridging_triangles(tmp_path):
     th = np.mod(np.arctan2(verts[:, 1] - vcy, verts[:, 0] - vcx), 2 * np.pi)
     tri_th = th[faces]
     assert (tri_th.max(1) - tri_th.min(1) < np.pi).all()
+
+
+def test_tile_mesh_packed_matches_tile_mesh():
+    from winding_field.surface_mesh import _format_lattice_keys, _tile_mesh, _tile_mesh_packed
+
+    # Case 1: analytic field with exact lattice nodes and regular edge crossings
+    z, y, x = np.indices((6, 8, 8), dtype=np.float64)
+    vals = np.hypot(x - 3.5, y - 3.5) + 0.1 * z
+    valid = np.ones_like(vals, dtype=bool)
+    low = np.array([4, 2, 1], dtype=np.int64)
+    origin = np.array([1.5, -2.0, 0.5], dtype=np.float64)
+    spacing = np.array([0.5, 0.75, 1.25], dtype=np.float64)
+    for level in (1.5, 2.5, 2.0):
+        k_ref, w_ref, f_ref = _tile_mesh(vals, valid, low, level, origin, spacing)
+        kd, c, p, w_got, f_got = _tile_mesh_packed(vals, valid, low, level, origin, spacing)
+        k_got = _format_lattice_keys(kd, c, p)
+        assert k_got == k_ref
+        assert np.array_equal(w_got, w_ref)
+        assert np.array_equal(f_got, f_ref)
+        k_rebased = _format_lattice_keys(kd, c, p, z_offset=10)
+        from winding_field.spiral_grid import _rebase_key
+
+        assert k_rebased == [_rebase_key(k, 10) for k in k_ref]
+
+    # Case 2: trigger _LatticePrecisionError subdivision fallback (huge offset + tiny delta)
+    sub_vals = np.full((5, 5, 5), 1e9, dtype=np.float64)
+    sub_vals[2:, 2:, 2:] += 1.0
+    sub_valid = np.ones_like(sub_vals, dtype=bool)
+    k_ref, w_ref, f_ref = _tile_mesh(sub_vals, sub_valid, low, 1e9 + 1e-4, origin, spacing)
+    kd, c, p, w_got, f_got = _tile_mesh_packed(
+        sub_vals, sub_valid, low, 1e9 + 1e-4, origin, spacing
+    )
+    assert _format_lattice_keys(kd, c, p) == k_ref
+    assert np.array_equal(w_got, w_ref)
+    assert np.array_equal(f_got, f_ref)
+
+
+def test_gaussian_filter_2d_exact_matches_scipy():
+    from scipy import ndimage
+    from winding_field.spiral_grid import _gaussian_filter_2d_exact
+
+    rng = np.random.default_rng(123)
+    for shape, sigma in [
+        ((32, 64), (0.0, 0.0)),
+        ((32, 64), (4.5, 10.0)),
+        ((64, 128), (58.0, 151.0)),
+        ((48, 96), (120.0, 400.0)),
+        ((1, 40), (10.0, 25.0)),
+    ]:
+        arr = rng.random(shape)
+        ref = ndimage.gaussian_filter(arr, sigma, mode=("nearest", "nearest"))
+        got = _gaussian_filter_2d_exact(arr, sigma)
+        np.testing.assert_allclose(got, ref, atol=1e-12, rtol=1e-12)
+
+
+def test_deduplicate_faces_matches_numpy_unique():
+    from winding_field.spiral_grid import _deduplicate_faces
+
+    faces = np.array(
+        [
+            [5, 2, 9],
+            [2, 9, 5],
+            [1, 3, 4],
+            [9, 5, 2],
+            [0, 1, 2],
+            [4, 1, 3],
+        ],
+        dtype=np.int32,
+    )
+    _, uid = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
+    expected = faces[np.sort(uid)]
+    assert np.array_equal(_deduplicate_faces(faces), expected)
+
+    # Fallback path with vertex indices exceeding 2^21
+    big = faces.astype(np.int64) + (1 << 22)
+    assert np.array_equal(_deduplicate_faces(big), big[np.sort(uid)])
+
+
+def test_extract_spiral_turn_workers_and_no_hash_scan_parity(tmp_path):
+    from field_store import BlockStore
+
+    shape = (20, 64, 64)
+    z, y, x = np.indices(shape, dtype=np.float64)
+    cx, cy = centre(z)
+    vals = (STEP * np.hypot(x - cx, y - cy) / PITCH).astype(np.float32)
+    obs = np.ones(shape, dtype=bool)
+    geometry = dict(
+        frame="test/world",
+        voxel_um=4.0,
+        sheet_step=STEP,
+        origin_xyz=[0.0, 0.0, 0.0],
+        spacing_xyz=[1.0, 1.0, 1.0],
+        shape_zyx=list(shape),
+    )
+    chunks_dir = tmp_path / "chunks"
+    with BlockStore(chunks_dir, shape, 32, dict(geometry=geometry)) as store:
+        for yi in range(2):
+            for xi in range(2):
+                sl = (slice(0, 20), slice(yi * 32, (yi + 1) * 32), slice(xi * 32, (xi + 1) * 32))
+                store.commit((0, yi, xi), vals[sl], {}, obs[sl])
+    cp = chunks_dir / "CHECKPOINT.json"
+    req = dict(
+        field=dict(
+            kind="chunks",
+            path=str(cp),
+            sha256=file_sha(cp),
+            support_policy="observed",
+        ),
+        geometry=geometry,
+        umbilicus=UMB,
+        h=1,
+        nth=256,
+        slab=8,
+        turns_per_job=4,
+        min_area_mm2=0.0,
+    )
+    out1 = tmp_path / "ref_w1"
+    out2 = tmp_path / "fast_w2_t1_nohash"
+    r1 = extract_spiral(req, [2, 3], out1, workers=1, validate_hashes=True)
+    r2 = extract_spiral(req, [2, 3], out2, workers=2, turn_workers=1, validate_hashes=False)
+    assert r1["status"] == r2["status"] == "SPIRAL_READY"
+    assert r1["turns_written"] == r2["turns_written"] == 2
+    for k in (2, 3):
+        t1, t2 = out1 / "turns" / f"turn_{k}", out2 / "turns" / f"turn_{k}"
+        for name in ("x.tif", "y.tif", "z.tif", "mask.tif", "cut_recovered.tif"):
+            assert np.array_equal(
+                tifffile.imread(t1 / name), tifffile.imread(t2 / name), equal_nan=True
+            )
+        with np.load(t1 / "surface.npz") as s1, np.load(t2 / "surface.npz") as s2:
+            assert np.array_equal(s1["vertices_xyz"], s2["vertices_xyz"])
+            assert np.array_equal(s1["faces"], s2["faces"])
+
+
+def test_seam_mask_localized_matches_reference():
+    from winding_field.spiral_cut import SEAM_HALF_WIDTH_CELLS, centre_xy, seam_band_y, seam_mask
+
+    umb = [[30.2, 29.7, -1.0], [32.8, 33.4, 25.0]]
+    spacing = np.array([1.0, 1.0, 1.0])
+    z = np.arange(0, 16, dtype=np.float64)[:, None, None]
+    for y0, x0 in ((0, 0), (16, 16)):
+        y = np.arange(y0, y0 + 24, dtype=np.float64)[None, :, None]
+        x = np.arange(x0, x0 + 24, dtype=np.float64)[None, None, :]
+        cx_lo, _ = centre_xy(umb, z - 0.5 * spacing[2])
+        cx, cy = centre_xy(umb, z)
+        cx_hi, _ = centre_xy(umb, z + 0.5 * spacing[2])
+        ref = (seam_band_y(y, z, umb, spacing) & (x > np.minimum(cx_lo, np.minimum(cx, cx_hi)))) | (
+            np.hypot(x - cx, y - cy) < SEAM_HALF_WIDTH_CELLS * max(spacing[0], spacing[1])
+        )
+        assert np.array_equal(seam_mask(x, y, z, umb, spacing), ref)
+
+
+def test_extract_slab_direct_mixed_packable_and_saddle_vertices(tmp_path):
+    """Verify _extract_slab_direct matches naive extract_mesh + _read_store even on saddle tiles with kind==4."""
+    from winding_field.native_mesh import extract_mesh
+    from winding_field.spiral_grid import (
+        SpiralSource,
+        _extract_slab_direct,
+        _read_store,
+        spiral_recipe,
+    )
+    from winding_field.surface_sources import FieldSource
+
+    shape = (20, 64, 64)
+    z, y, x = np.indices(shape, dtype=np.float64)
+    cx, cy = centre(z)
+    vals = STEP * np.hypot(x - cx, y - cy) / PITCH
+    path = tmp_path / "mixed.npy"
+    np.save(path, vals)
+    req = dict(
+        field=dict(kind="npy", path=str(path), sha256=file_sha(path)),
+        geometry=dict(
+            frame="test/world",
+            voxel_um=4.0,
+            sheet_step=STEP,
+            origin_xyz=[0.0, 0.0, 0.0],
+            spacing_xyz=[1.0, 1.0, 1.0],
+            shape_zyx=list(shape),
+        ),
+        umbilicus=UMB,
+        h=1,
+        nth=256,
+        slab=12,
+        tile=16,
+    )
+    z0, z1 = 0, 13
+    with FieldSource(req["field"], req["geometry"]) as base:
+        rec = spiral_recipe(req, base, [3, 4])
+        src = SpiralSource(base, rec, z0, z1)
+        levels = [3.5, 4.5]
+        dz = float(base.spacing[2])
+        z_lo, z_hi = float(base.origin[2]) + z0 * dz, float(base.origin[2]) + (z1 - 1) * dz
+        store = tmp_path / "ref_store"
+        extract_mesh(src, store, levels, tile=rec["tile"], level_batch=len(levels))
+        ref = list(_read_store(store / "mesh.sqlite", z0, z_lo, z_hi, dz))
+        got = list(_extract_slab_direct(src, levels, rec["tile"], z0, z_lo, z_hi, dz))
+    assert len(got) == len(ref) >= 1
+    for (lv_g, v_g, f_g, bi_g, bk_g), (lv_r, v_r, f_r, bi_r, bk_r) in zip(got, ref):
+        assert lv_g == lv_r
+        assert np.array_equal(v_g, v_r)
+        assert np.array_equal(f_g, f_r)
+        assert np.array_equal(bi_g, bi_r)
+        assert np.array_equal(bk_g, bk_r)

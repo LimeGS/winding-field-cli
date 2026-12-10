@@ -386,10 +386,17 @@ def extract_mesh(
                     output, reserve_bytes=reserve_bytes + int(np.prod(high - low)) * 128
                 )
                 values, valid = source.read(low, high + 1)
+                prepared = core._prepare_tile(values, valid)
             for start in range(0, len(eligible), level_batch):
                 for j in eligible[start : start + level_batch]:
                     keys, vertices, faces = core._tile_mesh(
-                        values, valid, low, levels[j], source.origin, source.spacing
+                        values,
+                        valid,
+                        low,
+                        levels[j],
+                        source.origin,
+                        source.spacing,
+                        prepared=prepared,
                     )
                     if len(faces):
                         store.add(j, keys, vertices, faces)
