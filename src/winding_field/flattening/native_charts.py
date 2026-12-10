@@ -48,14 +48,18 @@ def solver_identity(method="default"):
         result.update(
             solver="flatboi-slim",
             recipe=recipe,
-            launcher_sha256=LAUNCHER_SHA,
-            binary_sha256=NATIVE_RECIPES[recipe],
             iterations=SLIM_ITERATIONS,
             tolerance=SLIM_TOLERANCE,
             energy="symmetric-dirichlet",
             initialization="tangent-projection-or-lscm",
             batch_faces=SLIM_BATCH_FACES,
         )
+        if recipe == "cuda-resident-fp64-v1":
+            from .slim_cuda import identity
+
+            result.update(identity())
+        else:
+            result.update(launcher_sha256=LAUNCHER_SHA, binary_sha256=NATIVE_RECIPES[recipe])
     return result
 
 
@@ -207,7 +211,7 @@ def _slim_batch(items, app_run, check=None, minimum=64):
                 quality = dict(
                     _validate(v, f, uv),
                     method="SLIM",
-                    backend="flatboi",
+                    backend=receipt.get("backend", "flatboi"),
                     iterations=receipt["steps"],
                     converged=receipt["converged"],
                     initialization=seed_quality.get("method", "LSCM"),

@@ -60,6 +60,13 @@ def cache_root():
 
 
 def native_slim_recipe():
+    backend = os.environ.get("WINDING_SLIM_BACKEND", "flatboi")
+    if backend not in {"flatboi", "cuda"}:
+        raise ValueError("WINDING_SLIM_BACKEND must be flatboi or cuda")
+    if backend == "cuda":
+        from .slim_cuda import RECIPE
+
+        return RECIPE
     return "historical-preview64" if os.environ.get("WINDING_FLATBOI_PREVIEW64") else "historical"
 
 
@@ -67,6 +74,10 @@ def native_slim_app(app_run, recipe, *, offline=False):
     """Resolve the install corresponding to the recipe recorded in the native export."""
     from .patches import check_flatboi
 
+    if recipe == "cuda-resident-fp64-v1":
+        from .slim_cuda import Backend
+
+        return Backend()
     if recipe == "historical-preview64":
         app_run = app_run or os.environ.get("WINDING_FLATBOI_PREVIEW64")
         if not app_run:
@@ -187,6 +198,36 @@ def solve_batch(
         cursor += float(high[0] - low[0]) + gap
     seeds = np.concatenate([np.asarray(uv, float) + d for (_, _, uv), d in zip(charts, shifts)])
     faces = np.concatenate([np.asarray(f, np.int64) + o for (_, f, _), o in zip(charts, offsets)])
+    from .slim_cuda import Backend
+
+    if isinstance(app_run, Backend):
+        from .slim_cuda import solve
+        from ..native_patches import admit_memory
+
+        admit_memory(1536 * len(faces) + 128 * len(vertices), phase="CUDA SLIM host topology")
+        solved = solve(
+            vertices,
+            faces,
+            seeds,
+            iterations=iterations,
+            tolerance=tolerance,
+            check=check,
+            timeout=timeout,
+        )
+        uv, energies = solved["uv"], solved["energies"]
+        receipt = dict(
+            steps=solved["iterations"],
+            converged=solved["converged"],
+            energy_first=float(energies[0]),
+            energy_last=float(energies[-1]),
+            charts=len(charts),
+            faces=int(len(faces)),
+            backend="cuda-resident",
+            precision="float64",
+            setup_seconds=solved["setup_s"],
+            iteration_seconds=solved["iteration_s"],
+        )
+        return [uv[offsets[i] : offsets[i + 1]] - shifts[i] for i in range(len(charts))], receipt
     env = dict(
         os.environ,
         PASTIX_NUM_THREADS=str(threads),
