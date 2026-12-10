@@ -30,9 +30,34 @@ def seam_mask(x, y, z, umbilicus, spacing):
     cx, cy = centre_xy(umbilicus, z)
     cx_hi, _ = centre_xy(umbilicus, z + 0.5 * dz)
     min_cx = np.minimum(cx_lo, np.minimum(cx, cx_hi))
-    seam = seam_band_y(y, z, umbilicus, spacing) & (x > min_cx)
-    core = np.hypot(x - cx, y - cy) < SEAM_HALF_WIDTH_CELLS * max(dx, dy)
-    return seam | core
+    sy = seam_band_y(y, z, umbilicus, spacing)
+    sx = x > min_cx
+    r_core = SEAM_HALF_WIDTH_CELLS * max(dx, dy)
+    dx_v = x - cx
+    dy_v = y - cy
+    cx_in = np.abs(dx_v) < r_core
+    cy_in = np.abs(dy_v) < r_core
+    shape = np.broadcast_shapes(x.shape, y.shape, z.shape)
+    has_seam = bool(sy.any() and sx.any())
+    has_core = bool(cx_in.any() and cy_in.any())
+    if not has_seam and not has_core:
+        return np.zeros(shape, dtype=bool)
+    out = np.broadcast_to(sy & sx, shape).copy() if has_seam else np.zeros(shape, dtype=bool)
+    if has_core:
+        if (
+            dx_v.ndim == 3
+            and dy_v.ndim == 3
+            and dx_v.shape[0] == shape[0]
+            and dy_v.shape[0] == shape[0]
+            and dx_v.shape[1] == 1
+            and dy_v.shape[2] == 1
+        ):
+            ix = np.flatnonzero(cx_in.any(axis=0).ravel())
+            iy = np.flatnonzero(cy_in.any(axis=0).ravel())
+            out[:, iy[:, None], ix[None, :]] |= np.hypot(dx_v[:, :, ix], dy_v[:, iy, :]) < r_core
+        else:
+            out |= np.hypot(dx_v, dy_v) < r_core
+    return out
 
 
 def cut_width(nth):

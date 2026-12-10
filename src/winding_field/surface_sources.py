@@ -20,6 +20,7 @@ import re
 import stat
 from collections import OrderedDict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -441,8 +442,14 @@ class FieldSource:
         if self._kind == "chunks":
             self._file.read()
         if hashes:
-            for file in self._payloads.values():
-                file.read()
+            payloads = list(self._payloads.values())
+            if len(payloads) > 16:
+                with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+                    for _ in pool.map(lambda f: f.read(), payloads):
+                        pass
+            else:
+                for file in payloads:
+                    file.read()
 
     def validate_region(self, lo: Sequence[int], hi: Sequence[int]) -> None:
         """Validate retained crop inputs with the same metadata/payload checks as read, without decoding."""
@@ -525,7 +532,26 @@ class FieldSource:
             if self._policy == "stored":
                 valid[target] = True
             elif packed.size:
-                valid[target] = np.unpackbits(packed, count=delta.size).reshape(block_shape)[source]
+                plane_bits = block_shape[1] * block_shape[2]
+                if plane_bits % 8 == 0:
+                    z0, z1 = source[0].start, source[0].stop
+                    bytes_per_z = plane_bits // 8
+                    if packed.size >= z1 * bytes_per_z:
+                        nz_slice = z1 - z0
+                        z_packed = packed[z0 * bytes_per_z : z1 * bytes_per_z]
+                        valid[target] = np.unpackbits(
+                            z_packed, count=nz_slice * plane_bits
+                        ).reshape((nz_slice, block_shape[1], block_shape[2]))[
+                            :, source[1], source[2]
+                        ]
+                    else:
+                        valid[target] = np.unpackbits(packed, count=delta.size).reshape(
+                            block_shape
+                        )[source]
+                else:
+                    valid[target] = np.unpackbits(packed, count=delta.size).reshape(block_shape)[
+                        source
+                    ]
             self._payloads[label].check()
             del delta, offset, packed
         self._validate(payloads=False)
