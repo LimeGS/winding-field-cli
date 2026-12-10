@@ -1,0 +1,48 @@
+--- a/volume-cartographer/libs/flatboi/flatboi.cpp
++++ b/volume-cartographer/libs/flatboi/flatboi.cpp
+@@ -942,9 +942,10 @@
+   // Default 0 (disabled) keeps reproducible iteration counts for VC3D and
+   // script callers that pass only <obj> <iters>. Pass --tol=1e-5 to opt in.
+   double conv_tol = 0.0;
++  bool heatmaps = true;
+
+   auto print_usage = [&]() {
+-    std::cerr << "Usage: " << argv[0] << " <mesh.obj> [iters=50] [energy] [--tol=<x>]\n"
++    std::cerr << "Usage: " << argv[0] << " <mesh.obj> [iters=50] [energy] [--tol=<x>] [--no-heatmaps]\n"
+               << "  energy (optional): symmetric_dirichlet (default) or conformal\n"
+               << "  --tol=<x>         relative-energy early-stop threshold (0 disables, default)\n";
+   };
+@@ -954,6 +955,8 @@
+     std::string a = argv[i];
+     if (a.rfind("--tol=", 0) == 0) {
+       conv_tol = std::atof(a.c_str() + 6);
++    } else if (a == "--no-heatmaps") {
++      heatmaps = false;
+     } else if (a == "--help" || a == "-h") {
+       print_usage();
+       return 0;
+@@ -1022,14 +1025,16 @@
+     fb.save_obj(uv_out);
+
+     // Heatmaps (post-SLIM) via OpenCV PNG + log them if W&B is available
+-    auto paths = fb.save_uv_heatmaps(uv_out);
+-    if (wblog.enabled()) {
+-      wblog.log_image("heatmap/L2",       paths.L2.string());
+-      wblog.log_image("heatmap/Linf",     paths.Linf.string());
+-      wblog.log_image("heatmap/kappa",    paths.kappa.string());
+-      wblog.log_image("heatmap/log_area", paths.logarea.string());
+-      wblog.finish();
+-    }
++    if (heatmaps) {
++      auto paths = fb.save_uv_heatmaps(uv_out);
++      if (wblog.enabled()) {
++        wblog.log_image("heatmap/L2",       paths.L2.string());
++        wblog.log_image("heatmap/Linf",     paths.Linf.string());
++        wblog.log_image("heatmap/kappa",    paths.kappa.string());
++        wblog.log_image("heatmap/log_area", paths.logarea.string());
++      }
++    }
++    if (wblog.enabled()) wblog.finish();
+
+     // Fail the run if SLIM diverged. Two failure modes seen in practice:
+     //   1. Output UVs themselves contain NaN/Inf.
