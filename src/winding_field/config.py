@@ -30,13 +30,43 @@ def tifxyz_settings(out, request=None, *, resume=False):
     return settings
 
 
-def validate_observations(config, volume, shape):
+SURFACE_MODELS = ("lasagna", "winding-surface")
+
+
+def effective_surface_model(config):
+    explicit = config.get("surface_model")
+    if explicit is not None:
+        return explicit
     if (
-        not config.get("lasagna_input")
+        config.get("prediction") == "winding-surface"
+        or config.get("winding_tiles")
+        or config.get("winding_model_path")
+    ):
+        return "winding-surface"
+    if (
+        config.get("fibres")
+        or config.get("lasagna_input")
+        or config.get("prediction", "classical") != "classical"
+    ):
+        return "lasagna"
+    return "classical"
+
+
+def validate_observations(config, volume, shape):
+    surface = effective_surface_model(config)
+    if (
+        surface == "lasagna"
+        and not config.get("lasagna_input")
         and (config.get("fibres") or config.get("prediction", "classical") != "classical")
         and volume.dtype not in (np.dtype("uint8"), np.dtype("uint16"))
     ):
         raise ValueError("Lasagna requires uint8 or uint16 CT")
+    if (
+        surface == "winding-surface"
+        and not config.get("winding_tiles")
+        and volume.dtype not in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32"))
+    ):
+        raise ValueError("winding-surface requires uint8, uint16 or float32 CT")
     if config.get("prediction") == "qual-v2" and not config.get("fibres"):
         spacing = np.asarray(volume.spacing_xyz) * config.get("stride", 1)
         if (
@@ -224,8 +254,49 @@ def validate_config(config):
         raise ValueError("field_prior_calibration must be own or inherit")
     if config.get("field_prior_calibration") == "inherit" and not prior:
         raise ValueError("field_prior_calibration inherit requires field_prior")
-    if config.get("field_orientation", "radial") not in ("radial", "prior-gradient"):
-        raise ValueError("field_orientation must be radial or prior-gradient")
+    if "surface_model" in config and config["surface_model"] not in SURFACE_MODELS:
+        raise ValueError("invalid surface_model")
+    surface = effective_surface_model(config)
+    winding_only_keys = (
+        "winding_model_path",
+        "winding_tiles",
+        "winding_tile_size",
+        "winding_tile_stride",
+        "phase_pair_weight",
+        "max_phase_span_turns",
+        "embedding_pair_weight",
+        "embedding_min_cosine",
+        "afv_cut_phase_turns",
+        "afv_cut_min_cosine",
+    )
+    if config.get("surface_model") == "lasagna" and (
+        config.get("prediction") == "winding-surface"
+        or any(k in config and config[k] is not None for k in winding_only_keys)
+    ):
+        raise ValueError("--surface-model lasagna conflicts with winding-surface options")
+    if surface == "winding-surface":
+        if config.get("lasagna_input") or config.get("lasagna_geometry"):
+            raise ValueError("winding-surface conflicts with --lasagna-input/--lasagna-geometry")
+        if config.get("lasagna_model_path") or config.get("lasagna_python"):
+            raise ValueError("winding-surface conflicts with --lasagna-model-path/--lasagna-python")
+        if any("lasagna_" + n + "_downsample" in config for n in LASAGNA_DOWNSAMPLE):
+            raise ValueError("winding-surface conflicts with Lasagna downsample options")
+        if config.get("winding_tiles") and (
+            config.get("winding_model_path")
+            or "winding_tile_size" in config
+            or "winding_tile_stride" in config
+        ):
+            raise ValueError(
+                "--winding-tiles conflicts with --winding-model-path, --winding-tile-size and --winding-tile-stride"
+            )
+    elif any(k in config and config[k] is not None for k in winding_only_keys):
+        raise ValueError(
+            "winding-surface constraint/tiling options require --prediction winding-surface or --surface-model winding-surface"
+        )
+    if config.get("field_orientation", "radial") not in ("radial", "prior-gradient", "tile-sync"):
+        raise ValueError("field_orientation must be radial, prior-gradient or tile-sync")
+    if config.get("field_orientation") == "tile-sync" and surface != "winding-surface":
+        raise ValueError("field_orientation tile-sync requires winding-surface observations")
     if config.get("field_orientation") == "prior-gradient" and not prior:
         raise ValueError("field_orientation prior-gradient requires field_prior")
     share = config.get("field_orientation_max_disagreement")
@@ -267,6 +338,8 @@ def validate_config(config):
     if type(config.get("bounded_preparation", False)) is not bool:
         raise ValueError("bounded_preparation must be boolean")
     if config.get("bounded_preparation"):
+        if surface == "winding-surface":
+            raise ValueError("--bounded-preparation is not supported with winding-surface")
         if config.get("lasagna_geometry"):
             raise ValueError(
                 "--bounded-preparation requires base-grid imports without --lasagna-geometry"
@@ -329,12 +402,18 @@ def validate_config(config):
         "observation_cache_bytes": (0, None),
         "field_cache_bytes": (0, None),
         "afv_support_snapshot_bytes": (0, None),
+        "winding_tile_size": (16, 512),
+        "winding_tile_stride": (8, 512),
     }
     for name, (low, high) in integers.items():
         if name in config:
             value = config[name]
             if type(value) is not int or value < low or (high is not None and value > high):
                 raise ValueError(f"{name} must be an integer in {low}..{high or 'unbounded'}")
+    if "winding_tile_stride" in config and config["winding_tile_stride"] >= config.get(
+        "winding_tile_size", 192
+    ):
+        raise ValueError("winding_tile_stride must be smaller than winding_tile_size")
     for name in (
         "voxel_um",
         "field_spacing_um",
@@ -342,13 +421,27 @@ def validate_config(config):
         "fibre_weight",
         "threshold",
         "invalid_value",
+        "phase_pair_weight",
+        "max_phase_span_turns",
+        "embedding_pair_weight",
+        "embedding_min_cosine",
+        "afv_cut_phase_turns",
+        "afv_cut_min_cosine",
     ):
         value = config.get(name)
         if value is not None and (
             not isinstance(value, (int, float))
+            or isinstance(value, bool)
             or not math.isfinite(value)
-            or (name in ("voxel_um", "field_spacing_um", "rtol") and value <= 0)
-            or (name == "fibre_weight" and value < 0)
+            or (
+                name in ("voxel_um", "field_spacing_um", "rtol", "afv_cut_phase_turns")
+                and value <= 0
+            )
+            or (
+                name in ("fibre_weight", "phase_pair_weight", "embedding_pair_weight") and value < 0
+            )
+            or (name == "max_phase_span_turns" and not 0 < value <= 6.0)
+            or (name in ("embedding_min_cosine", "afv_cut_min_cosine") and not -1.0 <= value <= 1.0)
         ):
             raise ValueError("invalid " + name)
     if config.get("levels") is not None:
@@ -357,7 +450,7 @@ def validate_config(config):
         if len(set(config["levels"])) != len(config["levels"]):
             raise ValueError("duplicate levels")
     for name, choices in [
-        ("prediction", ("classical", "sd2", "qual-v2")),
+        ("prediction", ("classical", "sd2", "qual-v2", "winding-surface")),
         ("ct_mode", ("auto", "download", "stream")),
         ("surface_output", ("atlas", "tifxyz", "native")),
         ("flattening_method", RUN_METHODS),

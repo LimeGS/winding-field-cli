@@ -137,3 +137,22 @@ Model code and weights are published under Apache-2.0; see
 Spline generator: <https://github.com/Qualzz/AVF_SPLINE_GENERATOR>, pinned to
 `3c8b73628ca56cb28042b9b2e79439b2e1c693d2`, Apache-2.0. Its V2 model outputs
 use the AFV schema v1 container; V2 does not designate a different SQLite schema.
+
+## Winding Surface Model (`AtlasWindingModel` + `dinovol_2`)
+
+Source: <https://github.com/ScrollPrize/villa>, revision
+`514d256b8c73e4bf6f6ac8037245ec8237ae6d71`.
+
+Ten pure-PyTorch inference modules for `AtlasWindingModel` (`vesuvius/src/vesuvius/neural_tracing/winding_models/`)
+and its DINOvol backbone (`dinovol/dinovol_2/`) are vendored under `winding_field._vendor`
+with namespace-import rewrites, empty package initializers, and a small pure-PyTorch
+`_timm_layers.py` shim adapted from `timm.layers` (`licenses/dinovol-Apache-2.0.txt`) to
+avoid importing `torchvision`. Exact upstream and vendored file hashes are recorded in
+`provenance/winding-surface.json`. Upstream licenses: MIT (`licenses/villa-MIT.txt`),
+Apache-2.0 (`licenses/dinovol-Apache-2.0.txt`), and the DINOv3 License Agreement
+(`licenses/dinovol-DINOv3-LICENSE.txt`).
+
+The separately downloaded checkpoint (`scrollprize/winding_surface_model`, revision
+`dcd02fe36a8dcc9bdda35c8b0b70106681e73992`, file `atlas_joint_192_v4_step9000.pt`,
+1,945,523,111 bytes, SHA-256 `812916b7b79d3755b71c7185bc6e80f5b454dcc01baed17cad4da55a0db8afb9`)
+is not bundled or relicensed by this repository.

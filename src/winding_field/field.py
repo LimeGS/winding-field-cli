@@ -14,12 +14,12 @@ import numpy as np
 import torch
 
 from block_solver import solve_blocks
-from field_constraints import pair_constraints
+from field_constraints import combine_constraints, pair_constraints
 from field_store import BlockStore
 from .surface_sources import FieldSource, chunk_cache_floor
 from .artifacts import Tiles
 from .config import fibre_long_pairs, field_geometry, validate_field_cpu
-from .util import atomic_json, file_sha
+from .util import atomic_json, digest, file_sha
 
 
 def calibration(maps, meta):
@@ -69,7 +69,7 @@ ORIENTATION_MIN_DOT = 0.15
 # --field-orientation prior-gradient: a prior gradient weaker than this fraction of the local
 # sheet density (the bottom of a valley, a flat prior) gives no sign.
 PRIOR_GRADIENT_MIN_DENSITY = 0.3
-FIELD_ORIENTATIONS = ("radial", "prior-gradient")
+FIELD_ORIENTATIONS = ("radial", "prior-gradient", "tile-sync")
 # The prior-gradient sheet check (see sheet_inconsistent): probe radii in nodes of the maps'
 # lattice, directions per radius in the node's tangent plane, and the check's defaults. The
 # check is off unless a share below 1 is given: on the 175A corner tiles it moved the seam
@@ -143,7 +143,7 @@ def sheet_inconsistent(normals, density, along, candidates, gradient, defined, s
     return flagged.reshape(shape)
 
 
-def oriented(data, xyz, cal, prior=None, stats=None, sheet=None, lattice=None):
+def oriented(data, xyz, cal, prior=None, stats=None, sheet=None, lattice=None, orientation=None):
     """Sheet-normal targets signed outward, with weights and the nodes that keep them.
 
     By default (radial) a normal is signed against the direction from the calibration
@@ -161,6 +161,14 @@ def oriented(data, xyz, cal, prior=None, stats=None, sheet=None, lattice=None):
     accumulates the supported nodes and their split into prior_signed, prior_dropped,
     prior_inconsistent, radial_signed and radial_dropped.
     """
+    if orientation == "tile-sync" and prior is None:
+        valid = np.asarray(data["support"], dtype=bool) & (
+            np.linalg.norm(data["normals"], axis=-1) > 0.5
+        )
+        target = (data["normals"] * data["density"][..., None]).astype(np.float32)
+        target[~valid] = 0
+        weights = np.where(valid, 1.0, 1e-3).astype(np.float32)
+        return target, weights, valid
     direction = np.asarray(cal["axis_xyz"]) if cal["mode"] == "planar" else xyz - cal["centre_xyz"]
     if cal["mode"] != "planar":
         direction[..., 2] = 0
@@ -291,7 +299,19 @@ def map_axes(meta, geometry, lo, hi):
     ]
 
 
-def _owned_chunks(run, order, chunk, shape, identity, maps, meta, cal, prior=None, sheet=None):
+def _owned_chunks(
+    run,
+    order,
+    chunk,
+    shape,
+    identity,
+    maps,
+    meta,
+    cal,
+    prior=None,
+    sheet=None,
+    orientation=None,
+):
     """Chunks with supported observations, cached in the run for resumes."""
     from .field_prior import owned_chunks
 
@@ -306,7 +326,11 @@ def _owned_chunks(run, order, chunk, shape, identity, maps, meta, cal, prior=Non
             return [tuple(k) for k in saved["owned"]]
 
     def supported(lo, hi):
-        return bool(sample_prior(maps, meta, geometry, cal, lo, hi, prior, sheet=sheet)[2].any())
+        return bool(
+            sample_prior(
+                maps, meta, geometry, cal, lo, hi, prior, sheet=sheet, orientation=orientation
+            )[2].any()
+        )
 
     owned = owned_chunks(order, chunk, shape, supported)
     if not owned:
@@ -315,19 +339,37 @@ def _owned_chunks(run, order, chunk, shape, identity, maps, meta, cal, prior=Non
     return owned
 
 
-def sample_prior(maps, meta, geometry, cal, lo, hi, prior=None, stats=None, sheet=None):
+def sample_prior(
+    maps,
+    meta,
+    geometry,
+    cal,
+    lo,
+    hi,
+    prior=None,
+    stats=None,
+    sheet=None,
+    orientation=None,
+):
     """Oriented observations on field nodes ``lo..hi``; ``prior``, ``stats`` and ``sheet``
     as in ``oriented`` (stats count map nodes when the maps and field grids differ)."""
     names = ("normals", "density", "support")
     if all(geometry[k] == meta[k] for k in ("origin_xyz", "spacing_xyz", "shape_zyx")):
         data = maps.read_many(names, lo, hi)
         xyz = coordinates(lo, hi, meta)
-        return oriented(data, xyz, cal, prior, stats, sheet, (lo, meta))
+        return oriented(data, xyz, cal, prior, stats, sheet, (lo, meta), orientation=orientation)
 
     def transform(data, start):
         hi = start + data["support"].shape
         target, weights, valid = oriented(
-            data, coordinates(start, hi, meta), cal, prior, stats, sheet, (start, meta)
+            data,
+            coordinates(start, hi, meta),
+            cal,
+            prior,
+            stats,
+            sheet,
+            (start, meta),
+            orientation=orientation,
         )
         return dict(target=target, weights=weights, support=valid)
 
@@ -769,10 +811,20 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             )
         identity["fibre_long_pairs"] = long_pairs.field_identity(*long_spec)
         long_pinned = _long_pairs_pinned(run, identity)
-    orientation = config.get("field_orientation", "radial")
+    default_orientation = (
+        "tile-sync" if meta.get("surface_method") == "winding-surface" else "radial"
+    )
+    orientation = config.get("field_orientation", default_orientation)
     orientation_sheet = None
     if orientation not in FIELD_ORIENTATIONS:
         raise ValueError("field_orientation must be " + " or ".join(FIELD_ORIENTATIONS))
+    if orientation == "tile-sync":
+        if meta.get("surface_method") != "winding-surface":
+            raise ValueError("field_orientation tile-sync requires winding-surface observations")
+        identity["orientation"] = dict(
+            rule="tile-sync-v1",
+            winding_surface_sha256=file_sha(run / "WINDING_SURFACE.json"),
+        )
     if orientation == "prior-gradient":
         if bounded or not config.get("field_prior"):
             raise ValueError(
@@ -824,6 +876,13 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
         for k in ("field_orientation_max_disagreement", "field_orientation_min_probes")
     ):
         raise ValueError("the orientation sheet check requires field_orientation prior-gradient")
+    model_stencil = None
+    model_audit = None
+    if meta.get("surface_method") == "winding-surface":
+        from . import winding_surface
+
+        model_stencil, model_audit = winding_surface.model_constraints(run, geometry, config)
+        identity["winding_model_constraints"] = model_audit
     pair_provider = None
     if bounded or convergence is not None:
         from .bounded_constraints import build, PairCatalog
@@ -962,6 +1021,7 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
                 cal,
                 orientation_prior,
                 orientation_sheet,
+                orientation=orientation,
             )
             options.update(order=owned, partial_order=True)
             identity["field_scope"] = dict(
@@ -1077,7 +1137,16 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             target, weights, valid = (values[k] for k in ("target", "weights", "support"))
         else:
             target, weights, valid = sample_prior(
-                maps, meta, geometry, cal, lo, hi, orientation_prior, stats, orientation_sheet
+                maps,
+                meta,
+                geometry,
+                cal,
+                lo,
+                hi,
+                orientation_prior,
+                stats,
+                orientation_sheet,
+                orientation=orientation,
             )
         return target, weights, valid, source_receipt()
 
@@ -1182,7 +1251,81 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
                 observation_stats["denied_entries"] += 1
         return values
 
-    def constraints(lo, hi, read_nodes):
+    class _CombinedStencilProvider:
+        anchors_constant = False
+
+        def __init__(self, primary, extra):
+            self.primary = primary
+            self.extra = extra
+            self.digest = digest([getattr(primary, "digest", "callable"), extra.digest])
+            self._last_primary_rows = {}
+
+        def prepared_key(self, lo, hi):
+            token = None
+            key_fn = getattr(self.primary, "prepared_key", None)
+            if callable(key_fn):
+                token = key_fn(lo, hi)
+            elif hasattr(self.primary, "digest"):
+                token = getattr(self.primary, "digest")
+            if token is None:
+                return None
+            return digest([token, self.extra.digest])
+
+        def _primary_rows(self, lo, hi, read_nodes):
+            from constraint_templates import StencilConstraints
+
+            if isinstance(self.primary, StencilConstraints):
+                return self.primary.restrict(lo, hi, read_nodes)
+            return self.primary(lo, hi, read_nodes)
+
+        def __call__(self, lo, hi, read_nodes):
+            r1 = self._primary_rows(lo, hi, read_nodes)
+            self._last_primary_rows[tuple(map(int, (*lo, *hi)))] = (
+                0 if r1 is None else int(r1.matrix.shape[0])
+            )
+            r2 = self.extra.restrict(lo, hi, read_nodes)
+            return combine_constraints([r1, r2])
+
+        def exterior(self, lo, hi):
+            from constraint_templates import StencilConstraints
+
+            t1 = None
+            n1 = None
+            if isinstance(self.primary, StencilConstraints) or callable(
+                getattr(self.primary, "prepare", None)
+            ):
+                tmp1 = self.primary.prepare(lo, hi)
+                n1 = 0 if tmp1 is None else int(tmp1.matrix.shape[0])
+                t1 = None if tmp1 is None else tmp1.exterior()
+            elif callable(getattr(self.primary, "exterior", None)):
+                t1 = self.primary.exterior(lo, hi)
+                n1 = self._last_primary_rows.get(tuple(map(int, (*lo, *hi))), 0)
+            if n1 is None:
+                n1 = self._last_primary_rows.get(tuple(map(int, (*lo, *hi))), 0)
+            tmp2 = self.extra.prepare(lo, hi)
+            t2 = None if tmp2 is None else tmp2.exterior()
+            if t1 is None and t2 is None:
+                return None
+            if t1 is None:
+                r2, nod2, cof2 = t2
+                return np.asarray(r2, dtype=np.int64) + n1, nod2, cof2
+            if t2 is None:
+                return t1
+            r1, nod1, cof1 = t1
+            r2, nod2, cof2 = t2
+            return (
+                np.concatenate(
+                    [np.asarray(r1, dtype=np.int64), np.asarray(r2, dtype=np.int64) + n1]
+                ),
+                np.concatenate(
+                    [np.asarray(nod1, dtype=np.int64), np.asarray(nod2, dtype=np.int64)]
+                ),
+                np.concatenate(
+                    [np.asarray(cof1, dtype=np.float64), np.asarray(cof2, dtype=np.float64)]
+                ),
+            )
+
+    def _fibre_block_rows(lo, hi, read_nodes):
         nonlocal row_count, static_bytes
         key = tuple(map(int, (*lo, *hi)))
         if key in static_rows:
@@ -1228,10 +1371,29 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             cache_stats["denied_entries"] += 1
         return result
 
-    constraints.prepared_key = lambda lo, hi: fibres["sha256"]
-    # Fibre pairs constrain differences only, never the constant offset (no core gauge probe).
+    def constraints(lo, hi, read_nodes):
+        rows = _fibre_block_rows(lo, hi, read_nodes)
+        if model_stencil is None:
+            return rows
+        return combine_constraints([rows, model_stencil.restrict(lo, hi, read_nodes)])
+
+    constraints.prepared_key = (
+        (lambda lo, hi: digest([fibres["sha256"], model_stencil.digest]))
+        if model_stencil is not None
+        else (lambda lo, hi: fibres["sha256"])
+    )
+    # Fibre and model delta pairs constrain differences only, never the constant offset (no core gauge probe).
     constraints.anchors_constant = False
-    options["constraints"] = pair_provider if pair_provider is not None else constraints
+    if pair_provider is not None:
+        options["constraints"] = (
+            _CombinedStencilProvider(pair_provider, model_stencil)
+            if model_stencil is not None
+            else pair_provider
+        )
+    elif fibres.get("count", 0) == 0 and model_stencil is not None:
+        options["constraints"] = model_stencil
+    else:
+        options["constraints"] = constraints
     # Two-level Schwarz needs the global pair set: with block-sampled pairs the union of
     # block problems is not the global one and the sweeps plateau (175A plan-192, fibre
     # weight 1000: coarse residual ~1.0 with block pairs, x0.41 per sweep with global).
@@ -1343,11 +1505,23 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             rows = global_pair_constraints(
                 db, meta, fibres, geometry, maps, shape, identity["fibre_weight"], constraint_budget
             )
-        options["constraints"] = rows
-        identity["pair_scope"] = "global-grid-v1"
         row_count = (
             0 if rows is None else rows.count if hasattr(rows, "count") else len(rows._weights)
         )
+        if rows is None:
+            options["constraints"] = model_stencil
+        elif model_stencil is not None:
+            from constraint_templates import StencilConstraints
+
+            if isinstance(rows, StencilConstraints):
+                from winding_surface_observations import concat_stencil_constraints
+
+                options["constraints"] = concat_stencil_constraints([rows, model_stencil])
+            else:
+                options["constraints"] = _CombinedStencilProvider(rows, model_stencil)
+        else:
+            options["constraints"] = rows
+        identity["pair_scope"] = "global-grid-v1"
 
     def initial_values(keys):
         """(key, start, valid) per chunk; ordinary fields compute them in worker processes."""
@@ -1453,6 +1627,7 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
                     if orientation_prior is not None
                     else {}
                 ),
+                **(dict(orientation="tile-sync") if orientation == "tile-sync" else {}),
                 cache_bytes=constraint_budget + budget + observation_budget,
             )
             cpu_inputs = CPUFieldInputs(
@@ -1656,6 +1831,10 @@ def solve(run, config, stop=None, *, sweep_target=None, convergence=None):
             receipt["orientation"] = _orientation_receipt(
                 identity["orientation"], orientation_stats, pooled
             )
+        elif orientation == "tile-sync":
+            receipt["orientation"] = identity["orientation"]
+        if model_audit is not None:
+            receipt["winding_model_constraints"] = model_audit
         atomic_json(run / "FIELD.json", receipt)
         return receipt
     except InterruptedError:

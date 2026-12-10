@@ -125,7 +125,7 @@ def prepare_static_block(spec, lo, hi, build_rows=True):
     _, maps, db, prior = _STATE
     low = np.asarray(lo)
     high = np.asarray(hi)
-    orientation = {} if prior is not None else None
+    orientation_stats = {} if prior is not None else None
     sheet = spec["orientation_prior"]["sheet"] if prior is not None else None
     values = sample_prior(
         maps,
@@ -135,8 +135,9 @@ def prepare_static_block(spec, lo, hi, build_rows=True):
         low,
         high,
         prior,
-        orientation,
+        orientation_stats,
         sheet,
+        orientation=spec.get("orientation"),
     )
     observations = (*values, {"maps": spec["meta"]["tiles_sha256"]})
     try:
@@ -173,8 +174,8 @@ def prepare_static_block(spec, lo, hi, build_rows=True):
         * (1 if sys.platform == "darwin" else 1024),
         built_constraints=build_rows,
     )
-    if orientation is not None:
-        info["orientation"] = orientation
+    if orientation_stats is not None:
+        info["orientation"] = orientation_stats
     return PreparedBlock(tuple(lo), tuple(hi), digest(spec), observations, rows, size, info)
 
 

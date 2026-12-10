@@ -59,6 +59,7 @@ def initial_chunk(spec, maps, prior, lo, hi):
         orientation,
         None,
         spec["sheet"],
+        orientation=spec["orientation"],
     )
     xyz = coordinates(lo, hi, spec["geometry"])
     start = initial_field(xyz, spec["geometry"], spec["calibration"])
@@ -119,6 +120,7 @@ def _observe(lo, hi):
         orientation,
         stats,
         spec["sheet"],
+        orientation=spec["orientation"],
     )
     return values, stats
 
