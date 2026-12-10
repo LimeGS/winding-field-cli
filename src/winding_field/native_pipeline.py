@@ -190,6 +190,7 @@ def _geometry_and_render(
 
     target = settings["coverage_target"]
     method = "slim" if settings["parameterizer"]["solver"] == "flatboi-slim" else "default"
+    recipe = settings["parameterizer"].get("recipe", "historical")
     available = target
     sheet = settings.get("flattening_scope") == "sheet"
     if sheet and store.get("render_identity") is None:
@@ -201,6 +202,7 @@ def _geometry_and_render(
             store,
             settings["chart_faces"],
             offline=offline,
+            native_recipe=recipe,
             workers=flatten_workers,
             main_only=settings.get("main_sheet_only", False),
         )
@@ -213,7 +215,13 @@ def _geometry_and_render(
         if store.get("render_identity") is not None:
             return None
         flatten_mesh(
-            reader, store, settings["chart_faces"], until=available, method=method, offline=offline
+            reader,
+            store,
+            settings["chart_faces"],
+            until=available,
+            method=method,
+            offline=offline,
+            native_recipe=recipe,
         )
         if until == "assemble":
             assemble(store, target)
@@ -237,6 +245,7 @@ def _geometry_and_render(
                 else max(4, SLIM_BATCH_FACES // settings["chart_faces"]),
                 method=method,
                 offline=offline,
+                native_recipe=recipe,
             )
             mapped = assemble(store, target)
             if (

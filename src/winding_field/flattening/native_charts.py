@@ -40,13 +40,16 @@ def solver_identity(method="default"):
         libigl=None if _solver() is None else version("libigl"),
     )
     if method == "slim":
+        from .flatboi import native_slim_recipe
         from .patches import LAUNCHER_SHA, NATIVE_RECIPES
+
+        recipe = native_slim_recipe()
 
         result.update(
             solver="flatboi-slim",
-            recipe="historical",
+            recipe=recipe,
             launcher_sha256=LAUNCHER_SHA,
-            binary_sha256=NATIVE_RECIPES["historical"],
+            binary_sha256=NATIVE_RECIPES[recipe],
             iterations=SLIM_ITERATIONS,
             tolerance=SLIM_TOLERANCE,
             energy="symmetric-dirichlet",
@@ -291,6 +294,7 @@ def flatten_mesh(
     method="default",
     app_run=None,
     offline=False,
+    native_recipe="historical",
 ):
     """Chart the source mesh in face-ID order.
 
@@ -303,12 +307,9 @@ def flatten_mesh(
     if method not in ("default", "slim"):
         raise ValueError("invalid native flattening method")
     if method == "slim":
-        from .flatboi import resolve_app_run, smoke_test
-        from .patches import check_flatboi
+        from .flatboi import native_slim_app, smoke_test
 
-        app_run = check_flatboi(str(resolve_app_run(app_run, offline=offline)), "historical")[
-            "app_run"
-        ]
+        app_run = native_slim_app(app_run, native_recipe, offline=offline)
         smoke_test(app_run)
     _schema(store)
     total, area, last = store.get("source_faces"), store.get("source_area"), store.get("last_face")

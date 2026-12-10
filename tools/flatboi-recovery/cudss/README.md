@@ -2,6 +2,8 @@
 
 The target is latency of a new flatten on the same vertices, triangle order, cuts, seed, batch, precision and stopping rule. The default Winding Field sheet path calls the July 2026 OBJ Flatboi from `flatten_sheet → solve_batch`, with up to 200 iterations, relative tolerance 1e-6 and one PaStiX thread. The CLI consumes the output OBJ and the energy history. Building the latest VC3D tifxyz frontend would change the reference problem.
 
+The measured L4 results, strict-parity tests against the shipped binary and opt-in CPU installation are in [the preview64 report](../preview64.md).
+
 ## Build and compare
 
 The optional `flatboi-no-heatmaps.patch` adds a switch to the July frontend. It skips the four diagnostic images and their range file after writing the OBJ. The exit status and the existing divergence checks run in both modes. The CPU A/B is the same executable with and without the switch. The historical AppImage must also be tested separately, since compiler and numerical libraries affect the exported doubles.
@@ -11,7 +13,7 @@ The experimental GPU executable uses the same historical mesh reader, local step
 On a CUDA 12 Linux host with a compatible driver, provide a C++17 compiler, pkg-config, Eigen3, OpenCV development files and the following Python packages. Pin the historical upstream inputs.
 
 ```bash
-python -m pip install nvidia-cudss-cu12==1.0.0.35 nvidia-cuda-runtime-cu12==12.9.79 nvidia-cuda-nvcc-cu12==12.9.86
+python -m pip install nvidia-cudss-cu12==1.0.0.35 nvidia-cuda-runtime-cu12==12.9.79 nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-nvrtc-cu12==12.9.86 nvidia-cublas-cu12==12.9.2.10
 git clone --filter=blob:none https://github.com/libigl/libigl.git
 git -C libigl checkout ae8f959ea26d7059abad4c698aba8d6b7c3205e8
 git clone --filter=blob:none --no-checkout https://github.com/ScrollPrize/villa.git
