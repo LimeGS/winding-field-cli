@@ -135,6 +135,10 @@ def main(argv=None):
         {k: v for k, v in man.items() if k not in ("shards", "fingerprint")},
         num_rays=int(keep.sum()),
         num_crossings=int(lengths.sum()),
+        crossings_per_ray=dict(
+            min=int(lengths.min()) if len(lengths) else 0,
+            max=int(lengths.max()) if len(lengths) else 0,
+        ),
         shards=[dict(name="shard_0", arrays=desc)],
     )
     manifest["source_attributes"] = dict(

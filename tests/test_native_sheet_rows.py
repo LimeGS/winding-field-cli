@@ -171,7 +171,7 @@ def test_a_store_with_the_old_whole_receipt_resumes_to_the_same_result(tmp_path,
     assert result[3] == 7  # only the pieces finished after the switch have rows
 
 
-def refuse_seed(*args):
+def refuse_seed(*args, **kwargs):
     raise ValueError("no seed (test)")
 
 
@@ -179,7 +179,7 @@ def without_seed(replace):
     """Make every piece fail its whole-sheet seed in this process."""
     from winding_field.flattening import native_global, native_sheet
 
-    replace(native_global, "_minimal_cut", lambda *args: None)
+    replace(native_global, "_minimal_cut", lambda *args, **kwargs: None)
     replace(native_sheet, "cut_component", refuse_seed)
 
 
@@ -192,8 +192,10 @@ def seedless_prepare_task(task):
     from winding_field.flattening import native_global
 
     without_seed(setattr)
-    vertices, faces = task
-    return native_global._prepare(vertices, faces, True, native_global._unchecked)
+    vertices, faces, umbilicus = task
+    return native_global._prepare(
+        vertices, faces, True, native_global._unchecked, umbilicus=umbilicus
+    )
 
 
 @pytest.fixture

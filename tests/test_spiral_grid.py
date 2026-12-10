@@ -328,3 +328,114 @@ def test_cli_extract_spiral(tmp_path):
     assert report["status"] == "SPIRAL_READY" and report["turns_written"] == 1
     _, valid, meta = load(tmp_path / "cli/turns/turn_2")
     assert valid.shape == (20, 128) and meta["level_s"] == 2.25
+
+
+def test_surface_npz_preserves_3d_s_fold_overhang_and_welds_across_slabs(tmp_path):
+    """An S-fold crosses one (theta, Z) ray three times: surface.npz keeps all 3 branches."""
+    nz, ny, nx = 16, 72, 72
+    z, y, x = np.indices((nz, ny, nx)).astype(float)
+    cx, cy = 36.0, 36.0
+    r = np.hypot(x - cx, y - cy)
+    theta = np.mod(np.arctan2(y - cy, x - cx), 2 * np.pi)
+    # At theta = pi, turn 2 (s = 2.5) sits at W/STEP = 3.0 -> r_mid = 3.0 * PITCH = 18.0.
+    # A negative sine slope |0.45 * 1.6| = 0.72 > 1/6 folds s(r) back so theta = pi has 3 radii.
+    r_mid = PITCH * 3.0
+    s_fold = -0.45 * np.exp(-0.5 * ((theta - np.pi) / 0.35) ** 2) * np.sin((r - r_mid) * 1.6)
+    values = STEP * (r / PITCH + s_fold)
+    path = tmp_path / "sfold.npy"
+    np.save(path, values)
+    req = dict(
+        field=dict(kind="npy", path=str(path), sha256=file_sha(path)),
+        geometry=dict(
+            frame="test/world",
+            voxel_um=4.0,
+            sheet_step=STEP,
+            origin_xyz=[0.0, 0.0, 0.0],
+            spacing_xyz=[1.0, 1.0, 1.0],
+            shape_zyx=[nz, ny, nx],
+        ),
+        umbilicus=[[cx, cy, -1.0], [cx, cy, 20.0]],
+        h=1,
+        nth=256,
+        slab=5,
+        min_area_mm2=0.0,
+    )
+    res = extract_spiral(req, [2, 2], tmp_path / "sfold_out")
+    assert res["status"] == "SPIRAL_READY"
+    with np.load(tmp_path / "sfold_out/turns/turn_2/surface.npz") as surf:
+        verts = surf["vertices_xyz"]
+        faces = surf["faces"]
+    assert len(faces) > 500
+    # Manifold weld check across slab boundaries z = 5 and z = 10: every interior edge has 2 faces.
+    tail = faces.ravel()
+    head = np.roll(faces, -1, axis=1).ravel()
+    lo, hi = np.minimum(tail, head), np.maximum(tail, head)
+    _, counts = np.unique(lo.astype(np.int64) * len(verts) + hi, return_counts=True)
+    assert (counts <= 2).all() and (counts == 2).mean() > 0.9
+    # In the S-fold band around theta = pi, the 3D mesh spans all 3 fold branches (> 2.5 units).
+    v_th = np.mod(np.arctan2(verts[:, 1] - cy, verts[:, 0] - cx), 2 * np.pi)
+    v_r = np.hypot(verts[:, 0] - cx, verts[:, 1] - cy)
+    band = np.abs(v_th - np.pi) < 0.05
+    assert band.sum() > 20 and np.ptp(v_r[band]) > 2.5
+
+
+def test_tiled_tifxyz_vc_reader_and_output_origin_xyz_um(tmp_path):
+    import vc_reader.tifxyz as vcr_tifxyz
+
+    r = recipe(tmp_path, output_voxel_um=2.0, output_origin_xyz_um=[10.0, 20.0, 4.0])
+    res = extract_spiral(r, [2, 3], tmp_path / "shifted")
+    base = extract_spiral(recipe(tmp_path, output_voxel_um=2.0), [2, 3], tmp_path / "unshifted")
+    np.testing.assert_allclose(
+        res["pairs"][0]["gap_um_p10_p50_p90"], base["pairs"][0]["gap_um_p10_p50_p90"], atol=0.1
+    )
+    turn_dir = tmp_path / "shifted/turns/turn_2"
+    for name in ("x.tif", "y.tif", "z.tif", "mask.tif", "cut_recovered.tif"):
+        with tifffile.TiffFile(turn_dir / name) as tif:
+            page = tif.pages[0]
+            assert page.is_tiled and (page.tilelength, page.tilewidth) == (256, 256)
+    surf = vcr_tifxyz.read(turn_dir)
+    meta = vcr_tifxyz.read_metadata(turn_dir)
+    assert surf.valid.sum() > 1000 and meta.bbox is not None
+    # Shifted coordinates equal unshifted minus [10, 20, 4] um / 2 um = [5, 10, 2] voxels.
+    s_xyz, s_ok, _ = load(turn_dir)
+    u_xyz, u_ok, _ = load(tmp_path / "unshifted/turns/turn_2")
+    mask = tifffile.imread(turn_dir / "mask.tif") != 0
+    assert np.array_equal(mask, u_ok)
+    np.testing.assert_allclose(s_xyz[mask], u_xyz[mask] - np.array([5.0, 10.0, 2.0]), atol=1e-4)
+    del s_ok
+
+
+def test_steeply_tilted_umbilicus_has_no_seam_bridging_triangles(tmp_path):
+    """Even when cy shifts by 2.5 cells per Z slice, no 3D triangle bridges across theta = 0."""
+    nz, ny, nx = 10, 64, 64
+    z, y, x = np.indices((nz, ny, nx)).astype(float)
+    umb = [[24.0, 18.0, 0.0], [24.0, 40.5, 9.0]]  # dcy/dz = 2.5 cells per Z step!
+    cx = np.interp(z, [0.0, 9.0], [24.0, 24.0])
+    cy = np.interp(z, [0.0, 9.0], [18.0, 40.5])
+    path = tmp_path / "tilted.npy"
+    np.save(path, STEP * np.hypot(x - cx, y - cy) / PITCH)
+    req = dict(
+        field=dict(kind="npy", path=str(path), sha256=file_sha(path)),
+        geometry=dict(
+            frame="test/world",
+            voxel_um=4.0,
+            sheet_step=STEP,
+            origin_xyz=[0.0, 0.0, 0.0],
+            spacing_xyz=[1.0, 1.0, 1.0],
+            shape_zyx=[nz, ny, nx],
+        ),
+        umbilicus=umb,
+        h=1,
+        nth=256,
+        slab=4,
+        min_area_mm2=0.0,
+    )
+    res = extract_spiral(req, [2, 2], tmp_path / "tilted_out")
+    assert res["status"] == "SPIRAL_READY"
+    with np.load(tmp_path / "tilted_out/turns/turn_2/surface.npz") as surf:
+        verts, faces = surf["vertices_xyz"], surf["faces"]
+    vcx = np.interp(verts[:, 2], [0.0, 9.0], [24.0, 24.0])
+    vcy = np.interp(verts[:, 2], [0.0, 9.0], [18.0, 40.5])
+    th = np.mod(np.arctan2(verts[:, 1] - vcy, verts[:, 0] - vcx), 2 * np.pi)
+    tri_th = th[faces]
+    assert (tri_th.max(1) - tri_th.min(1) < np.pi).all()

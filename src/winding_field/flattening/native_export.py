@@ -75,7 +75,7 @@ def _check_frame(frame, metadata):
 
 def _level_bundle(reader, level, output):
     """A single-level bundle of ``level``; reused when it is already complete."""
-    from ..surface_mesh import import_mesh
+    from ..native_mesh import import_mesh
 
     mesh = output / "mesh"
     if (mesh / "MESH.json").is_file():
@@ -199,7 +199,9 @@ def _export_range(args, request, out, source, kind):
         todo = [piece for piece in pieces["pieces"] if piece["bundle"] is not None]
         if not todo:
             raise ValueError("the range has no accepted faces to flatten")
-        pitch = request.get("pitch_um") or float(min(pieces["geometry"]["spacing_xyz"]))
+        from ..spiral_sheets import pitch_um
+
+        pitch = request.get("pitch_um") or pitch_um(pieces)
         if not (math.isfinite(pitch) and pitch > 0):
             raise ValueError("pitch_um must be a positive number")
         parser = _parser()
@@ -259,15 +261,16 @@ def _fill_holes(target, result, max_nodes):
 def _export_spiral(args, request, out, source):
     """Every turn of an ``extract-spiral`` output (or one turn folder) through the route.
 
-    Each turn is triangulated as its grid, decimated and imported as a single-level bundle
-    into ``<output>/turns`` (:mod:`winding_field.spiral_sheets`), then flattened and
-    rendered like any level: one ``render-ct`` output ``<output>/turn_<k>`` per turn.
+    Each turn's 3D manifold mesh (or cylindrical grid fallback) is decimated and imported
+    as a single-level bundle into ``<output>/turns`` (:mod:`winding_field.spiral_sheets`),
+    then flattened and rendered like any level: one ``render-ct`` output ``<output>/turn_<k>``.
     """
     from ..scroll import _parser, render_ct
     from ..spiral_sheets import DEFAULT_DECIMATE, pitch_um, spiral_pieces
     from ..workflow import implementation_sha
 
-    decimate = getattr(args, "spiral_decimate", None) or DEFAULT_DECIMATE
+    decimate = getattr(args, "spiral_decimate", None)
+    decimate = DEFAULT_DECIMATE if decimate is None else decimate
     fill = getattr(args, "fill_holes_max_nodes", None)
     fill = 10 if fill is None else fill
     if type(fill) is not int or fill < 0:
