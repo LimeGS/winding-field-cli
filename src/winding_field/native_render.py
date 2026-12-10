@@ -119,8 +119,10 @@ def _charts(store, component, origin, pitch, shape):
         (component, float(high[0]), float(origin[0]), float(high[1]), float(origin[1])),
     ):
         store.check()
-        chart = store.load_arrays("charts/" + name + ".npz")
-        yield chart["vertices"], chart["faces"], store.load_arrays(uv_path)["uv"]
+        chart_path = "charts/" + name + ".npz"
+        chart = store.load_arrays(chart_path)
+        uv = chart["uv"] if uv_path == chart_path else store.load_arrays(uv_path)["uv"]
+        yield chart["vertices"], chart["faces"], uv
 
 
 def _tile_name(prefix, y, x):

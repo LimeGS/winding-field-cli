@@ -232,22 +232,39 @@ class Journal:
         return path
 
     def register(self, name):
-        path = self.path(name)
-        if self.db.execute("SELECT 1 FROM files WHERE name=?", (name,)).fetchone():
-            self.validate_file(name)
+        self.register_many([name])
+
+    def register_many(self, names):
+        """Commit staged payload identities together, after every file is durable."""
+        records = []
+        for name in dict.fromkeys(names):
+            path = self.path(name)
+            if self.db.execute("SELECT 1 FROM files WHERE name=?", (name,)).fetchone():
+                self.validate_file(name)
+                continue
+            if not path.is_file():
+                raise ValueError("missing native payload: " + name)
+            records.append((name, file_sha(path), path.stat().st_size))
+        if not records:
             return
-        if not path.is_file():
-            raise ValueError("missing native payload: " + name)
         with self.db:
-            self.db.execute(
-                "INSERT INTO files VALUES (?,?,?)", (name, file_sha(path), path.stat().st_size)
-            )
+            self.db.executemany("INSERT INTO files VALUES (?,?,?)", records)
             self.set("elapsed_s", self.elapsed)
-        if _scratch(name):
-            self.payload_bytes += path.stat().st_size
-            self.orphans.pop(name, None)
+        for name, _, size in records:
+            if _scratch(name):
+                self.payload_bytes += size
+                self.orphans.pop(name, None)
 
     def save_arrays(self, name, **arrays):
+        self.stage_arrays(name, **arrays)
+        self.register(name)
+
+    def stage_arrays(self, name, **arrays):
+        """Write an atomic array file; register_many publishes it for later reads.
+
+        Pending files count against scratch admission. An interruption before their
+        registration leaves ordinary recoverable orphans, never committed products.
+        """
         self.check()
         if any(np.asarray(a).dtype.kind not in "buif" for a in arrays.values()):
             raise ValueError("numeric native payload required")
@@ -265,7 +282,8 @@ class Journal:
         buffer = io.BytesIO()
         np.savez_compressed(buffer, **arrays)
         atomic_bytes(self.path(name), buffer.getvalue())
-        self.register(name)
+        if _scratch(name):
+            self.orphans[name] = self.path(name).stat().st_size
 
     def load_arrays(self, name):
         path = self.validate_file(name)
