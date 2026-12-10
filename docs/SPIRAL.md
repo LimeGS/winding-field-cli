@@ -51,10 +51,12 @@ winding-field extract-spiral --config calib/recipe.json --handedness 1 --turns K
   `--apply-estimates` to write usable estimates into `recipe.json`).
 - **Catalog volume orientation** (`--scroll`, `--scan`, `--no-ct`,
   `--z-direction-is-top-to-bottom`, `--left-handed-coordinates`, `--spiral-outward-sense`):
-  derives the outward spiral sense (`CW`/`ACW`) and handedness `h` from the volume metadata
-  and the radial sign of `W`, refusing contradictions with `--handedness`. When `--apply-estimates`
-  or explicit catalog flags are supplied, `recipe.json` records `grid_layout="catalog"` and the
-  resolved orientation flags.
+  derives the default outward spiral sense (`CW`/`ACW`) and handedness `h` from the volume
+  metadata and the radial sign of `W`. An explicit `--spiral-outward-sense` or `--handedness`
+  overrides the catalog-boolean default when a scroll winds in the opposite sense (recording
+  `sense_override`), while direct contradictions between `--spiral-outward-sense` and
+  `--handedness` are refused. When `--apply-estimates` or explicit catalog flags are supplied,
+  `recipe.json` records `grid_layout="catalog"` and the resolved orientation flags.
 - **h and field units per turn** (`--fibres-afv`, H fibres by default; `HV` pairs H and V): on every fibre
   piece that goes at least `--min-turn` (a quarter) of a turn around the axis, the slope
   of W against turns. `h` is the sign of the weighted median over fibres; the report gives

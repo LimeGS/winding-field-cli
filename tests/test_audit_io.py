@@ -126,8 +126,16 @@ def test_offline_catalog_is_cached_and_never_fetches(tmp_path, monkeypatch):
             }
         }
     }
-    monkeypatch.setattr(reader, "fetch", lambda *a, **k: (json.dumps(catalog).encode(), None))
+    assert reader.CATALOG_LIMIT == 256 << 20
+    seen_limits = []
+
+    def fake_fetch(*args, **kwargs):
+        seen_limits.append(kwargs.get("limit"))
+        return json.dumps(catalog).encode(), None
+
+    monkeypatch.setattr(reader, "fetch", fake_fetch)
     selected = reader.resolve_source("scroll", cache=tmp_path)
+    assert seen_limits == [reader.CATALOG_LIMIT]
     monkeypatch.setattr(reader, "fetch", lambda *a, **k: pytest.fail("offline network request"))
     assert reader.resolve_source("scroll", cache=tmp_path, offline=True) == selected
     with pytest.raises(FileNotFoundError, match="catalog|source"):

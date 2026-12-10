@@ -28,6 +28,7 @@ from .util import atomic_bytes, digest
 from .ct_reader import UNPINNED, cache_size, trim_cache, runtime_identity
 
 CATALOG = "https://vesuvius-challenge-open-data.s3.amazonaws.com/metadata.json"
+CATALOG_LIMIT = 256 << 20  # decoded catalog (~75+ MB) exceeds the 64 MiB chunk limit
 # Threads that re-check ledger-pinned CT chunks (validate_used): each one owns its transport,
 # so remote checks overlap instead of running one request at a time.
 VALIDATE_WORKERS = 32
@@ -122,7 +123,7 @@ def resolve_source(scroll=None, source=None, scan=None, *, cache=None, offline=F
             )
         catalog = json.loads(path.read_bytes())
     else:
-        raw = fetch(CATALOG, limit=64 << 20)[0]
+        raw = fetch(CATALOG, limit=CATALOG_LIMIT)[0]
         catalog = json.loads(raw)
         atomic_bytes(path, raw)
     choices = source_choices(scroll, catalog)

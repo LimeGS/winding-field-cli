@@ -18,6 +18,7 @@ from winding_field.spiral_calibration import (
     calibrate_spiral,
     measure_hv_offset,
     phase_from_ct,
+    sheet_step_from_ct,
 )
 from winding_field.spiral_grid import extract_spiral
 from winding_field.surface_sources import FieldSource
@@ -454,3 +455,34 @@ def test_hv_physical_offset_zero_leakage_and_recto_verso_extraction(tmp_path, mo
     assert recto_meta["hv_offset_sheets"] == pytest.approx(0.20)
     with pytest.raises(ValueError, match="hv_offset_sheets"):
         extract_spiral(dict(base, surface_side="verso"), [3, 3], tmp_path / "bad_side")
+
+
+def test_ct_calibration_intersects_umbilicus_z_with_field_subvolume(tmp_path):
+    req = _phase_field_request(tmp_path, h=1, shape=(12, 100, 100), pitch=3.5, step=1.0)
+    full_scroll_umb = [[50.0, 50.5, -200.0], [50.5, 50.0, 400.0]]
+    ct_vol = _synth_ct_from_phase((35, 286, 286), ct_voxel_um=35.0, pitch=3.5, walls=(0.35,))
+
+    def ct_fn(xyz):
+        idx = np.clip(
+            np.rint(xyz[:, ::-1] * (100.0 / 35.0)).astype(int),
+            [0, 0, 0],
+            np.asarray(ct_vol.shape) - 1,
+        )
+        return ct_vol[idx[:, 0], idx[:, 1], idx[:, 2]]
+
+    cal_settings = dict(
+        CAL_DEFAULTS,
+        ct_planes=4,
+        ct_window_um=2000.0,
+        min_pitch_um=150.0,
+        max_pitch_um=600.0,
+        fibre_r_min_um=200.0,
+    )
+    with FieldSource(req["field"], req["geometry"]) as src:
+        step, step_rep = sheet_step_from_ct(src, full_scroll_umb, ct_fn, 35.0, cal_settings)
+        est, phase_rep = phase_from_ct(src, full_scroll_umb, 1, 1.0, ct_fn, 35.0, cal_settings)
+
+    assert step_rep["windows"] >= 4
+    assert step == pytest.approx(1.0, abs=0.05)
+    assert phase_rep["usable"] is True
+    assert est is not None and abs(((est - 0.35 + 0.5) % 1.0) - 0.5) < 0.03

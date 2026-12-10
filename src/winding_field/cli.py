@@ -1784,7 +1784,8 @@ def main(argv=None):
                         if key not in request and key in selected:
                             request[key] = selected[key]
                 elif (
-                    "z_direction_is_top_to_bottom" in selected
+                    request.get("h") is None
+                    and "z_direction_is_top_to_bottom" in selected
                     and "left_handed_coordinates" in selected
                 ):
                     from .spiral_orientation import (
@@ -1800,12 +1801,7 @@ def main(argv=None):
                     )
                     with FieldSource(request["field"], request["geometry"]) as src:
                         w_sign = radial_w_sign(src, request["umbilicus"])
-                    expected_h = handedness_from_sense(sense, w_sign)
-                    if request.get("h") is not None and request["h"] != expected_h:
-                        raise ValueError(
-                            f"explicit h={request['h']} contradicts catalog orientation for "
-                            f"{args.scroll} ({sense}, w_sign={w_sign:+d} -> h={expected_h:+d})"
-                        )
+                    request["h"] = handedness_from_sense(sense, w_sign)
             correction = None
             if args.correction:
                 from .correction_workflow import load_correction

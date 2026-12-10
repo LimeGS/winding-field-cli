@@ -125,12 +125,8 @@ def test_orientation_truth_table_all_combos(tmp_path, z_top, left_handed, expect
 
 
 def test_orientation_rejects_contradictions_and_bad_types(tmp_path):
-    with pytest.raises(ValueError, match="contradicts"):
-        resolve_orientation(
-            z_direction_is_top_to_bottom=True,
-            left_handed_coordinates=True,
-            spiral_outward_sense="ACW",
-        )
+    with pytest.raises(ValueError, match="CW"):
+        resolve_orientation(spiral_outward_sense="CCW")
     with pytest.raises(ValueError, match="boolean"):
         spiral_outward_sense_for(1, True)  # type: ignore[arg-type]
 
@@ -434,3 +430,209 @@ def test_column_ranges_helper():
     assert lay.column_ranges([[0, 10], [10, 20], [20, 30]], 30) == [[0, 10], [10, 20], [20, 30]]
     sp = GridLayout.spiral()
     assert sp.column_ranges([[0, 10], [10, 20]], 20) == [[0, 10], [10, 20]]
+
+
+def test_explicit_sense_or_handedness_overrides_catalog_booleans_like_175a(tmp_path):
+    assert (
+        resolve_orientation(
+            z_direction_is_top_to_bottom=True,
+            left_handed_coordinates=False,
+            spiral_outward_sense="CW",
+        )["spiral_outward_sense"]
+        == "CW"
+    )
+    catalog = {
+        "samples": {
+            "PHerc0175ATest": {
+                "volumes": {
+                    "scan1": {
+                        "properties": {
+                            "pixel_size_um": 8.64,
+                            "z_direction_is_top_to_bottom": True,
+                            "left_handed_coordinates": False,
+                        },
+                        "data": [
+                            {
+                                "type": "zarr",
+                                "origins": [
+                                    {
+                                        "path": "175a.zarr",
+                                        "access_roots": [
+                                            {
+                                                "usage": "public-read",
+                                                "url": "https://example.invalid/data",
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    cache_dir = tmp_path / "ct_cache"
+    cache_dir.mkdir()
+    atomic_json(cache_dir / "catalog.json", catalog)
+
+    req = _recipe(tmp_path, h=None, w_sign=1, shape=(16, 64, 64))
+    cfg = tmp_path / "cfg_175a.json"
+    atomic_json(cfg, dict(field=req["field"], geometry=req["geometry"], umbilicus=UMB))
+
+    # 1. calibrate-spiral with --scroll (default ACW, h=-1) and --handedness 1 -> sense_override=True
+    cal_dir = tmp_path / "cal_override"
+    rc = main(
+        [
+            "calibrate-spiral",
+            "--config",
+            str(cfg),
+            "--scroll",
+            "PHerc0175ATest",
+            "--scan",
+            "scan1",
+            "--cache",
+            str(cache_dir),
+            "--offline",
+            "--no-ct",
+            "--handedness",
+            "1",
+            "--output",
+            str(cal_dir),
+        ]
+    )
+    assert rc == 0
+    cal_rep = json.loads((cal_dir / "SPIRAL-CALIBRATION.json").read_text())
+    assert cal_rep["orientation"]["catalog_spiral_outward_sense"] == "ACW"
+    assert cal_rep["orientation"]["spiral_outward_sense"] == "CW"
+    assert cal_rep["orientation"]["sense_override"] is True
+    assert cal_rep["h"]["value"] == 1
+    assert cal_rep["h"]["source"] == "request"
+    cal_recipe = json.loads((cal_dir / "recipe.json").read_text())
+    assert cal_recipe["h"] == 1
+    assert cal_recipe["spiral_outward_sense"] == "CW"
+    assert cal_recipe["grid_layout"] == "catalog"
+
+    out_cal_ext = tmp_path / "ext_from_cal"
+    extract_spiral(
+        dict(cal_recipe, nth=128, slab=7, min_area_mm2=0.0),
+        [2, 3],
+        out_cal_ext,
+    )
+    meta_turn = json.loads((out_cal_ext / "turns" / "turn_2" / "meta.json").read_text())
+    assert meta_turn["grid_orientation"]["sense_override"] is True
+    assert meta_turn["grid_orientation"]["reverse_columns"] is True
+    assert meta_turn["grid_orientation"]["catalog_spiral_outward_sense"] == "ACW"
+
+    # 2. Two-step workflow: calibrate-spiral without --handedness, then extract-spiral --handedness 1
+    cal_noh = tmp_path / "cal_noh"
+    rc2 = main(
+        [
+            "calibrate-spiral",
+            "--config",
+            str(cfg),
+            "--scroll",
+            "PHerc0175ATest",
+            "--scan",
+            "scan1",
+            "--cache",
+            str(cache_dir),
+            "--offline",
+            "--no-ct",
+            "--output",
+            str(cal_noh),
+        ]
+    )
+    assert rc2 == 0
+    rec_noh = json.loads((cal_noh / "recipe.json").read_text())
+    assert "spiral_outward_sense" not in rec_noh
+    out_step2 = tmp_path / "ext_step2"
+    rc3 = main(
+        [
+            "extract-spiral",
+            "--config",
+            str(cal_noh / "recipe.json"),
+            "--handedness",
+            "1",
+            "--turns",
+            "2",
+            "3",
+            "--nth",
+            "128",
+            "--slab",
+            "7",
+            "--min-area-mm2",
+            "0",
+            "--output",
+            str(out_step2),
+        ]
+    )
+    assert rc3 == 0
+    meta_step2 = json.loads((out_step2 / "turns" / "turn_2" / "meta.json").read_text())
+    assert meta_step2["grid_orientation"]["spiral_outward_sense"] == "CW"
+    assert meta_step2["grid_orientation"]["sense_override"] is True
+
+    # 3. extract-spiral with --scroll (default layout='spiral') and --handedness 1 succeeds;
+    # explicit --spiral-outward-sense ACW + --handedness 1 still fails cleanly.
+    out_scroll = tmp_path / "ext_scroll_h1"
+    rc4 = main(
+        [
+            "extract-spiral",
+            "--config",
+            str(cfg),
+            "--scroll",
+            "PHerc0175ATest",
+            "--scan",
+            "scan1",
+            "--cache",
+            str(cache_dir),
+            "--offline",
+            "--handedness",
+            "1",
+            "--turns",
+            "2",
+            "3",
+            "--nth",
+            "128",
+            "--slab",
+            "7",
+            "--min-area-mm2",
+            "0",
+            "--output",
+            str(out_scroll),
+        ]
+    )
+    assert rc4 == 0
+    assert json.loads((out_scroll / "SPIRAL_RECIPE.json").read_text())["h"] == 1
+
+    out_bad = tmp_path / "ext_bad_explicit"
+    rc_bad = main(
+        [
+            "extract-spiral",
+            "--config",
+            str(cfg),
+            "--scroll",
+            "PHerc0175ATest",
+            "--scan",
+            "scan1",
+            "--cache",
+            str(cache_dir),
+            "--offline",
+            "--handedness",
+            "1",
+            "--spiral-outward-sense",
+            "ACW",
+            "--turns",
+            "2",
+            "3",
+            "--nth",
+            "128",
+            "--slab",
+            "7",
+            "--min-area-mm2",
+            "0",
+            "--output",
+            str(out_bad),
+        ]
+    )
+    assert rc_bad != 0
