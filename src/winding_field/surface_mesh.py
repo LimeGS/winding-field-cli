@@ -464,9 +464,9 @@ class _LatticePrecisionError(ValueError):
 
 def _prepare_tile(values, valid):
     """Level-independent support and range; retain only one tile's boolean mask."""
-    cells = np.ones(tuple(n - 1 for n in values.shape), bool)
-    for bits in itertools.product((0, 1), repeat=3):
-        cells &= valid[tuple(slice(b, n - 1 + b) for b, n in zip(bits, values.shape))]
+    c = valid[:-1, :, :] & valid[1:, :, :]
+    c = c[:, :-1, :] & c[:, 1:, :]
+    cells = c[:, :, :-1] & c[:, :, 1:]
     if not cells.any() or not valid.any():
         return None, np.inf, -np.inf
     minimum, maximum = values[valid].min(), values[valid].max()
@@ -475,13 +475,96 @@ def _prepare_tile(values, valid):
     return mask, minimum, maximum
 
 
-def _tile_mesh_once(values, valid, low, level, origin, spacing, flips=(), *, prepared=None):
+def _tile_vertices_vectorized(values, vertices, low, level, origin, spacing):
+    n = len(vertices)
+    if n == 0:
+        return (
+            np.empty(0, np.uint8),
+            np.empty((0, 3), np.int64),
+            np.empty((0, 3), np.float64),
+            np.empty((0, 3), np.float64),
+        )
+    low_i64 = np.asarray(low, dtype=np.int64)
+    base = np.floor(vertices).astype(np.int64)
+    frac = vertices - base
+    nonzero = frac != 0
+    n_axes = nonzero.sum(axis=1)
+    kind = np.full(n, 4, dtype=np.uint8)
+    coord = np.zeros((n, 3), dtype=np.int64)
+    position = vertices + low_i64
+
+    m0 = n_axes == 0
+    if m0.any():
+        b0 = base[m0]
+        if (values[b0[:, 0], b0[:, 1], b0[:, 2]] != level).any():
+            raise _LatticePrecisionError("level crossing rounded to a lattice node")
+        gb0 = b0 + low_i64
+        kind[m0] = 0
+        coord[m0] = gb0
+        position[m0] = gb0.astype(np.float64)
+
+    m1 = n_axes == 1
+    if m1.any():
+        idx1 = np.flatnonzero(m1)
+        b1 = base[idx1]
+        axes = np.argmax(nonzero[idx1], axis=1)
+        other = b1.copy()
+        other[np.arange(len(idx1)), axes] += 1
+        a = values[b1[:, 0], b1[:, 1], b1[:, 2]].astype(np.float64)
+        b = values[other[:, 0], other[:, 1], other[:, 2]].astype(np.float64)
+        gb1 = b1 + low_i64
+        eq_a = a == level
+        eq_b = (~eq_a) & (b == level)
+        interior = ~(eq_a | eq_b)
+        if eq_a.any():
+            ia = idx1[eq_a]
+            gb_a = gb1[eq_a]
+            kind[ia] = 0
+            coord[ia] = gb_a
+            position[ia] = gb_a.astype(np.float64)
+        if eq_b.any():
+            ib = idx1[eq_b]
+            ep = other[eq_b] + low_i64
+            kind[ib] = 0
+            coord[ib] = ep
+            position[ib] = ep.astype(np.float64)
+        if interior.any():
+            ii = idx1[interior]
+            ax_i = axes[interior]
+            gbi = gb1[interior]
+            pos_i = gbi.astype(np.float64)
+            pos_i[np.arange(len(ii)), ax_i] += (level - a[interior]) / (b[interior] - a[interior])
+            kind[ii] = (ax_i + 1).astype(np.uint8)
+            coord[ii] = gbi
+            position[ii] = pos_i
+
+    world = origin + position[:, ::-1] * spacing
+    return kind, coord, position, world
+
+
+def _format_lattice_keys(kind, coord, position, z_offset=0):
+    keys = []
+    for kd, c, p in zip(kind.tolist(), coord.tolist(), position.tolist()):
+        if kd == 0:
+            keys.append(f"n:{c[0] + z_offset},{c[1]},{c[2]}")
+        elif kd <= 3:
+            keys.append(f"e:{kd - 1}:{c[0] + z_offset},{c[1]},{c[2]}")
+        else:
+            p0 = float(p[0]) + z_offset if z_offset else float(p[0])
+            keys.append(f"p:{p0.hex()},{float(p[1]).hex()},{float(p[2]).hex()}")
+    return keys
+
+
+def _marching_cubes_tile(values, valid, level, flips=(), *, prepared=None):
     from skimage.measure import marching_cubes
 
     mask, minimum, maximum = _prepare_tile(values, valid) if prepared is None else prepared
     if mask is None or not minimum <= level <= maximum:
-        return [], np.empty((0, 3)), np.empty((0, 3), np.int64)
-    work = np.where(valid, values - level, 0).astype(np.float32)
+        return None
+    with np.errstate(over="ignore", invalid="ignore"):
+        work = (values - level).astype(np.float32)
+    if not valid.all():
+        work[~valid] = 0.0
     if not np.isfinite(work).all():
         raise ValueError("shifted field cannot be represented as finite float32")
     if (valid & (work == 0) & (values != level)).any():
@@ -494,41 +577,85 @@ def _tile_mesh_once(values, valid, low, level, origin, spacing, flips=(), *, pre
     except RuntimeError as error:
         if "No surface" not in str(error):
             raise
-        return [], np.empty((0, 3)), np.empty((0, 3), np.int64)
+        return None
     vertices = vertices.astype(np.float64)
     for axis in flips:
         vertices[:, axis] = values.shape[axis] - 1 - vertices[:, axis]
     if len(flips) % 2:
         faces = faces[:, ::-1]
-    keys, world = [], []
-    for vertex in vertices:
-        base = np.floor(vertex).astype(np.int64)
-        frac = vertex - base
-        axes = np.flatnonzero(frac)
-        global_base = base + low
-        position = vertex + low
-        if len(axes) == 0:
-            if values[tuple(base)] != level:
-                raise _LatticePrecisionError("level crossing rounded to a lattice node")
-            key = "n:" + ",".join(map(str, global_base))
-        elif len(axes) == 1:
-            axis = int(axes[0])
-            other = base.copy()
-            other[axis] += 1
-            a, b = float(values[tuple(base)]), float(values[tuple(other)])
-            position = global_base.astype(float)
-            if a == level or b == level:
-                endpoint = base if a == level else other
-                position = (endpoint + low).astype(float)
-                key = "n:" + ",".join(map(str, endpoint + low))
-            else:
-                position[axis] += (level - a) / (b - a)
-                key = f"e:{axis}:" + ",".join(map(str, global_base))
-        else:
-            key = "p:" + ",".join(float(v).hex() for v in position)
-        keys.append(key)
-        world.append(origin + position[::-1] * spacing)
-    return keys, np.asarray(world), faces[:, ::-1]
+    return vertices, faces[:, ::-1]
+
+
+def _tile_mesh_once(values, valid, low, level, origin, spacing, flips=(), *, prepared=None):
+    mc = _marching_cubes_tile(values, valid, level, flips, prepared=prepared)
+    if mc is None:
+        return [], np.empty((0, 3)), np.empty((0, 3), np.int64)
+    vertices, faces = mc
+    kind, coord, position, world = _tile_vertices_vectorized(
+        values, vertices, low, level, origin, spacing
+    )
+    keys = _format_lattice_keys(kind, coord, position)
+    return keys, world, faces
+
+
+def _tile_mesh_once_packed(values, valid, low, level, origin, spacing, flips=(), *, prepared=None):
+    mc = _marching_cubes_tile(values, valid, level, flips, prepared=prepared)
+    if mc is None:
+        return (
+            np.empty(0, np.uint8),
+            np.empty((0, 3), np.int64),
+            np.empty((0, 3), np.float64),
+            np.empty((0, 3), np.float64),
+            np.empty((0, 3), np.int64),
+        )
+    vertices, faces = mc
+    kind, coord, position, world = _tile_vertices_vectorized(
+        values, vertices, low, level, origin, spacing
+    )
+    return kind, coord, position, world, faces
+
+
+def _tile_mesh_packed(values, valid, low, level, origin, spacing, *, prepared=None):
+    if prepared is None:
+        prepared = _prepare_tile(values, valid)
+    try:
+        return _tile_mesh_once_packed(values, valid, low, level, origin, spacing, prepared=prepared)
+    except _LatticePrecisionError:
+        cells = np.asarray(values.shape) - 1
+        if (cells == 1).all():
+            for flipped in itertools.product((False, True), repeat=3):
+                axes = tuple(i for i, use in enumerate(flipped) if use)
+                if not axes:
+                    continue
+                try:
+                    return _tile_mesh_once_packed(
+                        values, valid, low, level, origin, spacing, axes, prepared=prepared
+                    )
+                except _LatticePrecisionError:
+                    continue
+            raise
+        ranges = [[(0, n)] if n == 1 else [(0, n // 2), (n // 2, n)] for n in cells]
+        kinds, coords, poss, worlds, faces_list = [], [], [], [], []
+        offset = 0
+        for bounds in itertools.product(*ranges):
+            first = np.array([a for a, b in bounds])
+            crop = tuple(slice(a, b + 1) for a, b in bounds)
+            kd, c, p, w, f = _tile_mesh_packed(
+                values[crop], valid[crop], low + first, level, origin, spacing
+            )
+            kinds.append(kd)
+            coords.append(c)
+            poss.append(p)
+            worlds.append(w)
+            faces_list.append(f + offset)
+            offset += len(w)
+        return (
+            np.concatenate(kinds),
+            np.concatenate(coords),
+            np.concatenate(poss),
+            np.concatenate(worlds),
+            np.concatenate(faces_list),
+        )
 
 
 def _tile_mesh(values, valid, low, level, origin, spacing, *, prepared=None):
