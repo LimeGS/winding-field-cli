@@ -484,3 +484,416 @@ def test_doctor_plan_and_winding_surface_validation(tmp_path, monkeypatch, capsy
         validate_config(dict(prediction="classical", field_orientation="tile-sync"))
     with pytest.raises(ValueError):
         validate_config(dict(surface_model="lasagna", phase_pair_weight=0.5))
+
+
+def test_winding_tile_store_bounded_lru_and_streaming_equivalence(tmp_path, monkeypatch):
+    from winding_field import scroll
+
+    spacing = (8.0, 8.0, 8.0)
+    shape = (8, 16, 20)
+    z, y, x = np.indices(shape, dtype=np.uint8)
+    ct = np.broadcast_to(x, shape).astype(np.uint8)
+    source = write_ct(tmp_path / "ct.zarr", ct, spacing=spacing, chunk=16)
+
+    volume = Volume(str(source))
+    frame = hashlib.sha256(
+        json.dumps(volume.identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    geom = dict(
+        frame=frame,
+        voxel_um=8.0,
+        origin_xyz=[0.0, 0.0, 0.0],
+        spacing_xyz=list(spacing),
+        shape_zyx=list(shape),
+        roi_lo_zyx=[0, 0, 0],
+        stride=1,
+        sheet_step=1.0,
+    )
+    tiles_dir = tmp_path / "tiles"
+    entries = []
+    for idx, x0 in enumerate((0, 4, 8, 12)):
+        sub_shape = (8, 16, 8)
+        arrs = _synthetic_tile_fields(
+            sub_shape, x_offset=x0, spacing=8.0, flip_sign=(idx in (1, 3))
+        )
+        arrs["embedding"] = arrs["embedding"].astype(np.float16)
+        entries.append(
+            _write_npz_manifest_tile(
+                tiles_dir / f"t_{idx}.npz",
+                f"t_{idx}",
+                origin_xyz=[x0 * 8.0, 0.0, 0.0],
+                spacing_xyz=spacing,
+                arrays=arrs,
+            )
+        )
+    manifest_path = tiles_dir / "winding_tiles.json"
+    atomic_json(
+        manifest_path,
+        dict(
+            schema="winding-tiles-v1",
+            frame=frame,
+            voxel_um=8.0,
+            spacing_xyz=list(spacing),
+            tiles=entries,
+        ),
+    )
+
+    dense_signs, _dense_audit = winding_surface._synchronize_store(entries, large_threshold=100)
+    sparse_signs, _sparse_audit = winding_surface._synchronize_store(entries, large_threshold=1)
+    assert np.array_equal(dense_signs, sparse_signs)
+
+    sample_full = winding_surface._load_tile_arrays(entries[0], include_embedding=True)
+    sample_no_emb = winding_surface._load_tile_arrays(entries[0], include_embedding=False)
+    assert sample_full.embedding is not None
+    assert sample_no_emb.embedding is None
+
+    single_bytes = winding_surface._tile_nbytes(sample_full)
+    store = winding_surface.WindingTileStore(
+        entries, dense_signs, {}, max_bytes=int(1.6 * single_bytes)
+    )
+    for i in range(4):
+        tile = store.get_tile(i, include_embedding=False, oriented=False)
+        assert tile.embedding is None
+    for _pass in range(2):
+        for i in range(4):
+            tile = store.get_tile(i, include_embedding=True, oriented=True)
+            assert tile.embedding is not None
+    stats = store.stats
+    assert stats["evictions"] > 0
+    assert stats["peak_bytes"] <= store.max_bytes
+
+    small_hits = store.query_box([0.0, 0.0, 0.0], [35.0, 20.0, 20.0])
+    big_hits = store.query_box([-1e6, -1e6, -1e6], [1e6, 1e6, 1e6])
+    assert small_hits == [0, 1]
+    assert big_hits == [0, 1, 2, 3]
+
+    idx_view = winding_surface.SyncedTileIndex(store)
+    assert len(idx_view) == 4
+    assert idx_view[-1].tile_id == "t_3"
+    assert [t.tile_id for t in idx_view.query_points(np.array([[35.0, 5.0, 5.0]]))] == [
+        "t_0",
+        "t_1",
+    ]
+
+    run_dense = tmp_path / "run_dense"
+    run_sparse = tmp_path / "run_sparse"
+    run_dense.mkdir()
+    run_sparse.mkdir()
+    cfg = dict(winding_tiles=str(manifest_path), phase_pair_weight=1.0, embedding_pair_weight=0.5)
+    winding_surface.prepare(volume, run_dense, cfg, geom)
+    monkeypatch.setattr(winding_surface, "_LARGE_Z2_THRESHOLD", 1)
+    winding_surface._STORE_CACHE.clear()
+    winding_surface.prepare(volume, run_sparse, cfg, geom)
+    try:
+        obs_d = winding_surface.read_observations(run_dense, geom, [0, 0, 0], list(shape))
+        obs_s = winding_surface.read_observations(run_sparse, geom, [0, 0, 0], list(shape))
+        np.testing.assert_allclose(obs_d["normals"], obs_s["normals"], atol=1e-6)
+        st_d, ad_d = winding_surface.model_constraints(run_dense, geom, cfg)
+        st_s, ad_s = winding_surface.model_constraints(run_sparse, geom, cfg)
+        assert st_d is not None and st_s is not None
+        assert ad_d["stencil_digest"] == ad_s["stencil_digest"]
+
+        poly = np.array(
+            [
+                [10.0, 10.0, 10.0],
+                [20.0, 10.0, 10.0],
+                [50.0, 10.0, 10.0],
+                [60.0, 10.0, 10.0],
+            ],
+            dtype=np.float64,
+        )
+        views = winding_surface.synced_tile_views(run_dense)
+        full_tiles = [
+            views.store.get_tile(i, include_embedding=True, oriented=True)
+            for i in range(len(views))
+        ]
+        pieces_lazy, cuts_lazy = winding_surface.split_polyline_on_winding_jumps(poly, views)
+        pieces_full, cuts_full = winding_surface.split_polyline_on_winding_jumps(poly, full_tiles)
+        assert cuts_lazy == cuts_full
+        assert len(pieces_lazy) == len(pieces_full)
+        for p_l, p_f in zip(pieces_lazy, pieces_full):
+            np.testing.assert_allclose(p_l, p_f)
+        assert scroll
+    finally:
+        winding_surface._STORE_CACHE.clear()
+        volume.close()
+
+
+def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path):
+    import sqlite3
+    from avf_spline_generator.afv import export_afv
+    from field_store import BlockStore
+
+    from winding_field import scroll
+    from winding_field.field import open_field
+
+    shape = (8, 16, 128)
+    spacing = (9.6, 9.6, 9.6)
+    _, _, gx = np.indices(shape, dtype=np.uint8)
+    ct = gx.astype(np.uint8)
+    source = write_ct(tmp_path / "scroll.zarr", ct, spacing=spacing, chunk=64)
+
+    afv_path = tmp_path / "fibres.afv"
+    fibres = []
+    for x_k in (16.0, 32.0, 48.0, 80.0, 96.0, 112.0):
+        pts = np.array([[x_k, 8.0, 1.5], [x_k, 8.0, 3.5], [x_k, 8.0, 5.5]], dtype=np.float64)
+        fibres.append((2, (pts - 0.5) / 2.0))
+    export_afv(
+        fibres,
+        afv_path,
+        voxel_um=9.6,
+        origin_xyz=[0.0, 0.0, 0.0],
+        volume_shape=shape,
+    )
+    conn = sqlite3.connect(str(afv_path))
+    try:
+        conn.execute("DELETE FROM metadata WHERE key='frame'")
+        conn.commit()
+    finally:
+        conn.close()
+    geom_path = tmp_path / "fibres_geometry.json"
+    geom_path.write_text(
+        json.dumps(
+            dict(
+                source=str(source),
+                origin_xyz_um=[0.0, 0.0, 0.0],
+                spacing_xyz_um=list(spacing),
+            )
+        )
+    )
+
+    ckpt_path = tmp_path / "ws_ckpt.pt"
+    ckpt_path.write_bytes(b"scroll-ws-checkpoint")
+    ckpt_sha = file_sha(ckpt_path)
+
+    wrapper = tmp_path / "ws_cli_wrapper.py"
+    wrapper.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "import numpy as np",
+                "from winding_field import cli, models, winding_surface",
+                f"models.WINDING_SURFACE_MODEL_SHA = {ckpt_sha!r}",
+                "class StubScrollEncoder:",
+                "    def __init__(self, path=None, device='cpu', offline=False):",
+                "        pass",
+                "    def predict(self, ct_tile):",
+                "        x0 = int(ct_tile[0, 0, 0])",
+                "        z, y, x = np.indices(ct_tile.shape, dtype=np.float64)",
+                "        dx = (x + x0) - 64.0",
+                "        dy = y - 8.0",
+                "        r = np.hypot(dx, dy)",
+                "        phi = r / 4.0",
+                "        prob = (0.15 + 0.80 * (0.5 + 0.5 * np.cos(2.0 * np.pi * phi))).astype(np.float32)",
+                "        inv = 1.0 / np.maximum(r, 1e-6)",
+                "        nxyz = np.zeros((*ct_tile.shape, 3), dtype=np.float32)",
+                "        nxyz[..., 0] = np.where(r > 1e-6, dx * inv, 1.0)",
+                "        nxyz[..., 1] = np.where(r > 1e-6, dy * inv, 0.0)",
+                "        emb = np.zeros((*ct_tile.shape, 8), dtype=np.float32)",
+                "        widx = np.mod(np.rint(phi).astype(np.int64), 8)",
+                "        zi, yi, xi = np.indices(ct_tile.shape)",
+                "        emb[zi, yi, xi, widx] = 1.0",
+                "        return dict(surface_prob=prob, normal_xyz=nxyz, phase=phi.astype(np.float32), embedding=emb)",
+                "winding_surface.WindingSurfaceEncoder = StubScrollEncoder",
+                "if __name__ == '__main__':",
+                "    raise SystemExit(cli.main(sys.argv[1:]))",
+            ]
+        )
+    )
+
+    plan_dir = tmp_path / "plan"
+    plan_res = scroll.plan(
+        scroll._parser().parse_args(
+            [
+                "plan",
+                "--surface-model",
+                "winding-surface",
+                "--source",
+                str(source),
+                "--voxel-um",
+                "9.6",
+                "--level",
+                "0",
+                "--field-spacing-um",
+                "9.6",
+                "--tile-nodes",
+                "64",
+                "--overlap-nodes",
+                "16",
+                "--fibres",
+                str(afv_path),
+                "--fibres-geometry",
+                str(geom_path),
+                "--winding-model-path",
+                str(ckpt_path),
+                "--winding-tile-size",
+                "32",
+                "--winding-tile-stride",
+                "16",
+                "--sweeps",
+                "1",
+                "--device",
+                "cpu",
+                "--threads",
+                "1",
+                "--run-arg=--reserve-gib",
+                "--run-arg=0",
+                "--run-arg=--maxiter",
+                "--run-arg=300",
+                "--output",
+                str(plan_dir),
+            ]
+        )
+    )
+    assert plan_res["status"] == "PLANNED"
+    assert plan_res["supported_tiles"] == 2
+    plan_doc = json.loads((plan_dir / "TILES.json").read_text())
+    assert plan_doc["surface_model"] == "winding-surface"
+    assert plan_doc["coarse"] is None
+    assert "--fibres-geometry" in plan_doc["run_args"]
+    assert "--field-prior" not in plan_doc["run_args"]
+
+    tiles_res = scroll.run_tiles(
+        scroll._parser().parse_args(
+            [
+                "tiles",
+                str(plan_dir),
+                "--gpus",
+                "",
+                "--jobs",
+                "1",
+                "--cleanup-surface-cache",
+                "--executable",
+                sys.executable,
+                str(wrapper),
+            ]
+        )
+    )
+    assert tiles_res["status"] == "TILES_DONE"
+    for tid in ("000-000-000", "000-000-001"):
+        cache_dir = plan_dir / "tiles" / tid / "winding-surface-source" / "tiles"
+        assert list(cache_dir.glob("*.npz")) == []
+        assert (plan_dir / "tiles" / tid / "FIELD.json").is_file()
+
+    merged_dir = tmp_path / "merged"
+    merge_res = scroll.merge(
+        scroll._parser().parse_args(
+            [
+                "merge",
+                str(plan_dir),
+                "--workers",
+                "1",
+                "--join",
+                "overlap",
+                "--output",
+                str(merged_dir),
+            ]
+        )
+    )
+    assert merge_res["status"] == "MERGED"
+    field_meta = json.loads((merged_dir / "FIELD.json").read_text())
+    assert field_meta["status"] == "FIELD_READY"
+    sign_sync = field_meta["join"]["sign_sync"]
+    assert sign_sync["tiles"] == 2
+    assert sign_sync["flipped_tiles"] == 1
+    assert sign_sync["frustrated_pairs"] == 0
+    assert sign_sync["anchor_source"] == "radial_flux"
+    assert field_meta["worst_seam_p95_abs_dW"] < 0.8
+
+    with open_field(merged_dir) as fsrc:
+        vals, obs = fsrc.read([0, 0, 0], list(fsrc.shape))
+        assert obs.mean() > 0.5
+        assert np.isfinite(vals).all()
+        assert vals[4, 8, 120] > vals[4, 8, 70]
+        assert vals[4, 8, 8] > vals[4, 8, 58]
+
+    # Verify --coarse anchoring overrides radial flux orientation cleanly.
+    coarse_dir = tmp_path / "coarse_inward"
+    coarse_geom = dict(field_meta["geometry"])
+    coarse_dir.mkdir()
+    _, cy, cx = np.indices(shape, dtype=np.float64)
+    inward_w = -np.hypot(cx - 64.0, cy - 8.0) / 4.0
+    with BlockStore(coarse_dir / "field", list(shape), 64, dict(geometry=coarse_geom)) as store:
+        for key in np.ndindex(*[(n - 1) // 64 + 1 for n in shape]):
+            lo = np.asarray(key) * 64
+            hi = np.minimum(lo + 64, shape)
+            sl = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
+            store.commit(key, inward_w[sl].copy(), {}, observed=np.ones(tuple(hi - lo), bool))
+    coarse_sha = file_sha(coarse_dir / "field" / "CHECKPOINT.json")
+    atomic_json(coarse_dir / "FIELD.json", dict(geometry=coarse_geom, checkpoint_sha256=coarse_sha))
+    supported_tiles = [t for t in plan_doc["tiles"] if t["supported"]]
+    coarse_corr, coarse_join = scroll.join_tiles(
+        plan_dir,
+        supported_tiles,
+        plan_doc["grid"],
+        1,
+        allow_sign_flip=True,
+        coarse_dir=str(coarse_dir),
+    )
+    csync = coarse_join["sign_sync"]
+    assert csync["anchor_source"] == "coarse"
+    assert csync["component_details"][0]["anchor"] == "coarse"
+    for tid in ("000-000-000", "000-000-001"):
+        assert coarse_corr[tid]["affine"]["sign"] == -sign_sync["signs"][tid]
+
+
+def test_colab_notebook_structure_and_syntax():
+    import ast
+
+    nb_path = (
+        Path(__file__).resolve().parents[1] / "notebooks" / "scroll_winding_surface_to_spiral.ipynb"
+    )
+    assert nb_path.is_file()
+    nb = json.loads(nb_path.read_text())
+    assert nb["nbformat"] == 4
+    assert len(nb["cells"]) >= 9
+    header = "".join(nb["cells"][0]["source"])
+    assert "notebooks/scroll_winding_surface_to_spiral.ipynb" in header
+
+    joined = []
+    for cell in nb["cells"]:
+        if cell["cell_type"] != "code":
+            continue
+        code = "".join(cell["source"])
+        for line in code.splitlines():
+            assert not line.lstrip().startswith(("!", "%"))
+        ast.parse(code)
+        joined.append(code)
+
+    full_source = "\n".join(joined)
+    expected_scrolls = (
+        "PHerc0125",
+        "PHerc0175A",
+        "PHerc0175B",
+        "PHerc0191",
+        "PHerc0211",
+        "PHerc0257",
+        "PHerc0268",
+        "PHerc0358",
+        "PHerc0483A",
+        "PHerc0483B",
+        "PHerc0490A",
+        "PHerc0490B",
+        "PHerc0800",
+        "PHerc0813",
+        "PHerc0826",
+        "PHerc0846A",
+        "PHerc0846B",
+        "PHerc1203",
+        "PHerc1218",
+        "PHerc1545",
+    )
+    for scroll_id in expected_scrolls:
+        assert scroll_id in full_source
+    for token in (
+        "winding-surface",
+        "--surface-model",
+        "--cleanup-surface-cache",
+        "calibrate-spiral",
+        "correct-field",
+        "extract-spiral",
+        "export-sheets",
+        "resolve_source",
+        "praveenperera/afv-v2-fibers",
+    ):
+        assert token in full_source
