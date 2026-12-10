@@ -12,6 +12,7 @@ The matrix (``--flattening-solver`` × ``--scope``) and the historical recipes
 """
 
 import fcntl
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -266,7 +267,7 @@ def _export_spiral(args, request, out, source):
     then flattened and rendered like any level: one ``render-ct`` output ``<output>/turn_<k>``.
     """
     import time
-    from ..spiral_sheets import DEFAULT_DECIMATE, pitch_um, spiral_batch, publish_spiral_pieces
+    from ..spiral_sheets import DEFAULT_DECIMATE, pitch_um, spiral_batch
     from .turn_pipeline import export_turns
     from ..workflow import implementation_sha
 
@@ -343,7 +344,7 @@ def _export_spiral(args, request, out, source):
             )
             trace = {}
             workers = getattr(args, "turn_prep_workers", None)
-            records, levels, width = export_turns(
+            pieces, levels, width = export_turns(
                 batch,
                 render_argv,
                 fill,
@@ -352,8 +353,12 @@ def _export_spiral(args, request, out, source):
                 locks=(lock, piece_lock),
                 trace=trace,
             )
-            pieces = publish_spiral_pieces(batch, records)
-            pieces_sha = file_sha(batch.output / "SPIRAL-PIECES.json")
+            index = batch.output / "SPIRAL-PIECES.json"
+            # Bind the exact bytes validated here, even if another process ignores the lock.
+            raw = index.read_bytes()
+            if json.loads(raw) != pieces:
+                raise ValueError("spiral pieces changed during the export")
+            pieces_sha = hashlib.sha256(raw).hexdigest()
         if not levels:
             raise ValueError("the spiral has no turn with grid cells to flatten")
         complete = all(r.get("status") != "PAUSED" for r in levels.values())

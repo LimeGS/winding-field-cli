@@ -2200,14 +2200,14 @@ def micrometre_bundle(mesh, output):
             return mesh, None
         if len(reader.manifest["levels"]) != 1:
             raise ValueError("unit conversion needs a single-level bundle")
-        source_sha = reader.manifest_sha
+        receipt = dict(source_manifest_sha256=reader.manifest_sha, source_voxel_um=unit)
+        output = Path(output)
+        if output.exists():
+            done = output / "MICROMETRES.json"
+            if done.is_file() and (output / "mesh/MESH.json").is_file() and _json(done) == receipt:
+                return output / "mesh", receipt
         vertices, faces = _indexed_mesh(reader)
-    receipt = dict(source_manifest_sha256=source_sha, source_voxel_um=unit)
-    output = Path(output)
     if output.exists():
-        done = output / "MICROMETRES.json"
-        if done.is_file() and (output / "mesh/MESH.json").is_file() and _json(done) == receipt:
-            return output / "mesh", receipt
         shutil.rmtree(output)
     output.mkdir(parents=True)
     source = output / "micrometres.npz"

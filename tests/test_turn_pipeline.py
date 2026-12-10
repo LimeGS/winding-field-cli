@@ -147,6 +147,44 @@ def test_resume_from_uv_with_sequential_worker(tmp_path, inputs, flatboi_app, mo
     # Simulate losing the coordinator and every in-memory message at the handoff.
     args.extra_surface_seconds = 10
     ready = scroll.render_ct(args, turn_stage="uv")
+    from winding_field.native_store import Journal, Paused
+
+    original_register = Journal.register
+
+    def stop_during_render(store, name):
+        original_register(store, name)
+        if name.endswith("/RENDER.json"):
+            raise Paused("STOP")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Journal, "register", stop_during_render)
+        paused = scroll.render_ct(args, turn_stage="ct", handoff=ready)
+        assert paused["status"] == "PAUSED" and paused["reason"] == "STOP"
+        assert not (out / "LEVEL.json").exists()
+    # Reopen all files as a new CLI invocation would after the CT interruption.
+    args.extra_surface_seconds = 0
+    ready = scroll.render_ct(args, turn_stage="uv")
     result = scroll.render_ct(args, turn_stage="ct", handoff=ready)
     assert result["usable_render"] and len(result["time_extensions"]) == 1
     assert scroll.render_ct(args)["status"] == result["status"]
+
+
+def test_failed_render_preserves_prepared_index(tmp_path, inputs, monkeypatch, capsys):
+    from winding_field import scroll
+    from winding_field.flattening import native_export
+
+    root, ct = inputs
+    out = tmp_path / "failed"
+    monkeypatch.setattr(native_export, "available", lambda: True)
+
+    def fail(args):
+        assert (out / "turns/SPIRAL-PIECES.json").is_file()
+        raise RuntimeError("injected render failure")
+
+    monkeypatch.setattr(scroll, "render_ct", fail)
+    argv = ["export-sheets", "--mesh-bundle", str(root), "--source", str(ct), "--output", str(out)]
+    assert main(argv) == 1 and "injected render failure" in capsys.readouterr().err
+    assert (out / "turns/turn_2/PIECE.json").is_file() and not (out / "SHEETS.json").exists()
+    # A changed source must not reuse the durable piece, even if its root recipe matches.
+    (root / "turns/turn_2/surface.npz").write_bytes(b"changed")
+    assert main(argv + ["--resume"]) == 1 and "input files changed" in capsys.readouterr().err
