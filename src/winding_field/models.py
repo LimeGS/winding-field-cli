@@ -1,5 +1,6 @@
 """Pinned public inference and verified checkpoint acquisition."""
 
+from contextlib import nullcontext
 import json
 import math
 from pathlib import Path
@@ -24,6 +25,13 @@ LASAGNA_MODEL_REV = "de45f01147adea9f4ad0f621b1ccd885a1f03760"
 LASAGNA_MODEL_URL = (
     f"https://huggingface.co/scrollprize/lasagna/resolve/{LASAGNA_MODEL_REV}/model_current.pt"
 )
+WINDING_SURFACE_MODEL_SHA = "812916b7b79d3755b71c7185bc6e80f5b454dcc01baed17cad4da55a0db8afb9"
+WINDING_SURFACE_MODEL_REV = "dcd02fe36a8dcc9bdda35c8b0b70106681e73992"
+WINDING_SURFACE_MODEL_FILE = "atlas_joint_192_v4_step9000.pt"
+WINDING_SURFACE_MODEL_URL = (
+    f"https://huggingface.co/scrollprize/winding_surface_model/resolve/"
+    f"{WINDING_SURFACE_MODEL_REV}/{WINDING_SURFACE_MODEL_FILE}"
+)
 CONV_WORKSPACE_BYTES = 256 << 20
 
 
@@ -32,6 +40,7 @@ def model_sha(prediction):
         "sd2": MODEL_SHA,
         "qual-v2": QUAL_MODEL_SHA,
         "lasagna": LASAGNA_MODEL_SHA,
+        "winding-surface": WINDING_SURFACE_MODEL_SHA,
         "classical": None,
     }[prediction]
 
@@ -42,8 +51,8 @@ def verify_checkpoint(path, *, prediction="sd2"):
 
 
 def checkpoint(path=None, offline=False, *, prediction="sd2"):
-    if prediction not in ("sd2", "qual-v2", "lasagna"):
-        raise ValueError("checkpoint requires sd2, qual-v2 or lasagna")
+    if prediction not in ("sd2", "qual-v2", "lasagna", "winding-surface"):
+        raise ValueError("checkpoint requires sd2, qual-v2, lasagna or winding-surface")
     path = Path(path or f"~/.cache/winding-field/models/{prediction}.pt").expanduser()
     if not path.exists():
         if offline:
@@ -56,15 +65,23 @@ def checkpoint(path=None, offline=False, *, prediction="sd2"):
         )
         temporary = Path(name)
         try:
-            url = {"sd2": MODEL_URL, "qual-v2": QUAL_MODEL_URL, "lasagna": LASAGNA_MODEL_URL}[
-                prediction
-            ]
+            url = {
+                "sd2": MODEL_URL,
+                "qual-v2": QUAL_MODEL_URL,
+                "lasagna": LASAGNA_MODEL_URL,
+                "winding-surface": WINDING_SURFACE_MODEL_URL,
+            }[prediction]
+            limit = 2 << 30 if prediction == "winding-surface" else 1 << 30
             with os.fdopen(fd, "wb") as out, urlopen(url, timeout=120) as response:
                 total = 0
                 while block := response.read(1 << 20):
                     total += len(block)
-                    if total > 1 << 30:
-                        raise ValueError("checkpoint exceeds 1 GiB budget")
+                    if total > limit:
+                        raise ValueError(
+                            "checkpoint exceeds "
+                            + ("2 GiB" if limit == 2 << 30 else "1 GiB")
+                            + " budget"
+                        )
                     out.write(block)
                 out.flush()
                 os.fsync(out.fileno())
@@ -200,3 +217,104 @@ class QualV2:
             tangent.cpu().numpy().copy(),
             probabilities[1:3].permute(1, 2, 3, 0).cpu().numpy().copy(),
         )
+
+
+class WindingSurfaceEncoder:
+    """Pinned AtlasWindingModel encoder predicting surface_prob, normal_xyz, phase and embedding."""
+
+    def __init__(self, path=None, device="cpu", offline=False):
+        from ._vendor.vesuvius.neural_tracing.winding_models.atlas_winding.model import (
+            AtlasWindingModel,
+        )
+
+        path = checkpoint(path, offline, prediction="winding-surface")
+        payload = torch.load(
+            path, map_location="cpu", weights_only=False
+        )  # hash-verified public checkpoint only
+        meta = {}
+        if isinstance(payload.get("args"), dict):
+            meta.update(payload["args"])
+        if isinstance(payload.get("cfg"), dict):
+            meta.update(payload["cfg"])
+        raw_sd = {k.replace("_orig_mod.", ""): v for k, v in payload["model"].items()}
+        has_prefix = any(k.startswith("winding.") for k in raw_sd)
+        winding_sd = (
+            {k[len("winding.") :]: v for k, v in raw_sd.items() if k.startswith("winding.")}
+            if has_prefix
+            else raw_sd
+        )
+        embed_dim = int(
+            meta.get(
+                "embed_dim",
+                winding_sd["embed_head.1.weight"].shape[0]
+                if "embed_head.1.weight" in winding_sd
+                else 32,
+            )
+        )
+        half_res_heads = bool(meta.get("half_res_winding_heads", False))
+        raw_tok_dils = meta.get("token_refine_dilations")
+        token_refine_dilations = tuple(int(d) for d in raw_tok_dils) if raw_tok_dils else ()
+        self.model = AtlasWindingModel(
+            embed_dim=embed_dim,
+            trainable_blocks=0,
+            grad_checkpointing=False,
+            pretrained=False,
+            token_refine_dilations=token_refine_dilations,
+            half_res_winding_heads=half_res_heads,
+        )
+        self.model.load_state_dict(winding_sd, strict=True)
+        ema = payload.get("ema")
+        if isinstance(ema, dict):
+            pmap = dict(self.model.named_parameters())
+            with torch.no_grad():
+                for k, v in ema.items():
+                    kc = k.replace("_orig_mod.", "")
+                    if has_prefix:
+                        if not kc.startswith("winding."):
+                            continue
+                        kc = kc[len("winding.") :]
+                    if kc in pmap and pmap[kc].shape == v.shape:
+                        pmap[kc].data.copy_(v)
+        self.device = torch.device(device)
+        self.model.to(self.device).eval()
+
+    @torch.inference_mode()
+    def predict(self, ct):
+        from ._vendor.vesuvius.neural_tracing.winding_models.triton_kernels import (
+            trilinear_upsample_3d,
+        )
+
+        array = np.asarray(ct, dtype=np.float32)
+        if array.ndim != 3 or not np.isfinite(array).all():
+            raise ValueError("finite 3D CT required for winding-surface inference")
+        shape = array.shape
+        pad = [(0, (-n) % 8) for n in shape]
+        padded = np.ascontiguousarray(np.pad(array, pad, mode="edge"))
+        tensor = torch.from_numpy(padded)[None].to(self.device)
+        use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
+        with ctx:
+            out = self.model.forward_with_features(tensor, allow_grad=False)
+        surface_prob = torch.sigmoid(out["band"][0, 0].float())
+        phase = out["phase"][0, 0].float()
+        # AtlasWindingModel outputs normal in (nx, ny, nz) channel order.
+        normal_xyz = torch.nn.functional.normalize(
+            out["normal"][0].float(), dim=0, eps=1e-6
+        ).permute(1, 2, 3, 0)
+        emb = out["embedding"].float()
+        if emb.shape[2:] != padded.shape:
+            emb = torch.nn.functional.normalize(
+                trilinear_upsample_3d(emb, padded.shape), dim=1, eps=1e-6
+            )
+        embedding = emb[0].permute(1, 2, 3, 0)
+        core = tuple(slice(0, n) for n in shape)
+        result = dict(
+            surface_prob=surface_prob[core].cpu().numpy().astype(np.float32, copy=True),
+            normal_xyz=normal_xyz[core].cpu().numpy().astype(np.float32, copy=True),
+            phase=phase[core].cpu().numpy().astype(np.float32, copy=True),
+            embedding=embedding[core].cpu().numpy().astype(np.float32, copy=True),
+        )
+        for name, value in result.items():
+            if not np.isfinite(value).all():
+                raise ValueError(f"winding-surface returned nonfinite {name}")
+        return result
