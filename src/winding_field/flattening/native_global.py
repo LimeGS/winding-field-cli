@@ -1257,6 +1257,7 @@ def flatten_sheet(
             continue
         prepared.append(piece)
     report(True)
+    store.phase = "cut_and_seed"
     if workers > 1 and len(prepared) > 1:
         import multiprocessing
         from concurrent.futures import ProcessPoolExecutor
@@ -1277,6 +1278,7 @@ def flatten_sheet(
             progress["prepared"] += 1
             report()
     report(True)
+    store.phase = "flatten"
 
     def commit(piece, uv, solver):
         cut = piece["cut"]
@@ -1516,6 +1518,7 @@ def flatten_sheet(
     while queue:
         group = queue.pop(0)
         store.check()
+        store.phase = "slim"
         try:
             uvs, solver = solve_batch(
                 [(p["cut"]["vertices"], p["cut"]["faces"], p["seed"]) for p in group],
@@ -1533,6 +1536,8 @@ def flatten_sheet(
             elif not keep_first(group[0]) and not unrolled_again(group[0]):
                 chart_route(group[0], str(error))
             continue
+        finally:
+            store.phase = "flatten"
         for piece, uv in zip(group, uvs):
             try:
                 commit(piece, uv, solver)
