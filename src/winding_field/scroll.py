@@ -1448,7 +1448,8 @@ def decimate_bundle(mesh, factor, output, *, sample=200_000, seed=0):
     """
     import shutil
 
-    from .surface_mesh import MeshReader, import_mesh
+    from .native_mesh import import_mesh
+    from .surface_mesh import MeshReader
 
     with MeshReader(mesh) as reader:
         meta = reader.manifest["metadata"]
@@ -1472,6 +1473,8 @@ def decimate_bundle(mesh, factor, output, *, sample=200_000, seed=0):
         k: meta[k]
         for k in ("frame", "voxel_um", "origin_xyz", "spacing_xyz", "shape_zyx", "sheet_step")
     }
+    if "spiral" in meta:
+        geometry["spiral"] = meta["spiral"]
     import_mesh({"path": str(source), "sha256": file_sha(source)}, output / "mesh", geometry)
     receipt = dict(factor=factor, source_level=levels[0]["level"], **stats)
     atomic_json(output / "DECIMATION.json", receipt)
@@ -1526,7 +1529,8 @@ def micrometre_bundle(mesh, output):
     """
     import shutil
 
-    from .surface_mesh import MeshReader, import_mesh
+    from .native_mesh import import_mesh
+    from .surface_mesh import MeshReader
 
     with MeshReader(mesh) as reader:
         meta = reader.manifest["metadata"]
@@ -1555,6 +1559,11 @@ def micrometre_bundle(mesh, output):
         shape_zyx=meta["shape_zyx"],
         sheet_step=meta["sheet_step"],
     )
+    if "spiral" in meta and isinstance(meta["spiral"], dict):
+        sp = dict(meta["spiral"])
+        if "umbilicus_xyz" in sp:
+            sp["umbilicus_xyz"] = [[float(v) * unit for v in p] for p in sp["umbilicus_xyz"]]
+        geometry["spiral"] = sp
     import_mesh({"path": str(source), "sha256": file_sha(source)}, output / "mesh", geometry)
     atomic_json(output / "MICROMETRES.json", receipt)
     return output / "mesh", receipt
@@ -1709,6 +1718,9 @@ def render_ct(args):
                 chunks=len(keys), fetched_bytes=fetched, seconds=time.time() - t
             )
         try:
+            if "spiral" in reader.metadata and isinstance(reader.metadata["spiral"], dict):
+                sp = reader.metadata["spiral"]
+                receipts["spiral"] = dict(turn=sp.get("turn"), level_s=sp.get("level_s"))
             result = render_mesh(reader, output, volume, config)
         finally:
             volume.close()
@@ -1797,7 +1809,8 @@ function show(i){{
   location.hash = i;
 }}
 levels.forEach((l,i)=>{{const a=document.createElement("a"); a.href="#"+i;
-  a.innerHTML="W "+l.w.toFixed(2)+" <small>"+l.status+" "+(100*l.coverage).toFixed(1)+"%</small>";
+  const label = l.label || ("W " + l.w.toFixed(2));
+  a.innerHTML=label+" <small>"+l.status+" "+(100*l.coverage).toFixed(1)+"%</small>";
   a.onclick=e=>{{e.preventDefault(); show(i);}}; list.appendChild(a);}});
 if (levels.length) show(Math.min(levels.length-1, parseInt(location.hash.slice(1))||0));
 </script>
@@ -1808,33 +1821,48 @@ def site(args):
     """Pyramids for every rendered level/component and one viewer page for the scroll."""
     renders, output = Path(args.renders), Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
+    sheets_levels = _json(renders / "SHEETS.json").get("levels", {})
     levels = []
     for level_dir in sorted(p for p in renders.iterdir() if (p / "LEVEL.json").is_file()):
         record = _json(level_dir / "LEVEL.json")
-        extra = level_dir / "SCROLL-RENDER.json"
-        w = (
-            _json(extra)["decimation"]["source_level"]
-            if extra.is_file() and "decimation" in _json(extra)
-            else record["components"][0]["grid"]["level"]
+        if not record.get("components"):
+            continue
+        extra_doc = _json(level_dir / "SCROLL-RENDER.json")
+        sheet_entry = sheets_levels.get(level_dir.name, {})
+        piece_info = sheet_entry.get("piece", {})
+        spiral_info = extra_doc.get("spiral") or (
+            dict(turn=piece_info.get("turn"), level_s=piece_info.get("level_s"))
+            if "level_s" in piece_info
+            else None
         )
+        label = None
+        if spiral_info and spiral_info.get("level_s") is not None:
+            w = float(spiral_info["level_s"])
+            turn_num = spiral_info.get("turn")
+            label = f"Turn {turn_num} (s {w:.2f})" if turn_num is not None else f"s {w:.2f}"
+        elif "decimation" in extra_doc and "source_level" in extra_doc["decimation"]:
+            w = extra_doc["decimation"]["source_level"]
+        else:
+            w = record["components"][0]["grid"]["level"]
         for component in record["components"]:
             folder = level_dir / component["path"]
             if not (folder / "png").is_dir():
                 continue
             name = f"{level_dir.name}-{component['path']}"
             pyramid = build_pyramid(folder, output / "dzi", name)
-            levels.append(
-                dict(
-                    w=float(w),
-                    status=record["status"],
-                    coverage=float(record.get("coverage_fraction", 0.0)),
-                    dzi="dzi/" + pyramid["dzi"],
-                    width=pyramid["width"],
-                    height=pyramid["height"],
-                    tile=pyramid["tile"],
-                    source=str(level_dir),
-                )
+            entry = dict(
+                w=float(w),
+                status=record["status"],
+                coverage=float(record.get("coverage_fraction", 0.0)),
+                dzi="dzi/" + pyramid["dzi"],
+                width=pyramid["width"],
+                height=pyramid["height"],
+                tile=pyramid["tile"],
+                source=str(level_dir),
             )
+            if label is not None:
+                entry["label"] = label
+            levels.append(entry)
     levels.sort(key=lambda item: item["w"])
     atomic_json(output / "levels.json", levels)
     (output / "index.html").write_text(
