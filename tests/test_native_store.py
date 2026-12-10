@@ -54,3 +54,54 @@ def test_scratch_admission_preserves_committed_units(tmp_path, monkeypatch):
             store.save_arrays("charts/large.npz", a=np.arange(200_000, dtype=float))
         assert (store.root / "charts/first.npz").read_bytes() == before
         assert not (store.root / "charts/large.npz").exists()
+
+
+def test_staged_arrays_survive_restart_and_commit_as_one_batch(tmp_path):
+    from winding_field.native_store import Journal
+
+    root = tmp_path / "work"
+    names = ["charts/first.npz", "uv/first.npz"]
+    with Journal(root, {}) as store:
+        for i, name in enumerate(names):
+            store.stage_arrays(name, a=np.arange(i + 2))
+            with pytest.raises(ValueError, match="uncommitted"):
+                store.load_arrays(name)
+        staged = sum(store.path(name).stat().st_size for name in names)
+        assert sum(store.orphans.values()) == staged
+        assert store.payload_bytes == 0
+    with Journal(root, {}) as store:
+        assert sum(store.orphans.values()) == staged
+        # Inject a database error on the second file: the first must roll back too.
+        store.db.execute(
+            "CREATE TEMP TRIGGER refuse_second BEFORE INSERT ON files "
+            "WHEN NEW.name='uv/first.npz' BEGIN SELECT RAISE(ABORT,'test failure'); END"
+        )
+        import sqlite3
+
+        with pytest.raises(sqlite3.IntegrityError, match="test failure"):
+            store.register_many(names)
+        assert store.db.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+        assert store.payload_bytes == 0
+        assert sum(store.orphans.values()) == staged
+        store.db.execute("DROP TRIGGER refuse_second")
+        store.register_many(names + names)
+        assert store.payload_bytes == staged
+        assert not store.orphans
+        for i, name in enumerate(names):
+            np.testing.assert_array_equal(store.load_arrays(name)["a"], np.arange(i + 2))
+        with pytest.raises(ValueError, match="immutable"):
+            store.stage_arrays(names[0], a=np.array([-1]))
+    with Journal(root, {}) as store:
+        assert store.payload_bytes == staged
+        assert not store.orphans
+
+
+def test_staged_payload_counts_against_next_admission(tmp_path, monkeypatch):
+    import winding_field.native_store as module
+
+    with module.Journal(tmp_path / "work", {}) as store:
+        store.stage_arrays("charts/staged.npz", a=np.array([1]))
+        monkeypatch.setattr(module, "SCRATCH_LIMIT", store.scratch_bytes() - 1)
+        with pytest.raises(module.Paused, match="SCRATCH_LIMIT"):
+            store.stage_arrays("charts/next.npz", a=np.array([2]))
+        assert not store.path("charts/next.npz").exists()

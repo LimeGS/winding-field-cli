@@ -1,0 +1,1845 @@
+{
+  "date": "2026-12-10",
+  "hardware": {
+    "python": "3.12.3 (main, Nov 25 2026, 18:13:16) [GCC 13.3.0]",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu_affinity_count": 12,
+    "packages": {
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "cupy-cuda12x": "13.6.0",
+      "nvidia-cudss-cu12": "1.0.0.35",
+      "torch": "2.7.1+cpu",
+      "libigl": "2.6.3",
+      "winding-field": "2.1.0"
+    },
+    "gpu": "NVIDIA L4, 23034 MiB, 580.82.07",
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "source_sha256": {
+      "src/winding_field/flattening/slim_cuda.py": "27779a57c8d608cf67f545c62a6182c45e6d769527e3ff5aa09aca544192b94e",
+      "src/winding_field/flattening/slim_cuda.cu": "5049cd17b41c22314fe96cffd3604ba06e7696ff73ae5e2a047a7c59b9ecdd86",
+      "src/winding_field/flattening/_cudss.py": "9ce4efa2c2e5c3852ef3cdf87476bc3afe9df11eb8784ab4b51901c0bd20c520",
+      "src/winding_field/native_store.py": "382028aa573d52f1da4a545b1ce461d44eb135bd671fcdae306919701432a04f",
+      "src/winding_field/flattening/native_global.py": "fc51ed24df8e5ebe32af5ef7e0ceb119eae198c31a488945e58c796568ce3fa7",
+      "src/winding_field/native_render.py": "859ea5720d41e2418ec0e228d522cc613042832e5d4df31e502d8a2bf8d56ef5"
+    },
+    "post_measurement_change": "native_render._charts reuses the loaded chart UV when uv_path aliases the chart; not called by the timed flatten_sheet phase. CPU and CUDA render/resume tests passed after this change."
+  },
+  "final": {
+    "native_solve": {
+      "1447": {
+        "vertices": 9409,
+        "faces": 18432,
+        "rows": [
+          {
+            "rep": 0,
+            "backend": "historical",
+            "seconds": 7.5202664160001405,
+            "receipt": {
+              "steps": 17,
+              "converged": true,
+              "energy_first": 8.2154442041,
+              "energy_last": 8.0465659505,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 8.046565950543549,
+              "inverted": 0,
+              "min_det": 0.44966734393890184,
+              "max_stretch": 2.1358100125569623,
+              "min_stretch": 0.5796128382846716
+            }
+          },
+          {
+            "rep": 0,
+            "backend": "cuda",
+            "seconds": 0.18433676499989815,
+            "receipt": {
+              "steps": 17,
+              "converged": true,
+              "energy_first": 8.215444204078857,
+              "energy_last": 8.046565950543549,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.1127683539998543,
+              "iteration_seconds": 0.06345310300002893
+            },
+            "quality": {
+              "energy": 8.046565950543549,
+              "inverted": 0,
+              "min_det": 0.44966734393914326,
+              "max_stretch": 2.1358100125572244,
+              "min_stretch": 0.5796128382847153
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "cuda",
+            "seconds": 0.1836126109997167,
+            "receipt": {
+              "steps": 17,
+              "converged": true,
+              "energy_first": 8.215444204078857,
+              "energy_last": 8.046565950543549,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.11259151700005532,
+              "iteration_seconds": 0.06305514500036224
+            },
+            "quality": {
+              "energy": 8.046565950543549,
+              "inverted": 0,
+              "min_det": 0.44966734393914326,
+              "max_stretch": 2.1358100125572244,
+              "min_stretch": 0.5796128382847153
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "historical",
+            "seconds": 7.413583691999975,
+            "receipt": {
+              "steps": 17,
+              "converged": true,
+              "energy_first": 8.2154442041,
+              "energy_last": 8.0465659505,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 8.046565950543549,
+              "inverted": 0,
+              "min_det": 0.44966734393890184,
+              "max_stretch": 2.1358100125569623,
+              "min_stretch": 0.5796128382846716
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "historical",
+            "seconds": 7.459769982000125,
+            "receipt": {
+              "steps": 17,
+              "converged": true,
+              "energy_first": 8.2154442041,
+              "energy_last": 8.0465659505,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 8.046565950543549,
+              "inverted": 0,
+              "min_det": 0.44966734393890184,
+              "max_stretch": 2.1358100125569623,
+              "min_stretch": 0.5796128382846716
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "cuda",
+            "seconds": 0.17676555799971538,
+            "receipt": {
+              "steps": 17,
+              "converged": true,
+              "energy_first": 8.215444204078857,
+              "energy_last": 8.046565950543549,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.1052763809998396,
+              "iteration_seconds": 0.06343183899980431
+            },
+            "quality": {
+              "energy": 8.046565950543549,
+              "inverted": 0,
+              "min_det": 0.44966734393914326,
+              "max_stretch": 2.1358100125572244,
+              "min_stretch": 0.5796128382847153
+            }
+          }
+        ],
+        "median_s": {
+          "historical": 7.459769982000125,
+          "cuda": 0.1836126109997167
+        },
+        "speedup": 40.62776484351412,
+        "max_abs_uv": 5.19321474712342e-09,
+        "rms_uv": 1.9335112177435426e-09,
+        "gpu_repeatable": true,
+        "relative_final_energy": 0.0
+      },
+      "0306B": {
+        "vertices": 9409,
+        "faces": 18432,
+        "rows": [
+          {
+            "rep": 0,
+            "backend": "historical",
+            "seconds": 17.67603197299968,
+            "receipt": {
+              "steps": 162,
+              "converged": true,
+              "energy_first": 20.9541880472,
+              "energy_last": 9.528098119,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 9.528098118989064,
+              "inverted": 0,
+              "min_det": 0.27013495681620275,
+              "max_stretch": 37.42642781032342,
+              "min_stretch": 0.15891276836546206
+            }
+          },
+          {
+            "rep": 0,
+            "backend": "cuda",
+            "seconds": 0.745435284999985,
+            "receipt": {
+              "steps": 162,
+              "converged": true,
+              "energy_first": 20.954188047177023,
+              "energy_last": 9.528098119141852,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10666195599969797,
+              "iteration_seconds": 0.6307338459996572
+            },
+            "quality": {
+              "energy": 9.528098119141854,
+              "inverted": 0,
+              "min_det": 0.27013495685230554,
+              "max_stretch": 37.426427815513954,
+              "min_stretch": 0.1589127682793014
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "cuda",
+            "seconds": 0.7448977799999739,
+            "receipt": {
+              "steps": 162,
+              "converged": true,
+              "energy_first": 20.954188047177023,
+              "energy_last": 9.528098119141852,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10814121200019144,
+              "iteration_seconds": 0.6286866529999315
+            },
+            "quality": {
+              "energy": 9.528098119141854,
+              "inverted": 0,
+              "min_det": 0.27013495685230554,
+              "max_stretch": 37.426427815513954,
+              "min_stretch": 0.1589127682793014
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "historical",
+            "seconds": 17.761612370999956,
+            "receipt": {
+              "steps": 162,
+              "converged": true,
+              "energy_first": 20.9541880472,
+              "energy_last": 9.528098119,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 9.528098118989064,
+              "inverted": 0,
+              "min_det": 0.27013495681620275,
+              "max_stretch": 37.42642781032342,
+              "min_stretch": 0.15891276836546206
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "historical",
+            "seconds": 17.826172726000095,
+            "receipt": {
+              "steps": 162,
+              "converged": true,
+              "energy_first": 20.9541880472,
+              "energy_last": 9.528098119,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 9.528098118989064,
+              "inverted": 0,
+              "min_det": 0.27013495681620275,
+              "max_stretch": 37.42642781032342,
+              "min_stretch": 0.15891276836546206
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "cuda",
+            "seconds": 0.7401905010001428,
+            "receipt": {
+              "steps": 162,
+              "converged": true,
+              "energy_first": 20.954188047177023,
+              "energy_last": 9.528098119141852,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10472558499986917,
+              "iteration_seconds": 0.6274798480003483
+            },
+            "quality": {
+              "energy": 9.528098119141854,
+              "inverted": 0,
+              "min_det": 0.27013495685230554,
+              "max_stretch": 37.426427815513954,
+              "min_stretch": 0.1589127682793014
+            }
+          }
+        ],
+        "median_s": {
+          "historical": 17.761612370999956,
+          "cuda": 0.7448977799999739
+        },
+        "speedup": 23.84436206938431,
+        "max_abs_uv": 2.311028765689116e-06,
+        "rms_uv": 3.378118850874039e-07,
+        "gpu_repeatable": true,
+        "relative_final_energy": 1.603570606817961e-11
+      },
+      "1447-native": {
+        "vertices": 9409,
+        "faces": 18432,
+        "rows": [
+          {
+            "rep": 0,
+            "backend": "historical",
+            "seconds": 9.568719383999905,
+            "receipt": {
+              "steps": 31,
+              "converged": true,
+              "energy_first": 12.904840237,
+              "energy_last": 8.0465676765,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 8.046567676484003,
+              "inverted": 0,
+              "min_det": 0.46261073548343135,
+              "max_stretch": 2.1291338203452135,
+              "min_stretch": 0.5688402174925986
+            }
+          },
+          {
+            "rep": 0,
+            "backend": "cuda",
+            "seconds": 0.22961243100007778,
+            "receipt": {
+              "steps": 31,
+              "converged": true,
+              "energy_first": 12.904840236994547,
+              "energy_last": 8.046567676484003,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10680839599990577,
+              "iteration_seconds": 0.11488757699999042
+            },
+            "quality": {
+              "energy": 8.046567676484003,
+              "inverted": 0,
+              "min_det": 0.4626107354836811,
+              "max_stretch": 2.1291338203453467,
+              "min_stretch": 0.5688402174928064
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "cuda",
+            "seconds": 0.23092482599986397,
+            "receipt": {
+              "steps": 31,
+              "converged": true,
+              "energy_first": 12.904840236994547,
+              "energy_last": 8.046567676484003,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10810987600007138,
+              "iteration_seconds": 0.11465843699988909
+            },
+            "quality": {
+              "energy": 8.046567676484003,
+              "inverted": 0,
+              "min_det": 0.4626107354836811,
+              "max_stretch": 2.1291338203453467,
+              "min_stretch": 0.5688402174928064
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "historical",
+            "seconds": 9.670132802999888,
+            "receipt": {
+              "steps": 31,
+              "converged": true,
+              "energy_first": 12.904840237,
+              "energy_last": 8.0465676765,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 8.046567676484003,
+              "inverted": 0,
+              "min_det": 0.46261073548343135,
+              "max_stretch": 2.1291338203452135,
+              "min_stretch": 0.5688402174925986
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "historical",
+            "seconds": 9.666312426999866,
+            "receipt": {
+              "steps": 31,
+              "converged": true,
+              "energy_first": 12.904840237,
+              "energy_last": 8.0465676765,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 8.046567676484003,
+              "inverted": 0,
+              "min_det": 0.46261073548343135,
+              "max_stretch": 2.1291338203452135,
+              "min_stretch": 0.5688402174925986
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "cuda",
+            "seconds": 0.23060320900003717,
+            "receipt": {
+              "steps": 31,
+              "converged": true,
+              "energy_first": 12.904840236994547,
+              "energy_last": 8.046567676484003,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10755121300007886,
+              "iteration_seconds": 0.11509337200004666
+            },
+            "quality": {
+              "energy": 8.046567676484003,
+              "inverted": 0,
+              "min_det": 0.4626107354836811,
+              "max_stretch": 2.1291338203453467,
+              "min_stretch": 0.5688402174928064
+            }
+          }
+        ],
+        "median_s": {
+          "historical": 9.666312426999866,
+          "cuda": 0.23060320900003717
+        },
+        "speedup": 41.917510467073804,
+        "max_abs_uv": 7.636117516085505e-09,
+        "rms_uv": 3.0229364640507505e-09,
+        "gpu_repeatable": true,
+        "relative_final_energy": 0.0
+      },
+      "0306B-native": {
+        "vertices": 9409,
+        "faces": 18432,
+        "rows": [
+          {
+            "rep": 0,
+            "backend": "historical",
+            "seconds": 20.392562866999924,
+            "receipt": {
+              "steps": 200,
+              "converged": false,
+              "energy_first": 21.0391338336,
+              "energy_last": 9.5186139514,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 9.51861395137406,
+              "inverted": 0,
+              "min_det": 0.24686337721569968,
+              "max_stretch": 18.10301365711422,
+              "min_stretch": 0.13916641919000647
+            }
+          },
+          {
+            "rep": 0,
+            "backend": "cuda",
+            "seconds": 0.8848739620002561,
+            "receipt": {
+              "steps": 200,
+              "converged": false,
+              "energy_first": 21.039133833647075,
+              "energy_last": 9.518613952109574,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10413341899993611,
+              "iteration_seconds": 0.7727154780000092
+            },
+            "quality": {
+              "energy": 9.518613952109574,
+              "inverted": 0,
+              "min_det": 0.24686336996474656,
+              "max_stretch": 18.10301363328428,
+              "min_stretch": 0.13916643208018317
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "cuda",
+            "seconds": 0.8860820300001251,
+            "receipt": {
+              "steps": 200,
+              "converged": false,
+              "energy_first": 21.039133833647075,
+              "energy_last": 9.518613952109574,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10485284100013814,
+              "iteration_seconds": 0.7731249309999839
+            },
+            "quality": {
+              "energy": 9.518613952109574,
+              "inverted": 0,
+              "min_det": 0.24686336996474656,
+              "max_stretch": 18.10301363328428,
+              "min_stretch": 0.13916643208018317
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "historical",
+            "seconds": 20.33151190100034,
+            "receipt": {
+              "steps": 200,
+              "converged": false,
+              "energy_first": 21.0391338336,
+              "energy_last": 9.5186139514,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 9.51861395137406,
+              "inverted": 0,
+              "min_det": 0.24686337721569968,
+              "max_stretch": 18.10301365711422,
+              "min_stretch": 0.13916641919000647
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "historical",
+            "seconds": 20.56958617600003,
+            "receipt": {
+              "steps": 200,
+              "converged": false,
+              "energy_first": 21.0391338336,
+              "energy_last": 9.5186139514,
+              "charts": 1,
+              "faces": 18432
+            },
+            "quality": {
+              "energy": 9.51861395137406,
+              "inverted": 0,
+              "min_det": 0.24686337721569968,
+              "max_stretch": 18.10301365711422,
+              "min_stretch": 0.13916641919000647
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "cuda",
+            "seconds": 0.8904827059996023,
+            "receipt": {
+              "steps": 200,
+              "converged": false,
+              "energy_first": 21.039133833647075,
+              "energy_last": 9.518613952109574,
+              "charts": 1,
+              "faces": 18432,
+              "backend": "cuda-resident",
+              "precision": "float64",
+              "setup_seconds": 0.10471344200004751,
+              "iteration_seconds": 0.7774462150000545
+            },
+            "quality": {
+              "energy": 9.518613952109574,
+              "inverted": 0,
+              "min_det": 0.24686336996474656,
+              "max_stretch": 18.10301363328428,
+              "min_stretch": 0.13916643208018317
+            }
+          }
+        ],
+        "median_s": {
+          "historical": 20.392562866999924,
+          "cuda": 0.8860820300001251
+        },
+        "speedup": 23.01430587300935,
+        "max_abs_uv": 1.5182427887339145e-05,
+        "rms_uv": 1.2394133263041676e-06,
+        "gpu_repeatable": true,
+        "relative_final_energy": 7.727101735106513e-11
+      }
+    },
+    "whole_sheet": {
+      "1447": {
+        "rows": [
+          {
+            "rep": 0,
+            "backend": "historical",
+            "seconds": 12.17931327899987,
+            "phase_seconds": 10.339612851999846,
+            "mapped_charts": 48,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "LSCM",
+                  "iterations": 31,
+                  "converged": true,
+                  "edge_stretch": {
+                    "min": 0.6207868401069471,
+                    "p01": 0.8622857763730601,
+                    "p50": 1.0013078006971428,
+                    "p99": 1.1482726604974967,
+                    "max": 2.1290965902744805
+                  },
+                  "area_ratio": {
+                    "min": 0.462610735483428,
+                    "p01": 0.8005641073678988,
+                    "p50": 1.0063188132424008,
+                    "p99": 1.2229909554693112,
+                    "max": 1.9623123135389504
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 10.339612851999846
+            }
+          },
+          {
+            "rep": 0,
+            "backend": "cuda",
+            "seconds": 1.117784446999849,
+            "phase_seconds": 0.9937578060003034,
+            "mapped_charts": 48,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "LSCM",
+                  "iterations": 31,
+                  "converged": true,
+                  "edge_stretch": {
+                    "min": 0.6207868401071306,
+                    "p01": 0.8622857763731528,
+                    "p50": 1.0013078006972636,
+                    "p99": 1.1482726604977342,
+                    "max": 2.1290965902746084
+                  },
+                  "area_ratio": {
+                    "min": 0.46261073548368453,
+                    "p01": 0.80056410736819,
+                    "p50": 1.0063188132427037,
+                    "p99": 1.2229909554697533,
+                    "max": 1.9623123135391112
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 0.9937578060003034
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "cuda",
+            "seconds": 1.1242083429997365,
+            "phase_seconds": 0.9986683689999154,
+            "mapped_charts": 48,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "LSCM",
+                  "iterations": 31,
+                  "converged": true,
+                  "edge_stretch": {
+                    "min": 0.6207868401071306,
+                    "p01": 0.8622857763731528,
+                    "p50": 1.0013078006972636,
+                    "p99": 1.1482726604977342,
+                    "max": 2.1290965902746084
+                  },
+                  "area_ratio": {
+                    "min": 0.46261073548368453,
+                    "p01": 0.80056410736819,
+                    "p50": 1.0063188132427037,
+                    "p99": 1.2229909554697533,
+                    "max": 1.9623123135391112
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 0.9986683689999154
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "historical",
+            "seconds": 12.187549328000387,
+            "phase_seconds": 10.40512931900048,
+            "mapped_charts": 48,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "LSCM",
+                  "iterations": 31,
+                  "converged": true,
+                  "edge_stretch": {
+                    "min": 0.6207868401069471,
+                    "p01": 0.8622857763730601,
+                    "p50": 1.0013078006971428,
+                    "p99": 1.1482726604974967,
+                    "max": 2.1290965902744805
+                  },
+                  "area_ratio": {
+                    "min": 0.462610735483428,
+                    "p01": 0.8005641073678988,
+                    "p50": 1.0063188132424008,
+                    "p99": 1.2229909554693112,
+                    "max": 1.9623123135389504
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 10.40512931900048
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "historical",
+            "seconds": 12.185498263000227,
+            "phase_seconds": 10.401532591999967,
+            "mapped_charts": 48,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "LSCM",
+                  "iterations": 31,
+                  "converged": true,
+                  "edge_stretch": {
+                    "min": 0.6207868401069471,
+                    "p01": 0.8622857763730601,
+                    "p50": 1.0013078006971428,
+                    "p99": 1.1482726604974967,
+                    "max": 2.1290965902744805
+                  },
+                  "area_ratio": {
+                    "min": 0.462610735483428,
+                    "p01": 0.8005641073678988,
+                    "p50": 1.0063188132424008,
+                    "p99": 1.2229909554693112,
+                    "max": 1.9623123135389504
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 10.401532591999967
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "cuda",
+            "seconds": 1.1333874649999416,
+            "phase_seconds": 1.0136588079994908,
+            "mapped_charts": 48,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "LSCM",
+                  "iterations": 31,
+                  "converged": true,
+                  "edge_stretch": {
+                    "min": 0.6207868401071306,
+                    "p01": 0.8622857763731528,
+                    "p50": 1.0013078006972636,
+                    "p99": 1.1482726604977342,
+                    "max": 2.1290965902746084
+                  },
+                  "area_ratio": {
+                    "min": 0.46261073548368453,
+                    "p01": 0.80056410736819,
+                    "p50": 1.0063188132427037,
+                    "p99": 1.2229909554697533,
+                    "max": 1.9623123135391112
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 1.0136588079994908
+            }
+          }
+        ],
+        "median_s": {
+          "historical": 12.185498263000227,
+          "cuda": 1.1242083429997365
+        },
+        "speedup": 10.839181490581664
+      },
+      "0306B": {
+        "rows": [
+          {
+            "rep": 0,
+            "backend": "historical",
+            "seconds": 23.38935676499932,
+            "phase_seconds": 21.54743600100028,
+            "mapped_charts": 44,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "mean-value",
+                  "iterations": 200,
+                  "converged": false,
+                  "edge_stretch": {
+                    "min": 0.21449882412730972,
+                    "p01": 0.8030865978746509,
+                    "p50": 1.0012314256461505,
+                    "p99": 1.197885003246885,
+                    "max": 4.837177882910615
+                  },
+                  "area_ratio": {
+                    "min": 0.24686337721570156,
+                    "p01": 0.7947809645908627,
+                    "p50": 1.0045762921181935,
+                    "p99": 1.34411413956646,
+                    "max": 15.392575303594588
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 21.54743600100028
+            }
+          },
+          {
+            "rep": 0,
+            "backend": "cuda",
+            "seconds": 2.323338022999451,
+            "phase_seconds": 2.1958305469997867,
+            "mapped_charts": 44,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "mean-value",
+                  "iterations": 200,
+                  "converged": false,
+                  "edge_stretch": {
+                    "min": 0.2144988239233636,
+                    "p01": 0.8030865977259912,
+                    "p50": 1.0012314256625077,
+                    "p99": 1.1978850024673826,
+                    "max": 4.837177910921926
+                  },
+                  "area_ratio": {
+                    "min": 0.24686336996475775,
+                    "p01": 0.7947809645799213,
+                    "p50": 1.0045762920346644,
+                    "p99": 1.344114139438021,
+                    "max": 15.392575352073997
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 2.1958305469997867
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "cuda",
+            "seconds": 2.3336300460005077,
+            "phase_seconds": 2.209488626000166,
+            "mapped_charts": 44,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "mean-value",
+                  "iterations": 200,
+                  "converged": false,
+                  "edge_stretch": {
+                    "min": 0.2144988239233636,
+                    "p01": 0.8030865977259912,
+                    "p50": 1.0012314256625077,
+                    "p99": 1.1978850024673826,
+                    "max": 4.837177910921926
+                  },
+                  "area_ratio": {
+                    "min": 0.24686336996475775,
+                    "p01": 0.7947809645799213,
+                    "p50": 1.0045762920346644,
+                    "p99": 1.344114139438021,
+                    "max": 15.392575352073997
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 2.209488626000166
+            }
+          },
+          {
+            "rep": 1,
+            "backend": "historical",
+            "seconds": 23.493937238999933,
+            "phase_seconds": 21.708731056000033,
+            "mapped_charts": 44,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "mean-value",
+                  "iterations": 200,
+                  "converged": false,
+                  "edge_stretch": {
+                    "min": 0.21449882412730972,
+                    "p01": 0.8030865978746509,
+                    "p50": 1.0012314256461505,
+                    "p99": 1.197885003246885,
+                    "max": 4.837177882910615
+                  },
+                  "area_ratio": {
+                    "min": 0.24686337721570156,
+                    "p01": 0.7947809645908627,
+                    "p50": 1.0045762921181935,
+                    "p99": 1.34411413956646,
+                    "max": 15.392575303594588
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 21.708731056000033
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "historical",
+            "seconds": 23.340770646999772,
+            "phase_seconds": 21.549959995999416,
+            "mapped_charts": 44,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "mean-value",
+                  "iterations": 200,
+                  "converged": false,
+                  "edge_stretch": {
+                    "min": 0.21449882412730972,
+                    "p01": 0.8030865978746509,
+                    "p50": 1.0012314256461505,
+                    "p99": 1.197885003246885,
+                    "max": 4.837177882910615
+                  },
+                  "area_ratio": {
+                    "min": 0.24686337721570156,
+                    "p01": 0.7947809645908627,
+                    "p50": 1.0045762921181935,
+                    "p99": 1.34411413956646,
+                    "max": 15.392575303594588
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 21.549959995999416
+            }
+          },
+          {
+            "rep": 2,
+            "backend": "cuda",
+            "seconds": 2.3625927079992834,
+            "phase_seconds": 2.2332580580005015,
+            "mapped_charts": 44,
+            "mapped_faces": 18432,
+            "report": {
+              "schema": "native-sheet-flatten-v1",
+              "repair": {
+                "vertex_copies": 0,
+                "irregular_edges": 0
+              },
+              "pieces": [
+                {
+                  "component": 1,
+                  "faces": 18432,
+                  "aside_faces": 0,
+                  "handles": null,
+                  "seam_vertex_copies": 0,
+                  "holes": 0,
+                  "euler_characteristic": 1,
+                  "boundary_edges": 384,
+                  "initialization": "mean-value",
+                  "iterations": 200,
+                  "converged": false,
+                  "edge_stretch": {
+                    "min": 0.2144988239233636,
+                    "p01": 0.8030865977259912,
+                    "p50": 1.0012314256625077,
+                    "p99": 1.1978850024673826,
+                    "max": 4.837177910921926
+                  },
+                  "area_ratio": {
+                    "min": 0.24686336996475775,
+                    "p01": 0.7947809645799213,
+                    "p50": 1.0045762920346644,
+                    "p99": 1.344114139438021,
+                    "max": 15.392575352073997
+                  }
+                }
+              ],
+              "fallback": [],
+              "seconds": 2.2332580580005015
+            }
+          }
+        ],
+        "median_s": {
+          "historical": 23.38935676499932,
+          "cuda": 2.3336300460005077
+        },
+        "speedup": 10.022735525318238
+      }
+    },
+    "cold_gpu_solve_s": 0.8932300149999719,
+    "identity": {
+      "backend": "cuda-resident",
+      "recipe": "cuda-resident-fp64-v1",
+      "source_sha256": "2c7db7bdc7e34f74105878f83acbbbe0b9d9bc07d83ebadf96bc4308f8895ddc",
+      "cupy": "13.6.0",
+      "cudss": "1.0.0.35",
+      "cuda_libraries": {
+        "nvidia-cublas-cu12": "12.9.2.10",
+        "nvidia-cuda-nvrtc-cu12": "12.9.86",
+        "nvidia-cuda-runtime-cu12": "12.9.79",
+        "nvidia-cuda-nvcc-cu12": "12.9.86"
+      },
+      "cuda_runtime": 12090,
+      "cuda_driver": 13000,
+      "gpu": "NVIDIA L4",
+      "compute_capability": [
+        8,
+        9
+      ],
+      "precision": "float64",
+      "deterministic": true
+    }
+  },
+  "original_reference_whole_sheet": {
+    "1447": {
+      "rows": [
+        {
+          "rep": 0,
+          "backend": "historical",
+          "seconds": 13.01174426600005,
+          "phase_seconds": 11.16321376499991,
+          "mapped_charts": 48,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "LSCM",
+                "iterations": 31,
+                "converged": true,
+                "edge_stretch": {
+                  "min": 0.6207868401069471,
+                  "p01": 0.8622857763730601,
+                  "p50": 1.0013078006971428,
+                  "p99": 1.1482726604974967,
+                  "max": 2.1290965902744805
+                },
+                "area_ratio": {
+                  "min": 0.462610735483428,
+                  "p01": 0.8005641073678988,
+                  "p50": 1.0063188132424008,
+                  "p99": 1.2229909554693112,
+                  "max": 1.9623123135389504
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 11.16321376499991
+          }
+        },
+        {
+          "rep": 0,
+          "backend": "cuda",
+          "seconds": 1.8438420520001273,
+          "phase_seconds": 1.7173049919999812,
+          "mapped_charts": 48,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "LSCM",
+                "iterations": 31,
+                "converged": true,
+                "edge_stretch": {
+                  "min": 0.6207868401071306,
+                  "p01": 0.8622857763731528,
+                  "p50": 1.0013078006972636,
+                  "p99": 1.1482726604977342,
+                  "max": 2.1290965902746084
+                },
+                "area_ratio": {
+                  "min": 0.46261073548368453,
+                  "p01": 0.80056410736819,
+                  "p50": 1.0063188132427037,
+                  "p99": 1.2229909554697533,
+                  "max": 1.9623123135391112
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 1.7173049919999812
+          }
+        },
+        {
+          "rep": 1,
+          "backend": "cuda",
+          "seconds": 1.8903141050000158,
+          "phase_seconds": 1.761436023999977,
+          "mapped_charts": 48,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "LSCM",
+                "iterations": 31,
+                "converged": true,
+                "edge_stretch": {
+                  "min": 0.6207868401071306,
+                  "p01": 0.8622857763731528,
+                  "p50": 1.0013078006972636,
+                  "p99": 1.1482726604977342,
+                  "max": 2.1290965902746084
+                },
+                "area_ratio": {
+                  "min": 0.46261073548368453,
+                  "p01": 0.80056410736819,
+                  "p50": 1.0063188132427037,
+                  "p99": 1.2229909554697533,
+                  "max": 1.9623123135391112
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 1.761436023999977
+          }
+        },
+        {
+          "rep": 1,
+          "backend": "historical",
+          "seconds": 12.93465471599984,
+          "phase_seconds": 11.146662602999868,
+          "mapped_charts": 48,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "LSCM",
+                "iterations": 31,
+                "converged": true,
+                "edge_stretch": {
+                  "min": 0.6207868401069471,
+                  "p01": 0.8622857763730601,
+                  "p50": 1.0013078006971428,
+                  "p99": 1.1482726604974967,
+                  "max": 2.1290965902744805
+                },
+                "area_ratio": {
+                  "min": 0.462610735483428,
+                  "p01": 0.8005641073678988,
+                  "p50": 1.0063188132424008,
+                  "p99": 1.2229909554693112,
+                  "max": 1.9623123135389504
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 11.146662602999868
+          }
+        },
+        {
+          "rep": 2,
+          "backend": "historical",
+          "seconds": 12.917466912000009,
+          "phase_seconds": 11.121616728999925,
+          "mapped_charts": 48,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "LSCM",
+                "iterations": 31,
+                "converged": true,
+                "edge_stretch": {
+                  "min": 0.6207868401069471,
+                  "p01": 0.8622857763730601,
+                  "p50": 1.0013078006971428,
+                  "p99": 1.1482726604974967,
+                  "max": 2.1290965902744805
+                },
+                "area_ratio": {
+                  "min": 0.462610735483428,
+                  "p01": 0.8005641073678988,
+                  "p50": 1.0063188132424008,
+                  "p99": 1.2229909554693112,
+                  "max": 1.9623123135389504
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 11.121616728999925
+          }
+        },
+        {
+          "rep": 2,
+          "backend": "cuda",
+          "seconds": 1.8265982320001513,
+          "phase_seconds": 1.7026816029999736,
+          "mapped_charts": 48,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "LSCM",
+                "iterations": 31,
+                "converged": true,
+                "edge_stretch": {
+                  "min": 0.6207868401071306,
+                  "p01": 0.8622857763731528,
+                  "p50": 1.0013078006972636,
+                  "p99": 1.1482726604977342,
+                  "max": 2.1290965902746084
+                },
+                "area_ratio": {
+                  "min": 0.46261073548368453,
+                  "p01": 0.80056410736819,
+                  "p50": 1.0063188132427037,
+                  "p99": 1.2229909554697533,
+                  "max": 1.9623123135391112
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 1.7026816029999736
+          }
+        }
+      ],
+      "median_s": {
+        "historical": 12.93465471599984,
+        "cuda": 1.8438420520001273
+      },
+      "speedup": 7.01505571042207
+    },
+    "0306B": {
+      "rows": [
+        {
+          "rep": 0,
+          "backend": "historical",
+          "seconds": 24.304122213000028,
+          "phase_seconds": 22.511822209,
+          "mapped_charts": 44,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "mean-value",
+                "iterations": 200,
+                "converged": false,
+                "edge_stretch": {
+                  "min": 0.21449882412730972,
+                  "p01": 0.8030865978746509,
+                  "p50": 1.0012314256461505,
+                  "p99": 1.197885003246885,
+                  "max": 4.837177882910615
+                },
+                "area_ratio": {
+                  "min": 0.24686337721570156,
+                  "p01": 0.7947809645908627,
+                  "p50": 1.0045762921181935,
+                  "p99": 1.34411413956646,
+                  "max": 15.392575303594588
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 22.511822209
+          }
+        },
+        {
+          "rep": 0,
+          "backend": "cuda",
+          "seconds": 3.060189120999894,
+          "phase_seconds": 2.932338089000041,
+          "mapped_charts": 44,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "mean-value",
+                "iterations": 200,
+                "converged": false,
+                "edge_stretch": {
+                  "min": 0.2144988239233636,
+                  "p01": 0.8030865977259912,
+                  "p50": 1.0012314256625077,
+                  "p99": 1.1978850024673826,
+                  "max": 4.837177910921926
+                },
+                "area_ratio": {
+                  "min": 0.24686336996475775,
+                  "p01": 0.7947809645799213,
+                  "p50": 1.0045762920346644,
+                  "p99": 1.344114139438021,
+                  "max": 15.392575352073997
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 2.932338089000041
+          }
+        },
+        {
+          "rep": 1,
+          "backend": "cuda",
+          "seconds": 2.9849967909999577,
+          "phase_seconds": 2.8599998219999634,
+          "mapped_charts": 44,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "mean-value",
+                "iterations": 200,
+                "converged": false,
+                "edge_stretch": {
+                  "min": 0.2144988239233636,
+                  "p01": 0.8030865977259912,
+                  "p50": 1.0012314256625077,
+                  "p99": 1.1978850024673826,
+                  "max": 4.837177910921926
+                },
+                "area_ratio": {
+                  "min": 0.24686336996475775,
+                  "p01": 0.7947809645799213,
+                  "p50": 1.0045762920346644,
+                  "p99": 1.344114139438021,
+                  "max": 15.392575352073997
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 2.8599998219999634
+          }
+        },
+        {
+          "rep": 1,
+          "backend": "historical",
+          "seconds": 23.96299028999988,
+          "phase_seconds": 22.175333597999952,
+          "mapped_charts": 44,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "mean-value",
+                "iterations": 200,
+                "converged": false,
+                "edge_stretch": {
+                  "min": 0.21449882412730972,
+                  "p01": 0.8030865978746509,
+                  "p50": 1.0012314256461505,
+                  "p99": 1.197885003246885,
+                  "max": 4.837177882910615
+                },
+                "area_ratio": {
+                  "min": 0.24686337721570156,
+                  "p01": 0.7947809645908627,
+                  "p50": 1.0045762921181935,
+                  "p99": 1.34411413956646,
+                  "max": 15.392575303594588
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 22.175333597999952
+          }
+        },
+        {
+          "rep": 2,
+          "backend": "historical",
+          "seconds": 24.051492632999953,
+          "phase_seconds": 22.266742855000075,
+          "mapped_charts": 44,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "mean-value",
+                "iterations": 200,
+                "converged": false,
+                "edge_stretch": {
+                  "min": 0.21449882412730972,
+                  "p01": 0.8030865978746509,
+                  "p50": 1.0012314256461505,
+                  "p99": 1.197885003246885,
+                  "max": 4.837177882910615
+                },
+                "area_ratio": {
+                  "min": 0.24686337721570156,
+                  "p01": 0.7947809645908627,
+                  "p50": 1.0045762921181935,
+                  "p99": 1.34411413956646,
+                  "max": 15.392575303594588
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 22.266742855000075
+          }
+        },
+        {
+          "rep": 2,
+          "backend": "cuda",
+          "seconds": 3.1135971599999266,
+          "phase_seconds": 2.98461305800015,
+          "mapped_charts": 44,
+          "mapped_faces": 18432,
+          "report": {
+            "schema": "native-sheet-flatten-v1",
+            "repair": {
+              "vertex_copies": 0,
+              "irregular_edges": 0
+            },
+            "pieces": [
+              {
+                "component": 1,
+                "faces": 18432,
+                "aside_faces": 0,
+                "handles": null,
+                "seam_vertex_copies": 0,
+                "holes": 0,
+                "euler_characteristic": 1,
+                "boundary_edges": 384,
+                "initialization": "mean-value",
+                "iterations": 200,
+                "converged": false,
+                "edge_stretch": {
+                  "min": 0.2144988239233636,
+                  "p01": 0.8030865977259912,
+                  "p50": 1.0012314256625077,
+                  "p99": 1.1978850024673826,
+                  "max": 4.837177910921926
+                },
+                "area_ratio": {
+                  "min": 0.24686336996475775,
+                  "p01": 0.7947809645799213,
+                  "p50": 1.0045762920346644,
+                  "p99": 1.344114139438021,
+                  "max": 15.392575352073997
+                }
+              }
+            ],
+            "fallback": [],
+            "seconds": 2.98461305800015
+          }
+        }
+      ],
+      "median_s": {
+        "historical": 24.051492632999953,
+        "cuda": 3.060189120999894
+      },
+      "speedup": 7.859479163543104
+    }
+  },
+  "independent_whole_sheet_validation": {
+    "1447": [
+      {
+        "rep": 0,
+        "source_faces": 18432,
+        "identical_source_coordinates": true,
+        "max_corner_uv_abs_um": 4.3037289287894964e-09,
+        "flips": 0
+      },
+      {
+        "rep": 1,
+        "source_faces": 18432,
+        "identical_source_coordinates": true,
+        "max_corner_uv_abs_um": 4.3037289287894964e-09,
+        "flips": 0
+      },
+      {
+        "rep": 2,
+        "source_faces": 18432,
+        "identical_source_coordinates": true,
+        "max_corner_uv_abs_um": 4.3037289287894964e-09,
+        "flips": 0
+      }
+    ],
+    "0306B": [
+      {
+        "rep": 0,
+        "source_faces": 18432,
+        "identical_source_coordinates": true,
+        "max_corner_uv_abs_um": 2.410290835541673e-05,
+        "flips": 0
+      },
+      {
+        "rep": 1,
+        "source_faces": 18432,
+        "identical_source_coordinates": true,
+        "max_corner_uv_abs_um": 2.410290835541673e-05,
+        "flips": 0
+      },
+      {
+        "rep": 2,
+        "source_faces": 18432,
+        "identical_source_coordinates": true,
+        "max_corner_uv_abs_um": 2.410290835541673e-05,
+        "flips": 0
+      }
+    ]
+  },
+  "verification": {
+    "focused": "23 passed on L4",
+    "cli_integration": "5 passed on L4",
+    "final_cpu_render_resume": "2 passed on L4 host",
+    "final_cuda_render_resume": "2 passed on L4",
+    "ci_layout_install": "67 passed, 1 skipped locally",
+    "format_and_lint": "ruff 0.16.9 passed",
+    "wheel": "build succeeded; source members compared byte for byte"
+  },
+  "timing_scope": "Ratios of three-run medians. Native solve and whole-sheet function wall time. Fresh solves with process and compiled kernels warm; first CUDA call separately recorded. No Python interpreter startup or CT sampling in performance figures."
+}

@@ -1,10 +1,13 @@
 """Read-only admission; source parsing must run inside the admitted worker."""
 
+import os
 from pathlib import Path
 import re
 import shutil
 
 from .tifxyz_contract import Blocked
+
+COLAB_LEAF = Path("/var/colab/cgroup/jupyter-children")
 
 
 def metadata_charge(size, count):
@@ -52,11 +55,17 @@ def memory_report(proc=Path("/proc"), groups=Path("/sys/fs/cgroup")):
             names = ("memory.limit_in_bytes", "memory.usage_in_bytes")
             keys = ("cache", "shmem", "dirty", "writeback", "mapped_file")
         relative = Path(relative)
-        if not relative.is_absolute() or ".." in relative.parts:
+        # Colab exposes the Jupyter child's *own* bounded v2 cgroup as a
+        # separate mount. Its namespace-relative name is opaque, never joined
+        # to a filesystem path. Verify the mount and actual process below.
+        colab = unified == "/../../jupyter-children"
+        if colab:
+            root = COLAB_LEAF
+        if not relative.is_absolute() or (".." in relative.parts and not colab):
             raise ValueError("ambiguous cgroup namespace")
         mount_root = Path("/")
         mountinfo = proc / "self/mountinfo"
-        if mountinfo.exists():
+        if colab or mountinfo.exists():
             mounts = []
             unescape = lambda text: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), text)
             for line in mountinfo.read_text().splitlines():
@@ -72,6 +81,13 @@ def memory_report(proc=Path("/proc"), groups=Path("/sys/fs/cgroup")):
             if len(mounts) != 1:
                 raise ValueError("missing or ambiguous memory cgroup mount")
             mount_root = mounts[0]
+            if colab:
+                if (
+                    mount_root != relative
+                    or str(os.getpid()) not in (root / "cgroup.procs").read_text().split()
+                ):
+                    raise ValueError("unverified Colab memory cgroup")
+                mount_root = relative = Path("/")
             if not mount_root.is_absolute() or ".." in mount_root.parts:
                 raise ValueError("invalid memory cgroup mount root")
         # Only a matching mount can translate a host cgroup path to a container leaf.
@@ -85,6 +101,8 @@ def memory_report(proc=Path("/proc"), groups=Path("/sys/fs/cgroup")):
                 cap = None if text == "max" else int(text)
                 if used < 0 or (cap is not None and cap < 0):
                     raise ValueError("negative cgroup values")
+                if colab and cap is None:
+                    raise ValueError("unbounded Colab memory cgroup")
                 if unified is None and cap is not None and cap >= (1 << 63) - 4096:
                     cap = None
                 reclaim = 0

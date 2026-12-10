@@ -25,8 +25,9 @@ piece of a level is flattened as one map
 (`flattening/native_global.py::flatten_sheet`): handles set aside, holes kept,
 the ends of a wrap seamed, an LSCM seed (the unrolled map when LSCM folds or the
 solve ends too stretched), one Flatboi SLIM solve, a stretch gate, and the chart
-route for a piece that still fails. It needs Flatboi (Linux x86_64); elsewhere
-`export-sheets` falls back to the LSCM matrix lane.
+route for a piece that still fails. By default it uses Flatboi (Linux x86_64);
+elsewhere `export-sheets` falls back to the LSCM matrix lane. An optional CUDA
+backend for the native route is described below.
 
 `export-sheets` runs every level of its source through `scroll render-ct` itself,
 not a copy of it, so a level gives the same map from either command:
@@ -49,6 +50,15 @@ are refused with the flag to use. Exit code 4 with a WARNING on stderr, as for
 `--surface-time-limit` (render-ct's per-level limit, 12 h by default; part of the
 identity) and, with `--resume`, `--extra-surface-seconds N` continue a level that
 paused at `TIME_LIMIT`; levels that finished or never started are not extended.
+
+## Optional CUDA SLIM for the native route
+
+On a Linux NVIDIA host, install `.[cuda-slim]` and set
+`WINDING_SLIM_BACKEND=cuda` before running the normal native export command.
+This selects the experimental FP64 GPU implementation for both sheet and chart
+scope. It accepts small numerical differences from historical Flatboi and records
+a distinct backend identity, so use a fresh output directory when switching.
+The default remains CPU. See [implementation, benchmarks and limitations](../tools/flatboi-recovery/slim-cuda.md).
 
 ## Experimental lanes
 
@@ -160,6 +170,12 @@ and binary SHA256 are verified on every use. Flatboi is Linux x86_64 only: on ot
 platforms SLIM is rejected before a run is created and native runs default to LSCM.
 The vendored `installed-2f89bfc9` binary lacks its runtime libraries, so that recipe
 requires an explicit `app_run` from an installation that provides them.
+
+For native chart and sheet exports, set `WINDING_FLATBOI_PREVIEW64` to the
+verified sidecar launcher to compute 64-pixel diagnostic heatmaps. This
+opt-in recipe uses the pinned historical solver and records a separate binary
+hash in the export identity. Start with a fresh output directory. See the
+[installation and measured CPU/GPU comparisons](../tools/flatboi-recovery/preview64.md).
 
 ## Native run flattening
 
