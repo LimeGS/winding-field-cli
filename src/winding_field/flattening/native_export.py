@@ -265,8 +265,9 @@ def _export_spiral(args, request, out, source):
     as a single-level bundle into ``<output>/turns`` (:mod:`winding_field.spiral_sheets`),
     then flattened and rendered like any level: one ``render-ct`` output ``<output>/turn_<k>``.
     """
-    from ..scroll import _parser, render_ct
-    from ..spiral_sheets import DEFAULT_DECIMATE, pitch_um, spiral_pieces
+    import time
+    from ..spiral_sheets import DEFAULT_DECIMATE, pitch_um, spiral_batch, publish_spiral_pieces
+    from .turn_pipeline import export_turns
     from ..workflow import implementation_sha
 
     decimate = getattr(args, "spiral_decimate", None)
@@ -282,64 +283,79 @@ def _export_spiral(args, request, out, source):
     out.mkdir(parents=True, exist_ok=bool(args.resume))
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        pieces = spiral_pieces(source, out / "turns", decimate=decimate, resume=True)
-        pieces_sha = file_sha(out / "turns" / "SPIRAL-PIECES.json")
-        _check_frame(request.get("output_frame"), pieces["geometry"])
-        identity = dict(
-            schema=SCHEMA,
-            route=ROUTE,
-            mesh=str(source),
-            mesh_sha256=pieces["identity"]["spiral_receipt_sha256"],
-            field=None,
-            levels=None,
-            ct_source=args.source,
-            ct_level=args.level or 0,
-            ct_voxel_um=args.voxel_um,
-            settings={k: v for k, v in request.items() if k not in ("cache_dir", "workers")},
-            **(
-                {}
-                if args.surface_time_limit is None
-                else {"surface_time_limit_s": float(args.surface_time_limit)}
-            ),
-            # Only spiral exports carry this key; other identities are unchanged.
-            spiral_turns=dict(
-                turns=pieces["identity"]["turns"],
-                decimate=decimate,
-                fill_holes_max_nodes=fill,
-                main_sheet_only=main_only,
-                pieces_identity=pieces["identity"],
-            ),
-            implementation_sha256=implementation_sha(),
-        )
-        if (out / "EXPORT.json").exists():
-            if json.loads((out / "EXPORT.json").read_text()) != identity:
-                raise ValueError(
-                    "export identity changed: this output was made with other inputs, settings "
-                    "or flattening route"
+        started = time.monotonic()
+        with spiral_batch(source, out / "turns", decimate=decimate, resume=True) as (
+            batch,
+            piece_lock,
+        ):
+            metadata = batch.metadata
+            _check_frame(request.get("output_frame"), metadata["geometry"])
+            identity = dict(
+                schema=SCHEMA,
+                route=ROUTE,
+                mesh=str(source),
+                mesh_sha256=metadata["identity"]["spiral_receipt_sha256"],
+                field=None,
+                levels=None,
+                ct_source=args.source,
+                ct_level=args.level or 0,
+                ct_voxel_um=args.voxel_um,
+                settings={k: v for k, v in request.items() if k not in ("cache_dir", "workers")},
+                **(
+                    {}
+                    if args.surface_time_limit is None
+                    else {"surface_time_limit_s": float(args.surface_time_limit)}
+                ),
+                # Only spiral exports carry this key; other identities are unchanged.
+                spiral_turns=dict(
+                    turns=metadata["identity"]["turns"],
+                    decimate=decimate,
+                    fill_holes_max_nodes=fill,
+                    main_sheet_only=main_only,
+                    pieces_identity=metadata["identity"],
+                ),
+                implementation_sha256=implementation_sha(),
+            )
+            if (out / "EXPORT.json").exists():
+                if json.loads((out / "EXPORT.json").read_text()) != identity:
+                    raise ValueError(
+                        "export identity changed: this output was made with other inputs, settings "
+                        "or flattening route"
+                    )
+            else:
+                atomic_json(out / "EXPORT.json", identity)
+            pitch = request.get("pitch_um") or pitch_um(metadata)
+            if not (math.isfinite(pitch) and pitch > 0):
+                raise ValueError("pitch_um must be a positive number")
+
+            def render_argv(piece):
+                argv = _render_argv(
+                    args, request, batch.output / piece["bundle"], out / piece["name"], pitch
                 )
-        else:
-            atomic_json(out / "EXPORT.json", identity)
-        todo = [piece for piece in pieces["pieces"] if piece["bundle"] is not None]
-        if not todo:
+                if main_only:
+                    argv.insert(-2, "--main-sheet-only")
+                return argv
+
+            parallel = (
+                getattr(args, "turn_pipeline", False)
+                and len(batch.jobs) > 1
+                and batch.variant in ("turns", "turns_spliced")
+            )
+            trace = {}
+            workers = getattr(args, "turn_prep_workers", None)
+            records, levels, width = export_turns(
+                batch,
+                render_argv,
+                fill,
+                parallel=parallel,
+                workers=workers,
+                locks=(lock, piece_lock),
+                trace=trace,
+            )
+            pieces = publish_spiral_pieces(batch, records)
+            pieces_sha = file_sha(batch.output / "SPIRAL-PIECES.json")
+        if not levels:
             raise ValueError("the spiral has no turn with grid cells to flatten")
-        pitch = request.get("pitch_um") or pitch_um(pieces)
-        if not (math.isfinite(pitch) and pitch > 0):
-            raise ValueError("pitch_um must be a positive number")
-        parser = _parser()
-        levels = {}
-        for piece in todo:
-            target = out / piece["name"]
-            argv = _render_argv(args, request, out / "turns" / piece["bundle"], target, pitch)
-            if main_only:
-                argv.insert(-2, "--main-sheet-only")
-            result = render_ct(parser.parse_args(argv))
-            keys = ("turn", "level_s", "grid_rows", "grid_faces", "faces", "decimation")
-            entry = dict(result, piece={k: piece[k] for k in keys})
-            if fill and result.get("status") != "PAUSED":
-                entry["holes_filled"] = _fill_holes(target, result, fill)
-            levels[piece["name"]] = entry
-        if file_sha(out / "turns" / "SPIRAL-PIECES.json") != pieces_sha:
-            raise ValueError("spiral pieces changed during the export")
         complete = all(r.get("status") != "PAUSED" for r in levels.values())
         receipt = dict(
             status="SHEETS_READY" if complete else "PAUSED",
@@ -362,6 +378,20 @@ def _export_spiral(args, request, out, source):
             self_intersection="UNMEASURED",
         )
         atomic_json(out / "SHEETS.json", receipt)
+        if parallel or getattr(args, "turn_timings", False):
+            for timings in trace.values():
+                for event in timings.values():
+                    event["start"] -= started
+                    event["end"] -= started
+            atomic_json(
+                out / "TURN-TIMINGS.json",
+                dict(
+                    mode="pipeline" if parallel else "sequential",
+                    wall_s=time.monotonic() - started,
+                    preparation_workers=width,
+                    turns=trace,
+                ),
+            )
         return receipt
 
 

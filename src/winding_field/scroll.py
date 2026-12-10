@@ -2275,7 +2275,7 @@ def prefetch_ct(volume, keys, workers):
 RENDER_TIME_LIMIT_S = 43200.0
 
 
-def render_ct(args):
+def render_ct(args, *, turn_stage=None, handoff=None):
     import shutil
 
     from .native_pipeline import render_mesh
@@ -2324,35 +2324,42 @@ def render_ct(args):
     mesh = Path(args.mesh)
     receipts = {}
     started = time.time()
-    mesh, units = micrometre_bundle(mesh, output.parent / (output.name + ".micrometres"))
-    if units is not None:
-        receipts["micrometres"] = units
-    source_levels = _json(mesh / "MESH.json")["levels"]
-    source_faces = sum(level["faces"] for level in source_levels)
-    if args.decimate > 1 and source_faces < args.decimate_min_faces:
-        # Small meshes are cheap to flatten as they are, and collapsing a few thousand
-        # faces to a few hundred left PHerc0175A edge levels with no mappable chart.
-        receipts["decimation"] = dict(
-            factor=1, requested_factor=args.decimate, source_faces=source_faces,
-            source_level=source_levels[0]["level"],
-            reason=f"fewer than {args.decimate_min_faces} faces",
-        )  # fmt: skip
-    elif args.decimate > 1:
-        try:
-            mesh, receipts["decimation"] = decimate_bundle(
-                mesh, args.decimate, output.parent / (output.name + ".decimated")
-            )
-        except DecimationRefused as error:
-            # Render the level from its full mesh rather than lose it.
+    if turn_stage == "ct":
+        mesh = Path(handoff["mesh"])
+        receipts.update(handoff["receipts"])
+        # An extension belongs to the invocation and was recorded by the UV worker.
+        config["extra_surface_seconds"] = 0
+    else:
+        mesh, units = micrometre_bundle(mesh, output.parent / (output.name + ".micrometres"))
+        if units is not None:
+            receipts["micrometres"] = units
+        source_levels = _json(mesh / "MESH.json")["levels"]
+        source_faces = sum(level["faces"] for level in source_levels)
+        if args.decimate > 1 and source_faces < args.decimate_min_faces:
+            # Small meshes are cheap to flatten as they are, and collapsing a few thousand
+            # faces to a few hundred left PHerc0175A edge levels with no mappable chart.
             receipts["decimation"] = dict(
                 factor=1, requested_factor=args.decimate, source_faces=source_faces,
-                source_level=source_levels[0]["level"], reason=str(error),
+                source_level=source_levels[0]["level"],
+                reason=f"fewer than {args.decimate_min_faces} faces",
             )  # fmt: skip
-        receipts["decimation"]["seconds"] = time.time() - started
+        elif args.decimate > 1:
+            try:
+                mesh, receipts["decimation"] = decimate_bundle(
+                    mesh, args.decimate, output.parent / (output.name + ".decimated")
+                )
+            except DecimationRefused as error:
+                # Render the level from its full mesh rather than lose it.
+                receipts["decimation"] = dict(
+                    factor=1, requested_factor=args.decimate, source_faces=source_faces,
+                    source_level=source_levels[0]["level"], reason=str(error),
+                )  # fmt: skip
+            receipts["decimation"]["seconds"] = time.time() - started
     with MeshReader(mesh) as reader:
         volume = open_volume({k: v for k, v in config.items() if v is not None})
         if (
-            volume.remote
+            turn_stage != "uv"
+            and volume.remote
             and not args.offline
             and args.prefetch_workers > 0
             and not args.no_ct_texture
@@ -2382,7 +2389,14 @@ def render_ct(args):
             if "spiral" in reader.metadata and isinstance(reader.metadata["spiral"], dict):
                 sp = reader.metadata["spiral"]
                 receipts["spiral"] = dict(turn=sp.get("turn"), level_s=sp.get("level_s"))
-            result = render_mesh(reader, output, volume, config)
+            options = {}
+            if turn_stage:
+                options["turn_stage"] = turn_stage
+            if handoff is not None:
+                options["parameterizer"] = handoff["parameterizer"]
+            result = render_mesh(reader, output, volume, config, **options)
+            if result.get("status") == "UV_READY":
+                return dict(result, mesh=str(mesh), receipts=receipts)
         finally:
             volume.close()
     if receipts:
