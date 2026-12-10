@@ -29,6 +29,8 @@ The latency benchmark hashes the complete output OBJ and energy history and reco
 
 For each pair, subtract the candidate's observed interval from first progress to final stretch from its total time. Divide the paired historical time by this remainder. If every other stage keeps precisely its observed duration and the entire iteration interval takes zero time, the resulting ratios span 27.6–32.7×, 63.8–66.7× and 23.5–27.1× respectively. The interval includes more than the sparse solve. These are conditional timing estimates, subject to measurement noise. Changing I/O, the process boundary or the workload changes the bound.
 
+A separate 0306B local test set both PaStiX and OpenMP to four threads. In three alternating pairs the median changed from 7.999 s to 7.446 s (1.07×). Both OBJ and energy hashes differed from the one-thread reference. In the raw thread experiments the executable wrapper overrides the benchmark harness environment for the candidate process.
+
 ## GPU comparison
 
 A Google Colab NVIDIA L4 with 23,034 MiB and driver 580.82.07 ran both binaries on each input. Each comparison alternated three CPU/GPU pairs. The GPU pipeline retains FP64 local weights, host sparse assembly and flip-aware line search, and delegates sparse analysis, factorization and solve to cuDSS 1.0.0.35. The table gives medians from the two measured pairs of backends. Each row contains fresh processes.
@@ -42,3 +44,14 @@ A Google Colab NVIDIA L4 with 23,034 MiB and driver 580.82.07 ran both binaries 
 The GPU's six timed outputs per input repeated exactly on this device. Across CPU and GPU, both public meshes retained their geometry, indexed faces, UV triangle signs, iteration counts and convergence decisions. Maximum componentwise errors in the saved corner UVs were 1.9954e-9 (1447) and 5.2719e-6 (0306B). The latter also changed the serialized final energy. The GPU failed strict equivalence on all three benchmark inputs. These end-to-end native timings include the candidate's own compiler and diagnostics changes. They do not isolate time inside the sparse solve.
 
 To pursue 100× on fresh meshes, profile the real bundle by component and compare the entire CLI. On the local 1447, 0306B and synthetic inputs, 100× requires the whole native call to fit in about 50, 107 and 105 ms respectively. An in-process binary interface for the same arrays, reuse of the sparse topology and a port of the assembly and local steps are hypotheses requiring new measurements. Bitwise equality further requires reproducing the CPU's operation order, ordering of the factorization, floating-point contraction and line-search decisions. The 100× target and a universal speed limit are unverified.
+
+## Winding Field sheet render
+
+Geometries are the same public 97 × 97 crops. The actual CLI render function computed its own seed and also sampled an analytic CT phantom at 128 µm pitch. Three historical/candidate run pairs on the Colab host CPU used alternate ordering and fresh output directories. Timings are ratios of medians and cover flattening and the whole render function respectively. External Python startup and input preparation are excluded.
+
+| PHerc | Iterations | Sheet flatten old / new (s) | Speedup | Full render old / new (s) | Speedup |
+|---|---:|---:|---:|---:|---:|
+| 1447 | 31 | 10.488 / 3.807 | 2.75× | 13.285 / 5.050 | 2.63× |
+| 0306B | 200 | 21.415 / 17.365 | 1.23× | 24.288 / 18.664 | 1.30× |
+
+For 1447, all 161 compared data files and arrays matched. The render sampled 17028 CT pixels. TIFXYZ flagged 1 unsafe cells and kept 16724 of 16728 originally active cells. Both backends reported `PARTIAL`. For 0306B, all 161 compared data files and arrays matched. The render sampled 19725 CT pixels. TIFXYZ flagged 131 unsafe cells and kept 18761 of 19385 originally active cells. Both backends reported `PARTIAL`. Both crops had full source-mesh coverage. The 1447 LSCM seed converged. On 0306B the native mean-value initialization reached the 200-iteration cap without triggering the convergence test in either backend. The per-cell exclusion is a TIFXYZ safeguard; the run status, masks, CT intensities, raster/source associations and numerical arrays agreed across the six runs per crop. The texture is synthetic. Two chart/sheet equivalence and resume tests and 75 targeted regression tests passed in the Colab environment.
