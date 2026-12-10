@@ -443,6 +443,15 @@ def _pitch(profile, step_um, settings):
     return (k + shift) * step_um
 
 
+def _ct_plane_zs(cp, origin, high, n_planes):
+    """Distribute ``n_planes`` Z levels across the overlap of ``umbilicus`` and field Z bounds."""
+    z_lo = max(float(cp[0, 2]), float(origin[2]))
+    z_hi = min(float(cp[-1, 2]), float(high[2]))
+    if z_lo > z_hi:
+        z_lo, z_hi = float(origin[2]), float(high[2])
+    return z_lo + (np.arange(n_planes) + 0.5) / n_planes * (z_hi - z_lo)
+
+
 def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
     """Median ``|dW/dr| * CT pitch`` over ray windows; report dict.
 
@@ -453,10 +462,9 @@ def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
 
     um = float(source.voxel_um)
     cp = np.asarray(umbilicus, float)
-    z_lo, z_hi = cp[0, 2], cp[-1, 2]
-    zs = z_lo + (np.arange(settings["ct_planes"]) + 0.5) / settings["ct_planes"] * (z_hi - z_lo)
     origin = np.asarray(source.origin, float)
     high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
+    zs = _ct_plane_zs(cp, origin, high, settings["ct_planes"])
     step = ct_step_um / um
     window = max(8, int(round(settings["ct_window_um"] / ct_step_um)))
     slopes, radii, pitches = [], [], []
@@ -551,10 +559,9 @@ def phase_from_ct(source, umbilicus, h, sheet_step, ct_line, ct_step_um, setting
     settings = dict(DEFAULTS, **(settings or {}))
     um = float(source.voxel_um)
     cp = np.asarray(umbilicus, float)
-    z_lo, z_hi = cp[0, 2], cp[-1, 2]
-    zs = z_lo + (np.arange(settings["ct_planes"]) + 0.5) / settings["ct_planes"] * (z_hi - z_lo)
     origin = np.asarray(source.origin, float)
     high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
+    zs = _ct_plane_zs(cp, origin, high, settings["ct_planes"])
     step = ct_step_um / um
     window = max(8, int(round(settings["ct_window_um"] / ct_step_um)))
     windows = []
@@ -835,10 +842,19 @@ def calibrate_spiral(
     overridden in ``request``.
     """
     from .spiral_grid import _CorrectedView
-    from .spiral_orientation import handedness_from_sense, radial_w_sign, resolve_orientation
+    from .spiral_orientation import (
+        handedness_from_sense,
+        outward_sense_from_handedness,
+        radial_w_sign,
+        resolve_orientation,
+        spiral_outward_sense_for,
+    )
     from .surface_sources import FieldSource
 
     settings = dict(DEFAULTS, **(settings or {}))
+    raw_explicit_sense = (
+        orientation.get("spiral_outward_sense") if orientation is not None else None
+    )
     orient = resolve_orientation(**(orientation or {})) if orientation is not None else None
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -862,16 +878,33 @@ def calibrate_spiral(
             umbilicus=axis,
         )
         h_catalog = None
+        h_explicit_sense = None
+        w_sign = None
+        z_top = lh = catalog_default_sense = None
         if orient is not None:
             w_sign = radial_w_sign(source, umbilicus)
-            if orient["spiral_outward_sense"] is not None:
-                h_catalog = handedness_from_sense(orient["spiral_outward_sense"], w_sign)
-                if request.get("h") is not None and request["h"] != h_catalog:
+            z_top = orient["z_direction_is_top_to_bottom"]
+            lh = orient["left_handed_coordinates"]
+            catalog_default_sense = (
+                spiral_outward_sense_for(z_top, lh)
+                if (z_top is not None and lh is not None)
+                else None
+            )
+            h_catalog = (
+                handedness_from_sense(catalog_default_sense, w_sign)
+                if catalog_default_sense is not None
+                else None
+            )
+            if raw_explicit_sense is not None:
+                h_explicit_sense = handedness_from_sense(orient["spiral_outward_sense"], w_sign)
+                if request.get("h") is not None and request["h"] != h_explicit_sense:
                     raise ValueError(
-                        f"explicit h={request['h']} contradicts catalog orientation "
-                        f"({orient['spiral_outward_sense']}, w_sign={w_sign:+d} -> h={h_catalog})"
+                        f"explicit h={request['h']} contradicts explicit spiral_outward_sense="
+                        f"{orient['spiral_outward_sense']!r} (w_sign={w_sign:+d} -> "
+                        f"h={h_explicit_sense:+d})"
                     )
-            report["orientation"] = dict(orient, radial_w_sign=w_sign, catalog_h=h_catalog)
+                if h_catalog is None:
+                    h_catalog = h_explicit_sense
 
         h = step_fibres = None
         tagged_fibres = None
@@ -910,12 +943,34 @@ def calibrate_spiral(
         given = request.get("h")
         if given is not None:
             chosen_h, h_source = given, "request"
+        elif raw_explicit_sense is not None:
+            chosen_h, h_source = h_explicit_sense, "spiral_outward_sense"
         elif apply_estimates and h_catalog is not None:
             chosen_h, h_source = h_catalog, "catalog"
         elif apply_estimates and h is not None:
             chosen_h, h_source = h, "fibres_estimate"
         else:
             chosen_h, h_source = None, None
+
+        effective_sense = None
+        if orient is not None:
+            effective_sense = (
+                outward_sense_from_handedness(chosen_h, w_sign)
+                if chosen_h is not None
+                else orient["spiral_outward_sense"]
+            )
+            orient_rep = dict(
+                z_direction_is_top_to_bottom=z_top,
+                left_handed_coordinates=lh,
+                spiral_outward_sense=effective_sense,
+                radial_w_sign=w_sign,
+                catalog_h=h_catalog,
+            )
+            if catalog_default_sense is not None:
+                orient_rep["catalog_spiral_outward_sense"] = catalog_default_sense
+                if effective_sense is not None and effective_sense != catalog_default_sense:
+                    orient_rep["sense_override"] = True
+            report["orientation"] = orient_rep
 
         phase_est = None
         if ct is not None and chosen_h is not None:
@@ -982,9 +1037,16 @@ def calibrate_spiral(
         recipe["hv_offset_sheets"] = round(float(hv_sheets), 6)
     if orient is not None and any(v is not None for v in orient.values()):
         recipe["grid_layout"] = "catalog"
-        for k, v in orient.items():
-            if v is not None:
-                recipe[k] = v
+        for k in ("z_direction_is_top_to_bottom", "left_handed_coordinates"):
+            if orient[k] is not None:
+                recipe[k] = orient[k]
+        need_recipe_sense = raw_explicit_sense is not None or (
+            catalog_default_sense is not None
+            and effective_sense is not None
+            and effective_sense != catalog_default_sense
+        )
+        if need_recipe_sense and effective_sense is not None:
+            recipe["spiral_outward_sense"] = effective_sense
     atomic_json(output / "recipe.json", recipe)
     report["recipe"] = "recipe.json"
     atomic_json(output / "SPIRAL-CALIBRATION.json", report)

@@ -182,16 +182,17 @@ def spiral_recipe(request, source, turns):
     grid_layout = request.get("grid_layout", "spiral")
     if grid_layout not in ("spiral", "catalog"):
         raise ValueError("grid_layout must be 'spiral' or 'catalog'")
+    explicit_sense = request.get("spiral_outward_sense")
     orient = resolve_orientation(
         z_direction_is_top_to_bottom=request.get("z_direction_is_top_to_bottom"),
         left_handed_coordinates=request.get("left_handed_coordinates"),
-        spiral_outward_sense=request.get("spiral_outward_sense"),
+        spiral_outward_sense=explicit_sense,
     )
     need_orient = grid_layout == "catalog" or any(v is not None for v in orient.values())
     orientation_entry = None
     if need_orient:
         w_sign = radial_w_sign(source, cp)
-        if orient["spiral_outward_sense"] is not None:
+        if explicit_sense is not None:
             expected_h = handedness_from_sense(orient["spiral_outward_sense"], w_sign)
             if h_val is None:
                 h_val = expected_h
@@ -202,6 +203,12 @@ def spiral_recipe(request, source, turns):
                     f"(expected h={expected_h:+d})"
                 )
             outward_sense = orient["spiral_outward_sense"]
+        elif orient["spiral_outward_sense"] is not None:
+            if h_val is None:
+                h_val = handedness_from_sense(orient["spiral_outward_sense"], w_sign)
+                outward_sense = orient["spiral_outward_sense"]
+            else:
+                outward_sense = outward_sense_from_handedness(h_val, w_sign)
         else:
             if h_val is None:
                 raise ValueError("explicit handedness h must be -1 or +1")
