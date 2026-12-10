@@ -512,6 +512,19 @@ def import_fibres(run, config, stop=None, *, verified_source=None, maps=None):
         origin=meta["origin_xyz"],
         spacing=meta["spacing_xyz"],
     )
+    cut_enabled = meta.get("surface_method") == "winding-surface" and not supplied
+    synced_tiles = None
+    afv_cut_phase_turns = float(config.get("afv_cut_phase_turns", 0.45))
+    afv_cut_min_cosine = float(config.get("afv_cut_min_cosine", 0.25))
+    if cut_enabled:
+        from . import winding_surface
+
+        identity["winding_surface_cut"] = dict(
+            winding_surface_sha256=file_sha(run / "WINDING_SURFACE.json"),
+            afv_cut_phase_turns=afv_cut_phase_turns,
+            afv_cut_min_cosine=afv_cut_min_cosine,
+        )
+        synced_tiles = winding_surface.synced_tile_views(run)
     from .afv_native import NativeUnavailable, backend as clip_backend
     from .import_parallel import limits, ordered_map
 
@@ -556,6 +569,8 @@ def import_fibres(run, config, stop=None, *, verified_source=None, maps=None):
         if source != _checked_source(config, meta["source"], None):
             raise ValueError("external AFV source changed during import")
         return json.loads((run / "FIBRES.json").read_bytes())
+    cuts_path = root / "AFV_CUTS.json"
+    block_cuts = json.loads(cuts_path.read_bytes()) if cut_enabled and cuts_path.exists() else {}
     maps = maps if supplied else Tiles(run / "maps")
     src = _open(config["fibres"])
     db = sqlite3.connect(root / "fibres.sqlite")
@@ -761,16 +776,30 @@ def import_fibres(run, config, stop=None, *, verified_source=None, maps=None):
                         batch_started = time.monotonic()
                     checksum = hashlib.sha256(digest([family, annotation]).encode())
                     rows, boxes, total = [], [], 0
+                    piece_cuts = 0
                     for piece in fragments:
                         world = piece * meta["spacing_xyz"] + meta["origin_xyz"]
-                        blob = _blob(world)
-                        box = tuple(
-                            float(v) for pair in zip(world.min(0), world.max(0)) for v in pair
-                        )
-                        checksum.update(hashlib.sha256(blob).digest())
-                        rows.append(blob)
-                        boxes.append(box)
-                        total += len(blob)
+                        if cut_enabled:
+                            sub_worlds, n_cuts = winding_surface.split_polyline_on_winding_jumps(
+                                world,
+                                synced_tiles,
+                                afv_cut_phase_turns=afv_cut_phase_turns,
+                                afv_cut_min_cosine=afv_cut_min_cosine,
+                            )
+                            piece_cuts += n_cuts
+                        else:
+                            sub_worlds = (world,)
+                        for sub in sub_worlds:
+                            blob = _blob(sub)
+                            box = tuple(
+                                float(v) for pair in zip(sub.min(0), sub.max(0)) for v in pair
+                            )
+                            checksum.update(hashlib.sha256(blob).digest())
+                            rows.append(blob)
+                            boxes.append(box)
+                            total += len(blob)
+                    if cut_enabled:
+                        block_cuts[f"{fid}:{first}"] = piece_cuts
                     if old:
                         _compare_retained(db, fid, first, family, annotation, rows, boxes)
                         if old != (checksum.hexdigest(),):
@@ -815,6 +844,8 @@ def import_fibres(run, config, stop=None, *, verified_source=None, maps=None):
                         or time.monotonic() - batch_started >= _BATCH_SECONDS
                     ):
                         commit_batch()
+                        if cut_enabled:
+                            atomic_json(cuts_path, block_cuts)
                     progress("IMPORTING")
         if (
             processed != source["block_count"]
@@ -822,6 +853,8 @@ def import_fibres(run, config, stop=None, *, verified_source=None, maps=None):
         ):
             raise ValueError("imported AFV inventory changed")
         commit_batch()
+        if cut_enabled:
+            atomic_json(cuts_path, block_cuts)
         if stop and stop():
             raise InterruptedError("AFV import paused")
         progress("VALIDATING", force=True)
@@ -866,6 +899,14 @@ def import_fibres(run, config, stop=None, *, verified_source=None, maps=None):
         coordinates="XYZ micrometres",
         physical_accuracy="UNVALIDATED",
     )
+    if cut_enabled:
+        cut_fids = {int(k.split(":", 1)[0]) for k, v in block_cuts.items() if v}
+        result["afv_cut_audit"] = dict(
+            fibres_cut=len(cut_fids),
+            cuts_inserted=sum(int(v) for v in block_cuts.values()),
+            afv_cut_phase_turns=afv_cut_phase_turns,
+            afv_cut_min_cosine=afv_cut_min_cosine,
+        )
     atomic_json(run / "FIBRES.json", result)
     from .afv_support import remove
 

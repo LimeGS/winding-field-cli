@@ -11,7 +11,7 @@ requires-python = ">=3.11,<3.13"
 license = "MIT"
 license-files = ["LICENSE", "licenses/*.txt"]
 dependencies = [
-  "winding-field @ git+https://github.com/LimeGS/winding-field@e0a29b15cf77cd237e76bc3d80a62224e06c5006",
+  "winding-field @ git+https://github.com/LimeGS/winding-field@16b95c1b9d6879c9128b86315ba09368a0c8f649",
   "numpy>=1.26,<3",
   "scipy>=1.11",
   "torch>=2.6",
@@ -48,7 +48,7 @@ winding_field = ["native/predicates.h", "native/predicates.cpp", "native/predica
 "winding_field._vendor" = ["qual_plans.json"]
 
 [tool.setuptools.data-files]
-"share/winding-field-cli/provenance" = ["provenance/core.json", "provenance/villa.json", "provenance/qual.json", "provenance/lasagna.json", "provenance/flatboi.json", "provenance/tifxyz-guide.json", "provenance/original-recipe.json"]
+"share/winding-field-cli/provenance" = ["provenance/core.json", "provenance/villa.json", "provenance/qual.json", "provenance/lasagna.json", "provenance/flatboi.json", "provenance/tifxyz-guide.json", "provenance/original-recipe.json", "provenance/winding-surface.json"]
 "share/winding-field-cli" = ["THIRD_PARTY.md"]
 
 [tool.pytest.ini_options]

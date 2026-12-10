@@ -482,7 +482,7 @@ def test_prior_gradient_orientation_is_validated_and_recorded(tmp_path, coarse, 
 
     with pytest.raises(ValueError, match="requires field_prior"):
         validate_config({"field_orientation": "prior-gradient"})
-    with pytest.raises(ValueError, match="radial or prior-gradient"):
+    with pytest.raises(ValueError, match="radial, prior-gradient or tile-sync"):
         validate_config({"field_prior": str(coarse), "field_orientation": "normal"})
     gradient = {"field_prior": str(coarse), "field_orientation": "prior-gradient"}
     for key, value, message in (

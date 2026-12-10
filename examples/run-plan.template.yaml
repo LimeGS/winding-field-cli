@@ -42,9 +42,20 @@ field_cpu_workers: 0 # Opciones: entero >= 0; 0 desactiva procesos CPU de prepar
 field_cpu_buffer_bytes: 0 # Opciones: entero >= 0 en bytes; requiere field_cpu_workers > 0.
 
 # ── Predictor de fibras y dispositivo ─────────────────────────────────────────
-prediction: qual-v2 # Opciones: classical | sd2 | qual-v2; classical es baseline local; los aprendidos usan superficies Lasagna.
+prediction: qual-v2 # Opciones: classical | sd2 | qual-v2 | winding-surface; classical es baseline local; sd2/qual-v2 usan Lasagna; winding-surface predice superficies, normales, fase Φ y embeddings sin requerir fibras.
 # Qual V2 requiere observaciones uint8 isotrópicas calibradas entre 8.64 y 9.6 µm.
 # model_path: "/models/qual-v2.pth" # Opciones: ruta local al checkpoint fijado del predictor | null/omitir para caché; incompatible con fibres.
+# surface_model: winding-surface # Opciones: lasagna | winding-surface; fuerza el modelo de superficies sobre el predictor seleccionado.
+# winding_model_path: "/models/atlas_joint_192_v4_step9000.pt" # Opciones: ruta local al checkpoint fijado de winding-surface | null/omitir para caché.
+# winding_tiles: "/data/winding_tiles.json" # Opciones: ruta local a manifest JSON de tiles winding-surface precalculados; omite inferencia.
+# winding_tile_size: 192 # Opciones: entero 16..512, arista del cubo de inferencia winding-surface en voxels (default: 192).
+# winding_tile_stride: 128 # Opciones: entero 8..(winding_tile_size - 1), paso entre tiles en voxels (default: 128).
+# phase_pair_weight: 1.0 # Opciones: número finito >=0; peso de restricciones ΔΦ de corto alcance en el solver (default: 1.0).
+# max_phase_span_turns: 5.5 # Opciones: número finito en (0, 6]; salto máximo de fase fiable en vueltas (default: 5.5).
+# embedding_pair_weight: 0.5 # Opciones: número finito >=0; peso de restricciones intra-lámina por embedding (default: 0.5).
+# embedding_min_cosine: 0.85 # Opciones: número finito en [-1, 1]; similitud coseno mínima para pares intra-lámina (default: 0.85).
+# afv_cut_phase_turns: 0.45 # Opciones: número finito >0; corta polilíneas AFV cuando |ΔΦ| supera este valor en vueltas (default: 0.45).
+# afv_cut_min_cosine: 0.25 # Opciones: número finito en [-1, 1]; corta polilíneas AFV si el coseno de embedding cae por debajo (default: 0.25).
 device: auto # Opciones: auto | cpu | cuda:0 (CUDA visible) | mps (si soporta operaciones FP64); sin fallback tras iniciar.
 threads: 4 # Opciones: entero >= 1; threads CPU PyTorch, no un límite global de procesos.
 # threshold: 128.0 # Opciones: número finito de intensidad CT | null/omitir para Otsu; solo classical, no ajuste para modelos aprendidos.
@@ -131,7 +142,7 @@ chart_faces: 1024 # Opciones: entero 1..8192, caras por chart local native/atlas
 level_workers: 1 # Opciones: entero 1..64, niveles W native calculados en paralelo (procesos); cada uno usa su propia memoria; mismo resultado que en serie.
 field_prior: null # Opciones: ruta a un run con field completo (p. ej. el grueso); su W siembra y fija el cero de este field (tiles finos con --roi); mismo frame.
 field_prior_calibration: own # Opciones: own | inherit (requiere field_prior; usa la orientación y el espaciado de láminas del prior, centrados en el scroll, en vez de estimarlos en la ROI del tile).
-# field_orientation: radial # Opciones: (experimental) radial | prior-gradient | null/omitir para radial; cómo se firman las normales: radial desde el centro de la calibración; prior-gradient con el gradiente de field_prior (radial donde no está definido), para scrolls aplastados.
+# field_orientation: radial # Opciones: (experimental) radial | prior-gradient | tile-sync | null/omitir para radial (tile-sync con winding-surface); cómo se firman las normales: radial desde el centro; tile-sync conserva el calibre sincronizado entre tiles; prior-gradient usa el gradiente de field_prior.
 # field_orientation_max_disagreement: 1 # Opciones: (experimental) número de 0 a 1 | null/omitir para 1 (regla apagada); con prior-gradient y un valor menor que 1 descarta además un nodo cuyo signo contradice el gradiente del prior en más de esta fracción de sus sondas usables sobre su propia lámina (8 direcciones en su plano tangente, a 3 y 6 nodos).
 # field_orientation_min_probes: 0 # Opciones: (experimental) entero de 0 a 16 | null/omitir para 0; requiere field_orientation_max_disagreement menor que 1; esa regla descarta un nodo solo si tiene al menos N de sus 16 sondas usables.
 field_scope: all # Opciones: all | supported (requiere field_prior; resuelve y guarda solo los chunks con observaciones, el resto queda en el prior).

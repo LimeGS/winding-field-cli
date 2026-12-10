@@ -73,7 +73,7 @@ def materialize_predictions(maps, root, stop=None, reserve_bytes=0):
             region = (slice(None),) + tuple(slice(a, b) for a, b in zip(lo, hi))
             support_name = (
                 "fibre_support"
-                if maps.meta["identity"].get("surface_method") == "lasagna"
+                if maps.meta["identity"].get("surface_method") in ("lasagna", "winding-surface")
                 else "support"
             )
             data = maps.load(key, ("probabilities", support_name))
@@ -227,16 +227,24 @@ def afv_points(db, fid, count):
     return np.concatenate(blocks)
 
 
-def import_curves(source, root, maps, meta, stop=None):
+def import_curves(source, root, maps, meta, stop=None, *, cut_params=None, run=None):
     root = Path(root)
-    bind(
-        root / "IMPORT.json",
-        dict(
-            afv=file_sha(source),
-            maps=meta["tiles_sha256"],
-            origin=meta["origin_xyz"],
-            spacing=meta["spacing_xyz"],
-        ),
+    import_identity = dict(
+        afv=file_sha(source),
+        maps=meta["tiles_sha256"],
+        origin=meta["origin_xyz"],
+        spacing=meta["spacing_xyz"],
+    )
+    synced_tiles = None
+    if cut_params is not None:
+        from . import winding_surface
+
+        import_identity["winding_surface_cut"] = cut_params
+        synced_tiles = winding_surface.synced_tile_views(run)
+    bind(root / "IMPORT.json", import_identity)
+    cuts_path = root / "AFV_CUTS.json"
+    fib_cuts = (
+        json.loads(cuts_path.read_bytes()) if cut_params is not None and cuts_path.exists() else {}
     )
     src = sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True)
     db = sqlite3.connect(root / "fibres.sqlite")
@@ -284,12 +292,26 @@ def import_curves(source, root, maps, meta, stop=None):
             ):
                 raise ValueError("invalid upstream spline family or coordinates")
             records = []
+            fid_cuts = 0
             for p in supported_pieces(points, maps):
                 world = p * meta["spacing_xyz"] + meta["origin_xyz"]
-                buffer = io.BytesIO()
-                np.save(buffer, world, allow_pickle=False)
-                box = tuple(float(v) for pair in zip(world.min(0), world.max(0)) for v in pair)
-                records.append((buffer.getvalue(), box))
+                if synced_tiles is not None:
+                    pieces, n_cuts = winding_surface.split_polyline_on_winding_jumps(
+                        world,
+                        synced_tiles,
+                        afv_cut_phase_turns=cut_params["afv_cut_phase_turns"],
+                        afv_cut_min_cosine=cut_params["afv_cut_min_cosine"],
+                    )
+                    fid_cuts += n_cuts
+                else:
+                    pieces = (world,)
+                for sub in pieces:
+                    buffer = io.BytesIO()
+                    np.save(buffer, sub, allow_pickle=False)
+                    box = tuple(float(v) for pair in zip(sub.min(0), sub.max(0)) for v in pair)
+                    records.append((buffer.getvalue(), box))
+            if cut_params is not None:
+                fib_cuts[str(fid)] = fid_cuts
             sha = digest([family, [hashlib.sha256(blob).hexdigest() for blob, box in records]])
             old = db.execute("SELECT sha FROM done WHERE fid=?", (fid,)).fetchone()
             if old:
@@ -319,6 +341,8 @@ def import_curves(source, root, maps, meta, stop=None):
                     ).lastrowid
                     db.execute("INSERT INTO curve_bounds VALUES (?,?,?,?,?,?,?)", (cid, *box))
                 db.execute("INSERT INTO done VALUES (?,?)", (fid, sha))
+            if cut_params is not None:
+                atomic_json(cuts_path, fib_cuts)
         if (
             total != header["fiber_count"]
             or db.execute("SELECT count(*) FROM done").fetchone()[0] != total
@@ -341,12 +365,20 @@ def trace_qual(run, config, stop=None):
     try:
         if maps.identity() != meta["tiles_sha256"]:
             raise ValueError("prepared maps changed")
+        cut_params = None
+        if meta.get("surface_method") == "winding-surface":
+            cut_params = dict(
+                winding_surface_sha256=file_sha(run / "WINDING_SURFACE.json"),
+                afv_cut_phase_turns=float(config.get("afv_cut_phase_turns", 0.45)),
+                afv_cut_min_cosine=float(config.get("afv_cut_min_cosine", 0.25)),
+            )
         identity = dict(
             maps=meta["tiles_sha256"],
             generator_revision=SPLINE_REV,
             implementation=implementation_sha(),
             method="qual-global-splines-v1",
             backend="cpu",
+            **({"winding_surface_cut": cut_params} if cut_params is not None else {}),
         )
         bind(root / "IDENTITY.json", identity)
         if (run / "FIBRES.json").exists():
@@ -409,7 +441,7 @@ def trace_qual(run, config, stop=None):
                 atomic_json(seal, upstream_hashes(upstream))
             if not complete:
                 return dict(status="PAUSED")
-        if not import_curves(output, root, maps, meta, stop):
+        if not import_curves(output, root, maps, meta, stop, cut_params=cut_params, run=run):
             return dict(status="PAUSED")
         atomic_json(receipt, dict(sha256=file_sha(output)))
         with sqlite3.connect(root / "fibres.sqlite") as db:
@@ -424,6 +456,18 @@ def trace_qual(run, config, stop=None):
             boundary_policy="global splines split at unsupported gaps and ROI boundary",
             physical_accuracy="UNVALIDATED",
         )
+        if cut_params is not None:
+            fib_cuts = (
+                json.loads((root / "AFV_CUTS.json").read_bytes())
+                if (root / "AFV_CUTS.json").is_file()
+                else {}
+            )
+            result["afv_cut_audit"] = dict(
+                fibres_cut=sum(1 for v in fib_cuts.values() if v),
+                cuts_inserted=sum(int(v) for v in fib_cuts.values()),
+                afv_cut_phase_turns=cut_params["afv_cut_phase_turns"],
+                afv_cut_min_cosine=cut_params["afv_cut_min_cosine"],
+            )
         atomic_json(run / "FIBRES.json", result)
         return result
     finally:

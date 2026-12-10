@@ -15,7 +15,7 @@ from skimage.filters import threshold_otsu
 
 from field_observations import density_normals
 from .artifacts import Tiles
-from .config import validate_config, validate_observations
+from .config import effective_surface_model, validate_config, validate_observations
 from .io import bounds
 from .models import SD2, QualV2, model_sha
 from .surface_parallel import cpu_limit
@@ -87,14 +87,14 @@ def observations(
     )
 
 
-def prepare(volume, run, config, stop=None, *, verified_lasagna=None):
+def prepare(volume, run, config, stop=None, *, verified_lasagna=None, verified_winding=None):
     from contextlib import ExitStack
 
     try:
         with ExitStack() as stack:
             if config.get("lasagna_input") and not volume.remote and volume._ledger is not None:
                 stack.enter_context(volume.verified_chunks())
-            result = _prepare(volume, run, config, stop, stack, verified_lasagna)
+            result = _prepare(volume, run, config, stop, stack, verified_lasagna, verified_winding)
     except InterruptedError:
         return dict(status="PAUSED")
     if result["status"] == "PREPARED":
@@ -102,7 +102,7 @@ def prepare(volume, run, config, stop=None, *, verified_lasagna=None):
     return result
 
 
-def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
+def _prepare(volume, run, config, stop, stack, verified_lasagna=None, verified_winding=None):
     validate_config(config)
     run = Path(run)
     run.mkdir(parents=True, exist_ok=True)
@@ -112,8 +112,11 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
     stride = config.get("stride", 1)
     chunk = config.get("chunk", 32)
     method = "external-afv" if config.get("fibres") else config.get("prediction", "classical")
-    surface = method != "classical" or bool(config.get("lasagna_input"))
+    surface_kind = effective_surface_model(config)
+    surface = surface_kind == "lasagna"
+    winding = surface_kind == "winding-surface"
     imported = None
+    winding_mod = None
     halo = 40
     core_size = 48 if method == "qual-v2" else 32
     shape = tuple(((hi - lo - 1) // stride + 1).tolist())
@@ -159,6 +162,18 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
         ready = lasagna.prepare(volume, run, config, geometry, stop, reader=imported)
         if ready["status"] == "PAUSED":
             return ready
+    elif winding:
+        from . import winding_surface as winding_mod
+
+        geometry["validity"]["filter_radius"] = 0
+        geometry["input_halo_voxels"] = (
+            0 if method in ("external-afv", "winding-surface") else halo
+        ) * stride
+        ready = winding_mod.prepare(
+            volume, run, config, geometry, stop, verified_source=verified_winding
+        )
+        if ready["status"] == "PAUSED":
+            return ready
     threshold = config.get("threshold")
     if method == "classical" and threshold is None:
         threshold_path = run / "THRESHOLD.json"
@@ -196,7 +211,7 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
         source=volume.identity,
         geometry=geometry,
         method=method,
-        model_sha256=None if method == "external-afv" else model_sha(method),
+        model_sha256=None if method in ("external-afv", "winding-surface") else model_sha(method),
         threshold=threshold,
         recipe="fractional-crossings-validity-v2",
         inference=dict(
@@ -215,6 +230,12 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
             surface_method="lasagna",
             lasagna_sha256=file_sha(run / "LASAGNA.json"),
             recipe="independent-lasagna-surface-v1",
+        )
+    elif winding:
+        identity.update(
+            surface_method="winding-surface",
+            winding_surface_sha256=file_sha(run / "WINDING_SURFACE.json"),
+            recipe="independent-winding-surface-v1",
         )
     maps = stack.enter_context(
         closing(Tiles(run / "maps", shape=shape, chunk=chunk, identity=identity))
@@ -237,7 +258,7 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
 
     def infer(ct):
         result = model.predict(ct) if model else (None, None)
-        if surface and model:
+        if (surface or winding) and model:
             valid = np.ones(ct.shape, bool) if invalid is None else ct != invalid
             tangent = np.asarray(result[1], np.float32) * spacing
             tangent /= np.maximum(np.linalg.norm(tangent, axis=-1, keepdims=True), 1e-12)
@@ -258,7 +279,7 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
             validity=ct != invalid if invalid is not None else None,
             device=config.get("device", "cpu"),
         )
-        if surface:
+        if surface or winding:
             arrays["fibre_support"] = arrays["support"].copy()
         if method == "qual-v2":
             arrays["probabilities"] = result[2]
@@ -309,8 +330,8 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
             return dict(status="PAUSED", new_tiles=completed)
         start, end = maps.box(key)
         existing = maps.has(key)
-        if method == "external-afv":
-            sha = digest([identity["lasagna_sha256"], key])
+        if method in ("external-afv", "winding-surface"):
+            sha = digest([identity["winding_surface_sha256" if winding else "lasagna_sha256"], key])
             arrays = {}
         elif model:
             a, b = lo // stride + start, lo // stride + end
@@ -373,6 +394,8 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
                     if imported
                     else lasagna.read_observations(run, geometry, start, end)
                 )
+        elif winding:
+            arrays.update(winding_mod.read_observations(run, geometry, start, end))
         stored.append((key, pool.submit(maps.store, key, arrays), dict(ct_sha256=sha)))
         publish(storing)
         if stop and stop():
@@ -391,13 +414,19 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
         identity=identity,
         tiles_sha256=binding,
         prediction=method,
-        surface_method="lasagna" if surface else "classical",
+        surface_method=surface_kind,
         fibre_method=method,
         source=volume.identity,
         model_sha256=identity["model_sha256"],
         status="PREPARED",
         physical_accuracy="UNVALIDATED",
         method_note=(
+            ("imported" if config.get("winding_tiles") else "pinned")
+            + " winding-surface observations"
+            + ("" if method == "winding-surface" else f" with {method} fibres")
+        )
+        if winding
+        else (
             ("imported" if config.get("lasagna_input") else "official")
             + " Lasagna surfaces with "
             + method
@@ -406,7 +435,7 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None):
         if surface
         else "classical CT threshold/structure-tensor baseline",
     )
-    if config.get("lasagna_input"):
+    if config.get("lasagna_input") or config.get("winding_tiles"):
         meta["surface_origin"] = "external"
     maps.close()
     return meta

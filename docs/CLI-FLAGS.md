@@ -109,6 +109,8 @@ request, `RUN.json` and every identity unchanged, and `null` in a file means off
 overrides. Validation refuses them with block pair scope, `field_scope supported` and
 `bounded_preparation` before any stage runs.
 
+`run`/`plan` settings for `winding_surface_model` (`--prediction winding-surface` or `--surface-model winding-surface`: `surface_model`, `winding_model_path`, `winding_tiles`, `winding_tile_size`, `winding_tile_stride`, `phase_pair_weight`, `max_phase_span_turns`, `embedding_pair_weight`, `embedding_min_cosine`, `afv_cut_phase_turns`, `afv_cut_min_cosine`, and `--field-orientation tile-sync`) are absent from `RUN.json` and plan identities when omitted. Tiling, model source, and AFV jump-cut thresholds (`afv_cut_phase_turns`, `afv_cut_min_cosine`) belong to `prepare`/`fibres` provenance and are immutable under `--reuse-from`, while `phase_pair_weight`, `max_phase_span_turns`, `embedding_pair_weight`, `embedding_min_cosine`, and `field_orientation` solve only the field stage and remain mutable across `--reuse-from` on imported `--winding-tiles` + `--fibres` donors.
+
 | Settings object | Accepted leaves to cover | Mapping/type contract |
 |---|---|---|
 | Prepared field geometry | `frame`, `voxel_um`, `grid.origin_xyz`, `grid.spacing_xyz`, `grid.shape_zyx`, `sheet_step`, `calibration` | Field strings/scales, XYZ numeric triples, integer ZYX triple; distinct from CT selected level |

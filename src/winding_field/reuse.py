@@ -20,11 +20,20 @@ FILES = ("PREPARED.json", "LASAGNA.json", "FIBRES.json", "source.sqlite", "produ
 BOUNDED_FILES = ("PREPARED.json", "FIBRES.json", "source.sqlite", "products.sqlite")
 
 
+def _is_winding_surface(root):
+    return (root / "WINDING_SURFACE.json").exists() or (root / "winding-surface-import").is_dir()
+
+
 def _import_directory(root):
-    for name in ("lasagna-import", "lasagna-source"):
+    candidates = (
+        ("winding-surface-import", "winding-surface-source")
+        if _is_winding_surface(root)
+        else ("lasagna-import", "lasagna-source")
+    )
+    for name in candidates:
         if (root / name).is_dir():
             return name
-    raise ValueError("reuse product directory missing or unsafe: lasagna-import")
+    raise ValueError("reuse product directory missing or unsafe: " + candidates[0])
 
 
 def _directories(root, bounded=False):
@@ -51,6 +60,10 @@ VARIABLE = set(EXECUTION) | {
     "field_orientation",
     "field_orientation_max_disagreement",
     "field_orientation_min_probes",
+    "phase_pair_weight",
+    "max_phase_span_turns",
+    "embedding_pair_weight",
+    "embedding_min_cosine",
     "sweeps",
     "maxiter",
     "rtol",
@@ -124,8 +137,14 @@ def validate_reuse_request(source: Path, config: dict, expected_sha: str) -> dic
         v.get("mode") == "reused" for v in state.get("stages", {}).values()
     ):
         raise ValueError("chained reuse unsupported; select the original producer run")
-    if any(not c.get("fibres") or not c.get("lasagna_input") for c in (old, config)):
-        raise ValueError("reuse supports imported Lasagna and AFV stages only")
+
+    def _has_imported_surface(c):
+        return bool(c.get("lasagna_input") or c.get("winding_tiles"))
+
+    if any(not c.get("fibres") or not _has_imported_surface(c) for c in (old, config)):
+        raise ValueError(
+            "reuse supports imported surface (Lasagna or winding-tiles) and AFV stages only"
+        )
     if old.get("bounded_preparation"):
         seal = _regular(source / "PREPARED_ASSET.json")
         if file_sha(seal) != state.get("prepared_asset_sha256"):
@@ -169,7 +188,21 @@ def reuse_stages(
         ):
             raise ValueError("reuse CT or preparation geometry changed")
         bounded = bool(state["config"].get("bounded_preparation"))
-        files = [_regular(source / name) for name in (BOUNDED_FILES if bounded else FILES)]
+        surface_receipt = "WINDING_SURFACE.json" if _is_winding_surface(source) else "LASAGNA.json"
+        files = [
+            _regular(source / name)
+            for name in (
+                BOUNDED_FILES
+                if bounded
+                else (
+                    "PREPARED.json",
+                    surface_receipt,
+                    "FIBRES.json",
+                    "source.sqlite",
+                    "products.sqlite",
+                )
+            )
+        ]
         for name in _directories(source, bounded):
             folder = source / name
             if folder.is_symlink() or not folder.is_dir():
@@ -304,7 +337,9 @@ def _validate_inventory(root, prepared, fibres, exports, volume):
             or not re.fullmatch("[0-9a-f]{64}", sha)
         ):
             raise ValueError("invalid reuse CT ledger entry")
-    if any(prefix + separator.join(map(str, key)) not in rows for key in itertools.product(*axes)):
+    if not _is_winding_surface(root) and any(
+        prefix + separator.join(map(str, key)) not in rows for key in itertools.product(*axes)
+    ):
         raise ValueError("incomplete reuse CT ledger")
     maps = json.loads((root / "maps/TILES.json").read_bytes())
     keys = [
@@ -314,12 +349,15 @@ def _validate_inventory(root, prepared, fibres, exports, volume):
         )
     ]
     imported = _import_directory(root)
+    surface_receipt = "WINDING_SURFACE.json" if _is_winding_surface(root) else "LASAGNA.json"
     expected = {
         "fibres/fibres.afv": "fibres",
-        "LASAGNA.json": "prepare",
+        surface_receipt: "prepare",
         "lasagna/surfaces.lasagna.json": "prepare",
         imported + "/IDENTITY.json": "prepare",
     }
+    if (root / "fibres/AFV_CUTS.json").is_file():
+        expected["fibres/AFV_CUTS.json"] = "fibres"
     for channel in ("presence", "nx", "ny", "grad_mag", "cos"):
         folder = "lasagna/surface_" + channel + ".ome.zarr/"
         expected.update({folder + name: "prepare" for name in (".zgroup", ".zattrs", "0/.zarray")})
