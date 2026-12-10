@@ -11,7 +11,7 @@ import resource
 import time
 from threading import Thread
 
-from ..spiral_sheets import prepare_spiral_piece
+from ..spiral_sheets import prepare_spiral_piece, publish_spiral_pieces
 
 
 def _exit_with_coordinator():
@@ -69,12 +69,13 @@ def export_turns(batch, render_argv, fill, *, parallel, workers, locks, trace):
         for name in batch.jobs:
             records[name], event = _prepare_turn(batch, name)
             trace[name] = {"prepare": event}
+        pieces = publish_spiral_pieces(batch, records)
         for name, piece in records.items():
             if piece["bundle"]:
                 levels[name], trace[name]["flatten_and_render"] = _measure(
                     _render_turn, render_argv(piece), None, None, piece, fill
                 )
-        return records, levels, 1
+        return pieces, levels, 1
 
     jobs = iter(batch.jobs)
     with ExitStack() as stack:
@@ -116,6 +117,8 @@ def export_turns(batch, render_argv, fill, *, parallel, workers, locks, trace):
                 result, trace[name][stage] = future.result()
                 if stage == "prepare":
                     records[name] = result
+                    if len(records) == len(batch.jobs):
+                        pieces = publish_spiral_pieces(batch, records)
                     if calibrating:
                         from ..tifxyz_runtime import memory_report
 
@@ -147,4 +150,4 @@ def export_turns(batch, render_argv, fill, *, parallel, workers, locks, trace):
                 else:
                     levels[name] = result
                 enqueue()
-    return records, {name: levels[name] for name in batch.jobs if name in levels}, width
+    return pieces, {name: levels[name] for name in batch.jobs if name in levels}, width
