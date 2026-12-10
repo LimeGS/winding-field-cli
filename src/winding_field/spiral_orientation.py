@@ -91,7 +91,7 @@ def resolve_orientation(
     left_handed_coordinates: bool | None = None,
     spiral_outward_sense: str | None = None,
 ) -> dict[str, Any]:
-    """Validate catalog orientation flags and refuse contradictions."""
+    """Validate catalog orientation flags, deriving default sense from volume flags when omitted."""
     for name, val in (
         ("z_direction_is_top_to_bottom", z_direction_is_top_to_bottom),
         ("left_handed_coordinates", left_handed_coordinates),
@@ -103,15 +103,8 @@ def resolve_orientation(
         sense = str(spiral_outward_sense).upper()
         if sense not in ("CW", "ACW"):
             raise ValueError("spiral_outward_sense must be 'CW' or 'ACW'")
-    if z_direction_is_top_to_bottom is not None and left_handed_coordinates is not None:
-        derived = spiral_outward_sense_for(z_direction_is_top_to_bottom, left_handed_coordinates)
-        if sense is not None and sense != derived:
-            raise ValueError(
-                f"spiral_outward_sense {sense!r} contradicts catalog orientation "
-                f"(z_direction_is_top_to_bottom={z_direction_is_top_to_bottom}, "
-                f"left_handed_coordinates={left_handed_coordinates} -> {derived!r})"
-            )
-        sense = derived
+    elif z_direction_is_top_to_bottom is not None and left_handed_coordinates is not None:
+        sense = spiral_outward_sense_for(z_direction_is_top_to_bottom, left_handed_coordinates)
     return dict(
         z_direction_is_top_to_bottom=z_direction_is_top_to_bottom,
         left_handed_coordinates=left_handed_coordinates,
@@ -135,6 +128,13 @@ def orientation_metadata(
     )
     if left_handed_coordinates is not None:
         out["left_handed_coordinates"] = left_handed_coordinates
+    if type(z_direction_is_top_to_bottom) is bool and type(left_handed_coordinates) is bool:
+        default_sense = spiral_outward_sense_for(
+            z_direction_is_top_to_bottom, left_handed_coordinates
+        )
+        if default_sense != outward_sense:
+            out["catalog_spiral_outward_sense"] = default_sense
+            out["sense_override"] = True
     return out
 
 
