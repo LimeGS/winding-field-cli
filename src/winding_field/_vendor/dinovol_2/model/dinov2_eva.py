@@ -9,7 +9,14 @@ from typing import Callable, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from timm.layers import trunc_normal_, use_fused_attn, DropPath, SwiGLU, GluMlp, Mlp
+from winding_field._vendor.dinovol_2.model._timm_layers import (
+    DropPath,
+    GluMlp,
+    Mlp,
+    SwiGLU,
+    trunc_normal_,
+    use_fused_attn,
+)
 from torch import nn
 from torch.nn import LayerNorm
 from torch.nn.attention import SDPBackend, sdpa_kernel

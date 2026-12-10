@@ -145,10 +145,12 @@ Source: <https://github.com/ScrollPrize/villa>, revision
 
 Ten pure-PyTorch inference modules for `AtlasWindingModel` (`vesuvius/src/vesuvius/neural_tracing/winding_models/`)
 and its DINOvol backbone (`dinovol/dinovol_2/`) are vendored under `winding_field._vendor`
-with namespace-import rewrites and empty package initializers only. Exact upstream
-and vendored file hashes are recorded in `provenance/winding-surface.json`.
-Upstream licenses: MIT (`licenses/villa-MIT.txt`), Apache-2.0 (`licenses/dinovol-Apache-2.0.txt`),
-and the DINOv3 License Agreement (`licenses/dinovol-DINOv3-LICENSE.txt`).
+with namespace-import rewrites, empty package initializers, and a small pure-PyTorch
+`_timm_layers.py` shim adapted from `timm.layers` (`licenses/dinovol-Apache-2.0.txt`) to
+avoid importing `torchvision`. Exact upstream and vendored file hashes are recorded in
+`provenance/winding-surface.json`. Upstream licenses: MIT (`licenses/villa-MIT.txt`),
+Apache-2.0 (`licenses/dinovol-Apache-2.0.txt`), and the DINOv3 License Agreement
+(`licenses/dinovol-DINOv3-LICENSE.txt`).
 
 The separately downloaded checkpoint (`scrollprize/winding_surface_model`, revision
 `dcd02fe36a8dcc9bdda35c8b0b70106681e73992`, file `atlas_joint_192_v4_step9000.pt`,

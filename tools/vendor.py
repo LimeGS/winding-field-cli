@@ -37,11 +37,29 @@ def write_package(path, data):
             parent = parent.parent
 
 
+_TIMM_LAYERS_IMPORT = (
+    "from timm.layers import trunc_normal_, use_fused_attn, DropPath, SwiGLU, GluMlp, Mlp"
+)
+_TIMM_SHIM_IMPORT = "\n".join(
+    [
+        "from winding_field._vendor.dinovol_2.model._timm_layers import (",
+        "    DropPath,",
+        "    GluMlp,",
+        "    Mlp,",
+        "    SwiGLU,",
+        "    trunc_normal_,",
+        "    use_fused_attn,",
+        ")",
+    ]
+)
+
+
 def _rewrite_vendor_imports(text):
     for pkg in ("vesuvius", "dinovol_2"):
         text = text.replace(f"from {pkg}.", f"from winding_field._vendor.{pkg}.")
         text = text.replace(f"from {pkg} ", f"from winding_field._vendor.{pkg} ")
         text = text.replace(f"import {pkg}.", f"import winding_field._vendor.{pkg}.")
+    text = text.replace(_TIMM_LAYERS_IMPORT, _TIMM_SHIM_IMPORT)
     return text
 
 
@@ -70,6 +88,10 @@ def vendor_winding_surface():
         write_package(ROOT / "src/winding_field/_vendor" / rel_dst, data)
         upstream_sha256[upstream] = hashlib.sha256(raw).hexdigest()
         vendored_sha256[rel_dst] = hashlib.sha256(data).hexdigest()
+    timm_shim = ROOT / "src/winding_field/_vendor/dinovol_2/model/_timm_layers.py"
+    vendored_sha256["dinovol_2/model/_timm_layers.py"] = hashlib.sha256(
+        timm_shim.read_bytes()
+    ).hexdigest()
     for upstream, dst_name in (
         ("dinovol/LICENSES/Apache-2.0.txt", "dinovol-Apache-2.0.txt"),
         ("dinovol/LICENSES/DINOv3-LICENSE.md", "dinovol-DINOv3-LICENSE.txt"),
@@ -87,7 +109,7 @@ def vendor_winding_surface():
                     "origin": "https://github.com/ScrollPrize/villa",
                     "revision": WINDING_SURFACE_PIN,
                     "license": "MIT (villa/dinovol), Apache-2.0 (DINOv2/dynamic-network-architectures), and DINOv3 License Agreement",
-                    "changes": "namespace imports only; empty package initializers",
+                    "changes": "namespace imports, pure-PyTorch _timm_layers shim avoiding torchvision, and empty package initializers",
                     "files": sorted(files),
                     "upstream_sha256": upstream_sha256,
                     "source_sha256": vendored_sha256,
