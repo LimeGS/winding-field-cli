@@ -357,15 +357,9 @@ def gather(
     return result
 
 
-def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Array]:
-    """Trilinear W, validity and ``|grad W|`` per world unit at world XYZ points.
-
-    ``source`` has ``origin``, ``spacing`` (XYZ), ``shape`` (ZYX) and ``read(lo, hi)`` like
-    ``FieldSource``. A sample needs its eight corner nodes valid, as in
-    ``spiral_crossings._trilinear``. Points are read in blocks of ``SAMPLE_BLOCK`` nodes.
-    The median of ``|grad W| / sheet_step`` over valid samples is the field's sheets per
-    unit length.
-    """
+def _sample_field(
+    source: Any, points: Any, *, with_gradient: bool = False
+) -> tuple[Array, NDArray[np.bool_], Array] | tuple[Array, NDArray[np.bool_], Array, Array]:
     points = _points(points)
     origin, spacing = np.asarray(source.origin, float), np.asarray(source.spacing, float)
     shape = np.asarray(source.shape, np.int64)
@@ -375,9 +369,12 @@ def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Ar
     base = np.zeros(nodes.shape, np.int64)
     base[inside] = np.minimum(np.floor(nodes[inside]).astype(np.int64), shape - 2)
     w, valid, slope = np.zeros(len(points)), np.zeros(len(points), bool), np.zeros(len(points))
+    grad = np.zeros((len(points), 3), dtype=np.float64) if with_gradient else None
     block = base // SAMPLE_BLOCK
     order = np.flatnonzero(inside)
     if len(order) == 0:
+        if with_gradient:
+            return w, valid, slope, grad
         return w, valid, slope
     order = order[np.lexsort(block[order].T[::-1])]
     cuts = np.flatnonzero(np.r_[True, np.any(np.diff(block[order], axis=0) != 0, axis=1), True])
@@ -402,10 +399,36 @@ def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Ar
         d_y = _bilinear(corner[:, 1] - corner[:, 0], fz, fx) / spacing[1]
         d_z = _bilinear(corner[1] - corner[0], fy, fx) / spacing[2]
         slope[rows] = np.sqrt(d_x**2 + d_y**2 + d_z**2)
+        if with_gradient:
+            grad[rows, 0] = d_x
+            grad[rows, 1] = d_y
+            grad[rows, 2] = d_z
         valid[rows] = good
     w[~valid] = 0.0
     slope[~valid] = 0.0
+    if with_gradient:
+        grad[~valid] = 0.0
+        return w, valid, slope, grad
     return w, valid, slope
+
+
+def sample_field(source: Any, points: Any) -> tuple[Array, NDArray[np.bool_], Array]:
+    """Trilinear W, validity and ``|grad W|`` per world unit at world XYZ points.
+
+    ``source`` has ``origin``, ``spacing`` (XYZ), ``shape`` (ZYX) and ``read(lo, hi)`` like
+    ``FieldSource``. A sample needs its eight corner nodes valid, as in
+    ``spiral_crossings._trilinear``. Points are read in blocks of ``SAMPLE_BLOCK`` nodes.
+    The median of ``|grad W| / sheet_step`` over valid samples is the field's sheets per
+    unit length.
+    """
+    return _sample_field(source, points, with_gradient=False)
+
+
+def sample_field_gradient(
+    source: Any, points: Any
+) -> tuple[Array, NDArray[np.bool_], Array, Array]:
+    """Like :func:`sample_field`, plus the trilinear gradient ``[dW/dx, dW/dy, dW/dz]``."""
+    return _sample_field(source, points, with_gradient=True)
 
 
 def _bilinear(corner: Any, first: Any, second: Any) -> Any:
@@ -567,7 +590,7 @@ def _edges(active: NDArray[np.bool_], column: NDArray[np.int64]) -> sparse.csr_m
     )
 
 
-def _irls(design, s, piece, penalty, delta):
+def _irls(design, s, piece, penalty, delta, prior=None):
     """Huber IRLS for ``s + design @ c - m[piece]``; returns c, residuals and iterations."""
     count, unknowns = design.shape
     constants = sparse.csr_matrix(
@@ -579,7 +602,7 @@ def _irls(design, s, piece, penalty, delta):
         penalty = sparse.block_diag(
             [penalty, sparse.csr_matrix((constants.shape[1],) * 2)], format="csr"
         )
-    weights = np.ones(count)
+    weights = np.ones(count) if prior is None else prior.copy()
     previous = None
     for iteration in range(1, IRLS_ITERATIONS + 1):
         weighted = system.T @ sparse.diags(weights)
@@ -597,7 +620,8 @@ def _irls(design, s, piece, penalty, delta):
         if previous is not None and np.max(np.abs(value - previous)) <= IRLS_TOLERANCE:
             return solution[:unknowns], residual, iteration
         previous = value
-        weights = np.minimum(1.0, delta / np.maximum(np.abs(residual), delta))
+        huber = np.minimum(1.0, delta / np.maximum(np.abs(residual), delta))
+        weights = huber if prior is None else prior * huber
     raise ValueError(f"correction fit did not converge in {IRLS_ITERATIONS} iterations")
 
 
@@ -620,6 +644,7 @@ def fit(
     smoothness: float = SMOOTHNESS,
     support_weight: float = SUPPORT_WEIGHT,
     gradient_cap: float = GRADIENT_CAP,
+    sample_weights: Any = None,
 ) -> Fit:
     """Fit ``c`` to training samples; refuse when ``|grad c|`` exceeds the cap.
 
@@ -636,6 +661,11 @@ def fit(
         raise ValueError("correction fit has no samples")
     if not (np.isfinite(samples.s).all() and np.isfinite(points).all()):
         raise ValueError("correction samples must be finite")
+    prior = None
+    if sample_weights is not None:
+        prior = np.asarray(sample_weights, dtype=np.float64)
+        if prior.shape != piece.shape or not np.isfinite(prior).all() or not np.all(prior > 0):
+            raise ValueError("sample_weights must be finite and positive, one per sample")
     starts = _starts(piece)
     if np.any(np.diff(piece) < 0) or np.any(np.diff(np.r_[starts, len(piece)]) < 2):
         raise ValueError("samples must be grouped in pieces of at least two")
@@ -651,6 +681,8 @@ def fit(
         irls_tolerance=IRLS_TOLERANCE,
         ridge=RIDGE,
     )
+    if prior is not None:
+        settings["sample_weights"] = "provided"
     low, high = points.min(axis=0), points.max(axis=0)
     if model == "affine":
         if spacing is not None:
@@ -658,7 +690,9 @@ def fit(
         reference = points.mean(axis=0)
         scale = float(max(np.max(high - low) / 2, np.finfo(float).tiny))
         frame = dict(reference=reference, scale=scale)
-        solution, residual, iterations = _irls(_design(model, points, frame), s, piece, None, delta)
+        solution, residual, iterations = _irls(
+            _design(model, points, frame), s, piece, None, delta, prior=prior
+        )
         gradient = solution / scale
         fitted = Model(
             model,
@@ -679,7 +713,11 @@ def fit(
         shape = tuple(int(v) for v in np.maximum(np.ceil(high / spacing) - first + 1, 2))
         frame = dict(origin=first * spacing, spacing=spacing, shape=shape)
         design = _design(model, points, frame)
-        weight = np.asarray(design.sum(axis=0)).ravel()
+        weight = (
+            np.asarray(design.T @ prior).ravel()
+            if prior is not None
+            else np.asarray(design.sum(axis=0)).ravel()
+        )
         active = weight > 0
         support = (weight >= support_weight).reshape(shape)
         if not support.any():
@@ -687,7 +725,12 @@ def fit(
         column = np.cumsum(active) - 1
         edges = _edges(active.reshape(shape), column)
         solution, residual, iterations = _irls(
-            design[:, np.flatnonzero(active)], s, piece, smoothness * (edges.T @ edges), delta
+            design[:, np.flatnonzero(active)],
+            s,
+            piece,
+            smoothness * (edges.T @ edges),
+            delta,
+            prior=prior,
         )
         c = np.zeros(active.size)
         c[active] = solution
