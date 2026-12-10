@@ -551,3 +551,29 @@ def test_controller_over_budget_is_not_ignored_when_worker_finishes(tmp_path, mo
         None,
     )
     assert result["status"] == "BLOCKED" and result["reasons"][0]["code"] == "MEMORY_BUDGET"
+
+
+@pytest.mark.parametrize("damage", [None, "membership", "root", "duplicate", "limit", "mountinfo"])
+def test_colab_observes_only_the_attested_bounded_leaf(tmp_path, monkeypatch, damage):
+    import os
+    from winding_field import tifxyz_runtime as runtime
+
+    label = "/../../jupyter-children"
+    proc, groups, _, _, _ = memory_namespace(tmp_path, v1=False, membership=label, mount_root="/")
+    leaf = tmp_path / "jupyter-children"
+    leaf.mkdir()
+    monkeypatch.setattr(runtime, "COLAB_LEAF", leaf)
+    (leaf / "memory.max").write_text("max" if damage == "limit" else "3000")
+    (leaf / "memory.current").write_text("1000")
+    (leaf / "cgroup.procs").write_text("0" if damage == "membership" else str(os.getpid()))
+    info = proc / "self/mountinfo"
+    name = "/unrelated" if damage == "root" else label
+    mount = f"13 1 0:32 {name} {leaf} ro - cgroup2 cgroup rw\n"
+    info.write_text(info.read_text() + mount * (2 if damage == "duplicate" else 1))
+    if damage == "mountinfo":
+        info.unlink()
+    report = runtime.memory_report(proc, groups)
+    assert report["known"] is (damage is None)
+    assert report["effective_headroom_bytes"] == (2000 if damage is None else 0)
+    if damage is None:
+        assert report["bounds"][0]["path"] == str(leaf)

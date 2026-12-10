@@ -91,6 +91,22 @@ def test_every_piece_gets_one_row_and_the_receipt_lists_them_in_order(tmp_path, 
     assert {c[1] for c in charts} == set(components)
 
 
+def test_sheet_uv_reuses_the_committed_chart_payload(tmp_path, seeded_solve):
+    from winding_field.native_store import Journal
+    from winding_field.native_render import _geometry_sha
+
+    root = bundle(tmp_path, *pieces(count=2))
+    run(tmp_path, root, "out")
+    with Journal(tmp_path / "out", {"source": "out"}) as store:
+        rows = store.db.execute("SELECT name,uv_path FROM charts WHERE status='MAPPED'").fetchall()
+        assert rows
+        for name, path in rows:
+            assert path == f"charts/{name}.npz"
+            assert np.isfinite(store.load_arrays(path)["uv"]).all()
+        assert not list((store.root / "uv").glob("*.npz"))
+        assert len(_geometry_sha(store)) == 64
+
+
 def uneven_pieces(sizes=(5, 5, 9, 5, 4)):
     """Separate square pieces; the largest is neither the first nor the last."""
     vertices, faces, used = [], [], 0
