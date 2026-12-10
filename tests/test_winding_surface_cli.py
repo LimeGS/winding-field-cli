@@ -3,6 +3,8 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -107,6 +109,33 @@ def test_vendored_winding_surface_provenance_and_encoder(tmp_path, monkeypatch):
     assert 0.0 <= float(pred["surface_prob"].min()) <= float(pred["surface_prob"].max()) <= 1.0
     np.testing.assert_allclose(np.linalg.norm(pred["normal_xyz"], axis=-1), 1.0, atol=1e-5)
     np.testing.assert_allclose(np.linalg.norm(pred["embedding"], axis=-1), 1.0, atol=1e-5)
+
+    isolated_check = "\n".join(
+        [
+            "import sys",
+            "class _BlockTimmTorchvision:",
+            "    def find_spec(self, fullname, path=None, target=None):",
+            "        if fullname == 'torchvision' or fullname.startswith('torchvision.') or fullname == 'timm' or fullname.startswith('timm.'):",
+            "            raise RuntimeError('operator torchvision::nms does not exist')",
+            "sys.meta_path.insert(0, _BlockTimmTorchvision())",
+            "import torch",
+            "from winding_field._vendor.dinovol_2.model._timm_layers import DropPath, GluMlp, Mlp, SwiGLU, trunc_normal_, use_fused_attn",
+            "from winding_field._vendor.vesuvius.neural_tracing.winding_models.atlas_winding.model import AtlasWindingModel",
+            "assert 'torchvision' not in sys.modules and 'timm' not in sys.modules",
+            "_ = use_fused_attn()",
+            "trunc_normal_(torch.empty(2, 2))",
+            "x = torch.randn(2, 8)",
+            "assert SwiGLU(8, 16)(x).shape == (2, 8)",
+            "assert GluMlp(8, 16, gate_last=False)(x).shape == (2, 8)",
+            "assert Mlp(8, 16)(x).shape == (2, 8)",
+            "assert DropPath(0.0)(x).shape == (2, 8)",
+            "m = AtlasWindingModel(embed_dim=8, trainable_blocks=0, grad_checkpointing=False, pretrained=False, token_refine_dilations=(), half_res_winding_heads=False).eval()",
+            "out = m.forward_with_features(torch.zeros(1, 1, 16, 16, 16), allow_grad=False)",
+            "assert set(out) >= {'band', 'normal', 'phase', 'embedding'}",
+            "assert 'torchvision' not in sys.modules and 'timm' not in sys.modules",
+        ]
+    )
+    subprocess.run([sys.executable, "-c", isolated_check], check=True)
 
 
 def test_winding_surface_single_command_e2e_and_resume(tmp_path, monkeypatch, capsys):
