@@ -104,7 +104,7 @@ def tifxyz_exit_code(result):
 def dependency_preflight(config):
     """Inspect selected inference dependencies without installation or model execution."""
     from . import lasagna, models
-    from .config import validate_config
+    from .config import effective_surface_model, validate_config
 
     config = dict(config, prediction=config.get("prediction") or "qual-v2")
     validate_config(config)
@@ -112,9 +112,12 @@ def dependency_preflight(config):
         name: dict(status="NOT_REQUIRED")
         for name in ("lasagna_runtime", "lasagna_checkpoint", "fibre_checkpoint")
     }
+    surface = effective_surface_model(config)
     weights = []
-    if not config.get("lasagna_input") and (
-        config.get("fibres") or config["prediction"] != "classical"
+    if (
+        surface == "lasagna"
+        and not config.get("lasagna_input")
+        and (config.get("fibres") or config["prediction"] != "classical")
     ):
         python = str(
             Path(config.get("lasagna_python") or lasagna.DEFAULT_PYTHON).expanduser().absolute()
@@ -129,7 +132,14 @@ def dependency_preflight(config):
             runtime.update(status="INCOMPATIBLE", error=str(error))
         checks["lasagna_runtime"] = runtime
         weights.append(("lasagna_checkpoint", "lasagna", config.get("lasagna_model_path")))
-    if not config.get("fibres") and config["prediction"] != "classical":
+    if surface == "winding-surface":
+        if config.get("winding_tiles"):
+            checks["winding_surface_checkpoint"] = dict(status="NOT_REQUIRED")
+        else:
+            weights.append(
+                ("winding_surface_checkpoint", "winding-surface", config.get("winding_model_path"))
+            )
+    if not config.get("fibres") and config["prediction"] in ("sd2", "qual-v2"):
         weights.append(("fibre_checkpoint", config["prediction"], config.get("model_path")))
     for name, prediction, path in weights:
         check = dict(prediction=prediction)
@@ -297,15 +307,15 @@ def main(argv=None):
         )
         p.add_argument(
             "--prediction",
-            choices=["classical", "sd2", "qual-v2"],
+            choices=["classical", "sd2", "qual-v2", "winding-surface"],
             default="qual-v2",
-            help="fibre predictor (default: qual-v2); learned predictors use Lasagna surfaces, classical uses CT intensity",
+            help="fibre/surface predictor (default: qual-v2); winding-surface predicts sheet surfaces, normals, phase and embeddings directly; learned fibre predictors use Lasagna surfaces, classical uses CT intensity",
         )
         p.add_argument("--model-path", help="local checkpoint for the selected fibre predictor")
         p.add_argument(
             "--device",
             default="auto",
-            help="PyTorch prediction/field device: auto (default) selects usable CUDA, then MPS, then CPU; or an explicit device such as cpu or cuda:0",
+            help="PyTorch prediction/field device: auto (default) selects usable CUDA, then MPS, then CPU; or an explicit device such as cuda:0 or cpu",
         )
         p.add_argument("--fibres", help="external AFV; replaces fibre inference/tracing")
         p.add_argument("--fibres-geometry", help="explicit AFV XYZ-to-world geometry JSON")
@@ -340,6 +350,70 @@ def main(argv=None):
         )
         p.add_argument(
             "--lasagna-geometry", help="explicit Lasagna base-grid XYZ-to-world geometry JSON"
+        )
+        p.add_argument(
+            "--surface-model",
+            choices=["lasagna", "winding-surface"],
+            default=argparse.SUPPRESS,
+            help="override surface model backend (lasagna or winding-surface)",
+        )
+        p.add_argument(
+            "--winding-model-path",
+            default=argparse.SUPPRESS,
+            help="local pinned winding-surface checkpoint",
+        )
+        p.add_argument(
+            "--winding-tiles",
+            default=argparse.SUPPRESS,
+            help="external precomputed winding-surface tile manifest JSON; skips model inference",
+        )
+        p.add_argument(
+            "--winding-tile-size",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="winding-surface inference cube size in voxels, 16..512 (default: 192)",
+        )
+        p.add_argument(
+            "--winding-tile-stride",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="winding-surface inference stride in voxels, 8..tile-size-1 (default: 128)",
+        )
+        p.add_argument(
+            "--phase-pair-weight",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="weight on short-range Δφ phase constraints in the field solve (default: 1.0)",
+        )
+        p.add_argument(
+            "--max-phase-span-turns",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="maximum reliable phase span in turns, in (0, 6] (default: 5.5)",
+        )
+        p.add_argument(
+            "--embedding-pair-weight",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="weight on intra-sheet embedding similarity constraints (default: 0.5)",
+        )
+        p.add_argument(
+            "--embedding-min-cosine",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="minimum embedding cosine similarity for intra-sheet pairs, in [-1, 1] (default: 0.85)",
+        )
+        p.add_argument(
+            "--afv-cut-phase-turns",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="cut AFV polylines where Δφ jump exceeds this many turns (default: 0.45)",
+        )
+        p.add_argument(
+            "--afv-cut-min-cosine",
+            type=float,
+            default=argparse.SUPPRESS,
+            help="cut AFV polylines where embedding cosine falls below this threshold (default: 0.25)",
         )
         from .input_settings import import_arguments
 
@@ -581,12 +655,12 @@ def main(argv=None):
         )
         p.add_argument(
             "--field-orientation",
-            choices=["radial", "prior-gradient"],
+            choices=["radial", "prior-gradient", "tile-sync"],
             default=argparse.SUPPRESS,
-            help="how sheet normals are signed outward: radial (default) from the calibration "
-            "centre; prior-gradient from --field-prior's gradient where the prior is supported "
-            "(radial elsewhere), for flattened scrolls whose sheets near the pressed core are "
-            "nearly perpendicular to the radial direction",
+            help="how sheet normals are signed outward: radial (default for Lasagna/classical) "
+            "from the calibration centre; tile-sync (default for winding-surface) keeps "
+            "synchronized tile normal signs; prior-gradient from --field-prior's gradient "
+            "where supported (radial elsewhere)",
         )
         p.add_argument(
             "--field-orientation-max-disagreement",
@@ -1419,8 +1493,24 @@ def main(argv=None):
     p = sub.add_parser("doctor", help="report CLI runtime; selected inference checks are read-only")
     p.add_argument(
         "--prediction",
-        choices=["classical", "sd2", "qual-v2"],
-        help="check dependencies for this fibre predictor without downloads/inference",
+        choices=["classical", "sd2", "qual-v2", "winding-surface"],
+        help="check dependencies for this predictor without downloads/inference",
+    )
+    p.add_argument(
+        "--surface-model",
+        choices=["lasagna", "winding-surface"],
+        default=argparse.SUPPRESS,
+        help="override surface model backend to check",
+    )
+    p.add_argument(
+        "--winding-model-path",
+        default=argparse.SUPPRESS,
+        help="local pinned winding-surface checkpoint to verify",
+    )
+    p.add_argument(
+        "--winding-tiles",
+        default=argparse.SUPPRESS,
+        help="imported winding-surface tile manifest; no model checkpoint required",
     )
     p.add_argument(
         "--lasagna-python",
@@ -1437,7 +1527,7 @@ def main(argv=None):
     p.add_argument("--path", help="checkpoint destination; default: model cache")
     p.add_argument(
         "--prediction",
-        choices=["qual-v2", "sd2", "lasagna"],
+        choices=["qual-v2", "sd2", "lasagna", "winding-surface"],
         default="qual-v2",
         help="checkpoint to download (default: qual-v2)",
     )
@@ -1465,6 +1555,8 @@ def main(argv=None):
             "lasagna_geometry",
             "lasagna_input",
             "lasagna_python",
+            "winding_model_path",
+            "winding_tiles",
             "path",
             "field_config",
             "flattening_config",
@@ -1623,6 +1715,8 @@ def main(argv=None):
                 "fibres_geometry",
                 "lasagna_model_path",
                 "lasagna_geometry",
+                "winding_model_path",
+                "winding_tiles",
             ):
                 if config.get(key) and not isinstance(config[key], dict):
                     config[key] = str(Path(config[key]).expanduser().resolve())

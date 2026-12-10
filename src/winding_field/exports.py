@@ -79,7 +79,7 @@ def export_lasagna(run, stop=None, *, workers=1, reserve_bytes=0):
         )["workers"]
     pending = 0
     started = time.monotonic()
-    external = meta.get("fibre_method") == "external-afv"
+    external = meta.get("fibre_method") in ("external-afv", "winding-surface")
     names = _lasagna_names(meta, external)
     for name in names:
         folder = root / (name + ".ome.zarr")
@@ -184,7 +184,7 @@ def export_lasagna(run, stop=None, *, workers=1, reserve_bytes=0):
         channels = ["presence", "nx", "ny"]
         if kind == "surfaces":
             channels.append("grad_mag")
-            if meta.get("surface_method") == "lasagna":
+            if meta.get("surface_method") in ("lasagna", "winding-surface"):
                 channels.append("cos")
         groups = {
             name: dict(zarr=prefix + name + ".ome.zarr/0", scaledown=0, channels=[name])
@@ -218,7 +218,7 @@ def _lasagna_names(meta, external):
         "surface_ny",
         "surface_grad_mag",
     ]
-    if meta.get("surface_method") == "lasagna":
+    if meta.get("surface_method") in ("lasagna", "winding-surface"):
         names.append("surface_cos")
     return names
 
