@@ -785,7 +785,7 @@ def main(argv=None):
     p = sub.add_parser("extract-range", help="extract a calibrated continuous W range")
     p.add_argument("--config", help="optional immutable field/geometry/umbilicus recipe JSON")
     from .cli_settings import correction_arguments, field_arguments
-    from .export_settings import flattening_arguments, auto_float
+    from .export_settings import flattening_arguments, auto_float, auto_or_float
 
     field_arguments(p)
     group = p.add_argument_group("range overrides", argument_default=argparse.SUPPRESS)
@@ -930,7 +930,11 @@ def main(argv=None):
         type=float,
         help="raw field units per turn of the spiral (default: geometry sheet_step)",
     )
-    group.add_argument("--phase", type=float, help="level offset in [0,1): s = k + phase (0.5)")
+    group.add_argument(
+        "--phase",
+        type=auto_or_float,
+        help="level offset in [0,1): s = k + phase (0.5), or 'auto' from CT (--source/--scroll)",
+    )
     group.add_argument("--nth", type=int, help="theta columns per turn (6400)")
     group.add_argument(
         "--min-area-mm2", type=float, help="drop isosurface components smaller than this (1.0)"
@@ -950,6 +954,87 @@ def main(argv=None):
         metavar=("X", "Y", "Z"),
         help="origin in micrometres subtracted before dividing by --output-voxel-um (0 0 0)",
     )
+    group.add_argument(
+        "--splice-erosion-cells",
+        type=int,
+        help="boundary cells eroded from verified splice patches (1)",
+    )
+    group.add_argument(
+        "--splice-max-distance-um",
+        type=float,
+        help="maximum 3D distance in um between a patch quad and a turn (150)",
+    )
+    group.add_argument(
+        "--splice-min-quad-fraction",
+        type=float,
+        help="minimum satisfied quad share for a patch component to splice (0.90)",
+    )
+    group.add_argument(
+        "--splice-blend-cells",
+        type=int,
+        help="grid cells of cosine feathering collar outside spliced patches (16)",
+    )
+    group.add_argument(
+        "--turns-per-sheet",
+        type=int,
+        help="consecutive turns combined into each sheet across theta=0 seams (1)",
+    )
+    group.add_argument(
+        "--grid-layout",
+        choices=("spiral", "catalog"),
+        help="tifxyz axis convention: spiral (increasing theta, Z) or catalog "
+        "(row 0 = scroll top, col 0 = outermost)",
+    )
+    group.add_argument(
+        "--z-direction-is-top-to-bottom",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether field Z increases from scroll top to bottom",
+    )
+    group.add_argument(
+        "--left-handed-coordinates",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether the scroll volume uses left-handed coordinates",
+    )
+    group.add_argument(
+        "--spiral-outward-sense",
+        choices=("CW", "ACW"),
+        help="outward spiral sense viewed from scroll top (CW or ACW)",
+    )
+    group.add_argument(
+        "--surface-side",
+        choices=("mid", "recto", "verso"),
+        help="target physical surface: mid (default), recto (-0.5*hv_offset_sheets), or verso (+0.5*hv_offset_sheets)",
+    )
+    group.add_argument(
+        "--hv-offset-sheets",
+        type=float,
+        help="signed H-to-V sheet offset in sheets for --surface-side recto/verso",
+    )
+    p.add_argument(
+        "--splice-patches",
+        nargs="+",
+        metavar="DIR",
+        help="verified tifxyz patch directory (or parent of patches) written onto turns_spliced/",
+    )
+    p.add_argument(
+        "--splice-patches-voxel-um",
+        type=float,
+        help="voxel size in um of --splice-patches XYZ (default: patch meta or geometry)",
+    )
+    p.add_argument(
+        "--splice-patches-origin-xyz-um",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="origin in um added before scaling --splice-patches (default: patch meta or 0 0 0)",
+    )
+    p.add_argument("--source", help="CT Zarr path or URL for --phase auto")
+    p.add_argument("--level", type=int, default=0, help="CT pyramid level")
+    p.add_argument("--voxel-um", type=float, help="CT voxel size when the Zarr has no units")
+    p.add_argument("--scroll", help="public catalog scroll identifier")
+    p.add_argument("--scan", help="public catalog scan identifier")
+    p.add_argument("--offline", action="store_true", help="disable network catalog access")
+    p.add_argument("--cache", help="catalog or CT cache directory")
     p.add_argument("--turns", nargs=2, type=int, required=True, metavar=("K0", "K1"))
     p.add_argument("--workers", type=int, default=1, help="parallel jobs (processes)")
     p.add_argument("--keep-pieces", action="store_true", help="keep per-slab pieces")
@@ -961,10 +1046,10 @@ def main(argv=None):
         help="fit and score a slow drift correction of the field from AFV fibres",
         description="Fit c(x) in sheets so that S + c stays constant along fibres "
         "(S = W/sheet_step - h*theta/2pi): train on even fibre ids, score on odd ids (median "
-        "|dS| at arclength lags, bootstrap over fibres). Writes OUTPUT/CORRECTION.json (+ "
-        "c.npy, support.npy) with status GAIN or NO_GAIN and OUTPUT/SATISFACTION.json (held-"
-        "out fibres before/after). Bound to the field, geometry, umbilicus, handedness and "
-        "sheet_step; pass it to extract-spiral or extract-range with --correction.",
+        "|dS| at arclength lags, bootstrap over fibres), optionally anchored with "
+        "--verified-patches. Writes OUTPUT/CORRECTION.json (+ c.npy, support.npy) with status "
+        "GAIN or NO_GAIN and OUTPUT/SATISFACTION.json. Bound to the field, geometry, umbilicus, "
+        "handedness and sheet_step; pass it to extract-spiral or extract-range with --correction.",
     )
     p.add_argument("--config", help="field/geometry/umbilicus recipe JSON (extract-spiral format)")
     field_arguments(p)
@@ -978,7 +1063,7 @@ def main(argv=None):
         type=float,
         help="raw field units per sheet; must equal the one extraction will use",
     )
-    p.add_argument("--fibres-afv", required=True, help="AFV fibres (one chain per fibre id)")
+    p.add_argument("--fibres-afv", help="AFV fibres (one chain per fibre id)")
     p.add_argument(
         "--fibres-afv-geometry",
         help="JSON with origin_xyz_um and spacing_xyz_um of the AFV points (default: its frame)",
@@ -986,7 +1071,25 @@ def main(argv=None):
     p.add_argument(
         "--fibre-family",
         default="H",
-        help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
+        help="AFV family to use (H: along the sheet; HV: H and V together; 'all' for every fibre)",
+    )
+    p.add_argument(
+        "--verified-patches",
+        nargs="+",
+        metavar="DIR",
+        help="verified tifxyz patch directory (or parent of patches) anchoring c(x)",
+    )
+    p.add_argument(
+        "--verified-patches-voxel-um",
+        type=float,
+        help="voxel size in um of --verified-patches XYZ (default: patch meta or geometry)",
+    )
+    p.add_argument(
+        "--verified-patches-origin-xyz-um",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="origin in um added before scaling --verified-patches (default: patch meta or 0 0 0)",
     )
     fit = p.add_argument_group("correction settings", argument_default=argparse.SUPPRESS)
     fit.add_argument("--model", choices=("affine", "lattice"), help="c(x) model (lattice)")
@@ -1003,8 +1106,18 @@ def main(argv=None):
         ("decision_lag_um", float, "arclength lag of the GAIN decision (2000)"),
         ("max_lattice_nodes", int, "refuse a larger lattice (20000)"),
         ("bootstrap", int, "bootstrap replicates (1000)"),
+        ("patch_step_um", float, "verified-patch subsampling spacing (200)"),
+        ("patch_erosion_cells", int, "boundary cells eroded from verified patches (2)"),
+        ("patch_weight", float, "IRLS prior weight per verified-patch sample (4.0)"),
+        ("hv_pair_radius_um", float, "search radius in um for pairing H and V fibres (200)"),
+        ("min_hv_pairs", int, "minimum H/V pairs for --hv-offset-um auto (12)"),
     ):
         fit.add_argument("--" + name.replace("_", "-"), type=kind, help=text)
+    fit.add_argument(
+        "--hv-offset-um",
+        type=auto_or_float,
+        help="physical H-to-V sheet offset in um, or 'auto' from training fibres",
+    )
     fit.add_argument(
         "--lags-um", nargs="+", type=float, help="arclength lags scored (1000 2000 4000)"
     )
@@ -1014,9 +1127,9 @@ def main(argv=None):
         help="measure the umbilicus; estimate handedness and field units per sheet for extract-spiral",
         description="Measure what extract-spiral needs: the umbilicus from the field (core "
         "centroid per plane, smoothed in Z), the handedness and field units per turn from "
-        "fibres (optional), and field units per sheet from CT pitch along radial rays "
-        "(optional). Writes OUTPUT/recipe.json (an extract-spiral --config) and "
-        "OUTPUT/SPIRAL-CALIBRATION.json. The phase is not measured.",
+        "fibres (optional), and field units per sheet, phase and H/V offset from CT and "
+        "fibres (optional). Writes OUTPUT/recipe.json (an extract-spiral --config) and "
+        "OUTPUT/SPIRAL-CALIBRATION.json.",
     )
     p.add_argument("--config", help="field/geometry JSON (extract-spiral --config format)")
     field_arguments(p)
@@ -1037,10 +1150,25 @@ def main(argv=None):
     given.add_argument(
         "--calibrated-sheet-step", type=float, help="field units per sheet for the recipe"
     )
+    given.add_argument(
+        "--z-direction-is-top-to-bottom",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether field Z increases from scroll top to bottom",
+    )
+    given.add_argument(
+        "--left-handed-coordinates",
+        action=argparse.BooleanOptionalAction,
+        help="catalog orientation: whether the scroll volume uses left-handed coordinates",
+    )
+    given.add_argument(
+        "--spiral-outward-sense",
+        choices=("CW", "ACW"),
+        help="outward spiral sense viewed from scroll top (CW or ACW)",
+    )
     p.add_argument(
         "--apply-estimates",
         action="store_true",
-        help="write usable CT/fibre estimates of sheet_step and handedness into recipe.json",
+        help="write usable CT/fibre estimates of sheet_step, handedness, phase and hv_offset_sheets into recipe.json",
     )
     p.add_argument("--fibres-afv", help="AFV fibres: handedness and field units per turn")
     p.add_argument(
@@ -1050,9 +1178,17 @@ def main(argv=None):
     p.add_argument(
         "--fibre-family",
         default="H",
-        help="AFV family to use (H: along the sheet around the axis; 'all' for every fibre)",
+        help="AFV family to use (H: along the sheet; HV: H and V together; 'all' for every fibre)",
     )
     p.add_argument("--source", help="CT Zarr: field units per sheet from the CT sheet pitch")
+    p.add_argument("--scroll", help="public catalog scroll identifier for CT and orientation")
+    p.add_argument("--scan", help="public catalog scan identifier")
+    p.add_argument("--offline", action="store_true", help="disable network catalog/CT access")
+    p.add_argument(
+        "--no-ct",
+        action="store_true",
+        help="skip CT measurement (use --scroll only for catalog orientation)",
+    )
     p.add_argument("--level", type=int, default=0, help="CT pyramid level")
     p.add_argument("--voxel-um", type=float, help="CT voxel size when the Zarr has no units")
     p.add_argument("--cache", help="CT cache directory")
@@ -1068,9 +1204,12 @@ def main(argv=None):
         ("ct_window_um", float, "ray window for one pitch and slope (2000)"),
         ("min_pitch_um", float, "smallest sheet pitch searched (60)"),
         ("max_pitch_um", float, "largest sheet pitch searched (400)"),
+        ("hv_pair_radius_um", float, "search radius in um for pairing H and V fibres (200)"),
+        ("min_hv_pairs", int, "minimum H/V fibre pairs for automatic offset (12)"),
     ):
         calibration.add_argument("--" + name.replace("_", "-"), type=kind, help=text)
     p.add_argument("--output", required=True, help="directory for recipe.json and the report")
+    correction_arguments(p)
     p = sub.add_parser("join-ranges", help="join compatible contiguous continuous ranges exactly")
     p.add_argument("inputs", nargs="+")
     p.add_argument("--output", required=True)
@@ -1319,6 +1458,8 @@ def main(argv=None):
             "fibres_afv",
             "fibres_afv_geometry",
             "correction",
+            "verified_patches",
+            "splice_patches",
             "support_mask",
             "lasagna_model_path",
             "lasagna_geometry",
@@ -1611,9 +1752,56 @@ def main(argv=None):
                 "turns_per_job",
                 "output_voxel_um",
                 "output_origin_xyz_um",
+                "turns_per_sheet",
+                "grid_layout",
+                "z_direction_is_top_to_bottom",
+                "left_handed_coordinates",
+                "spiral_outward_sense",
+                "surface_side",
+                "hv_offset_sheets",
             ):
                 if key in vars(args):
                     request[key] = vars(args)[key]
+            selected = None
+            if args.scroll:
+                selected = resolve_source(
+                    args.scroll,
+                    None,
+                    args.scan,
+                    cache=args.cache,
+                    offline=args.offline,
+                )
+                has_orient_or_catalog = request.get("grid_layout") == "catalog" or any(
+                    k in request
+                    for k in (
+                        "z_direction_is_top_to_bottom",
+                        "left_handed_coordinates",
+                        "spiral_outward_sense",
+                    )
+                )
+                if has_orient_or_catalog:
+                    for key in ("z_direction_is_top_to_bottom", "left_handed_coordinates"):
+                        if key not in request and key in selected:
+                            request[key] = selected[key]
+                elif (
+                    request.get("h") is None
+                    and "z_direction_is_top_to_bottom" in selected
+                    and "left_handed_coordinates" in selected
+                ):
+                    from .spiral_orientation import (
+                        handedness_from_sense,
+                        radial_w_sign,
+                        spiral_outward_sense_for,
+                    )
+                    from .surface_sources import FieldSource
+
+                    sense = spiral_outward_sense_for(
+                        selected["z_direction_is_top_to_bottom"],
+                        selected["left_handed_coordinates"],
+                    )
+                    with FieldSource(request["field"], request["geometry"]) as src:
+                        w_sign = radial_w_sign(src, request["umbilicus"])
+                    request["h"] = handedness_from_sense(sense, w_sign)
             correction = None
             if args.correction:
                 from .correction_workflow import load_correction
@@ -1621,26 +1809,79 @@ def main(argv=None):
                 correction = load_correction(
                     args.correction, request, allow_no_gain=args.allow_no_gain
                 )
-            result = extract_spiral(
-                request,
-                args.turns,
-                args.output,
-                workers=args.workers,
-                resume=args.resume,
-                keep_pieces=args.keep_pieces,
-                correction=correction,
+            splice_settings = {}
+            for flag, key in (
+                ("splice_erosion_cells", "erosion_cells"),
+                ("splice_max_distance_um", "max_distance_um"),
+                ("splice_min_quad_fraction", "min_quad_fraction"),
+                ("splice_blend_cells", "blend_cells"),
+            ):
+                if flag in vars(args):
+                    splice_settings[key] = vars(args)[flag]
+            splice_frame = dict(
+                voxel_um=args.splice_patches_voxel_um,
+                origin_xyz_um=args.splice_patches_origin_xyz_um,
             )
+            ct = None
+            volume = None
+            if request.get("phase") == "auto":
+                from .spiral_calibration import ct_line_from_volume
+
+                ct_source = args.source or (selected["source"] if selected is not None else None)
+                if not ct_source:
+                    raise ValueError("--phase auto requires --source or --scroll")
+                ct_voxel_um = (
+                    args.voxel_um
+                    if args.voxel_um is not None
+                    else (selected.get("voxel_um") if selected is not None else None)
+                )
+                volume = Volume(ct_source, voxel_um=ct_voxel_um, level=args.level, cache=args.cache)
+                ct = ct_line_from_volume(volume, float(request["geometry"]["voxel_um"]))
+            try:
+                result = extract_spiral(
+                    request,
+                    args.turns,
+                    args.output,
+                    workers=args.workers,
+                    resume=args.resume,
+                    keep_pieces=args.keep_pieces,
+                    correction=correction,
+                    splice_patches=args.splice_patches,
+                    splice_settings=splice_settings or None,
+                    splice_frame=splice_frame,
+                    ct=ct,
+                )
+            finally:
+                if volume is not None:
+                    volume.close()
             # Per-turn details are in SPIRAL.json.
-            result = {k: v for k, v in result.items() if k not in ("per_turn", "pairs")}
+            result = {
+                k: v
+                for k, v in result.items()
+                if k not in ("per_turn", "per_sheet", "pairs", "spliced")
+            }
         elif args.command == "correct-field":
             from .export_settings import range_request
             from .correction_workflow import DEFAULTS as CORRECTION_DEFAULTS, correct_field
 
+            if not args.fibres_afv and not args.verified_patches:
+                raise ValueError("give --fibres-afv, --verified-patches, or both")
             settings = {k: vars(args)[k] for k in CORRECTION_DEFAULTS if k in vars(args)}
+            fibres = (
+                (args.fibres_afv, args.fibres_afv_geometry, args.fibre_family)
+                if args.fibres_afv
+                else None
+            )
+            patch_frame = dict(
+                voxel_um=args.verified_patches_voxel_um,
+                origin_xyz_um=args.verified_patches_origin_xyz_um,
+            )
             result = correct_field(
                 range_request(args),
                 args.output,
-                fibres=(args.fibres_afv, args.fibres_afv_geometry, args.fibre_family),
+                fibres=fibres,
+                verified_patches=args.verified_patches,
+                patch_frame=patch_frame,
                 settings=settings,
             )
         elif args.command == "calibrate-spiral":
@@ -1652,11 +1893,48 @@ def main(argv=None):
             fibres = None
             if args.fibres_afv:
                 fibres = (args.fibres_afv, args.fibres_afv_geometry, args.fibre_family)
-            ct = None
-            if args.source:
-                volume = Volume(
-                    args.source, voxel_um=args.voxel_um, level=args.level, cache=args.cache
+            correction = None
+            if args.correction:
+                from .correction_workflow import load_correction
+
+                correction = load_correction(
+                    args.correction, request, allow_no_gain=args.allow_no_gain
                 )
+            selected = None
+            if args.scroll:
+                selected = resolve_source(
+                    args.scroll,
+                    None,
+                    args.scan,
+                    cache=args.cache,
+                    offline=args.offline,
+                )
+            orient_keys = (
+                "z_direction_is_top_to_bottom",
+                "left_handed_coordinates",
+                "spiral_outward_sense",
+            )
+            orientation = {}
+            if selected is not None:
+                for key in ("z_direction_is_top_to_bottom", "left_handed_coordinates"):
+                    if key in selected:
+                        orientation[key] = selected[key]
+            for key in orient_keys:
+                if key in request:
+                    orientation[key] = request[key]
+            for key in orient_keys:
+                if key in vars(args):
+                    orientation[key] = vars(args)[key]
+            ct_source = args.source or (selected["source"] if selected is not None else None)
+            ct_voxel_um = (
+                args.voxel_um
+                if args.voxel_um is not None
+                else (selected.get("voxel_um") if selected is not None else None)
+            )
+            ct = None
+            volume = None
+            if ct_source and not args.no_ct:
+                volume = Volume(ct_source, voxel_um=ct_voxel_um, level=args.level, cache=args.cache)
                 ct = ct_line_from_volume(volume, float(request["geometry"]["voxel_um"]))
             try:
                 result = calibrate_spiral(
@@ -1664,11 +1942,13 @@ def main(argv=None):
                     args.output,
                     fibres=fibres,
                     ct=ct,
+                    orientation=orientation or None,
+                    correction=correction,
                     settings=settings,
                     apply_estimates=args.apply_estimates,
                 )
             finally:
-                if ct is not None:
+                if volume is not None:
                     volume.close()
             result = dict(
                 status="CALIBRATED",

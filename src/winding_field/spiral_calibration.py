@@ -66,12 +66,17 @@ DEFAULTS = dict(
     ct_window_um=2000.0,
     min_pitch_um=60.0,
     max_pitch_um=400.0,
+    hv_pair_radius_um=200.0,
+    min_hv_pairs=12,
 )
 MIN_PROMINENCE = 0.1
 FUNDAMENTAL_CORR_SHARE = 0.75
 MIN_H_SUPPORT = 0.6
 FLAT_SLOPE_FRACTION = 0.25
 MAX_EMPTY_CT_SHARE = 0.05
+MIN_PHASE_COHERENCE = 0.35
+MAX_PHASE_CI_WIDTH = 0.25
+MIN_PHASE_WINDOWS = 4
 
 
 def _pct(values, q):
@@ -274,8 +279,8 @@ def umbilicus_from_field(source, settings):
 # --- fibres ------------------------------------------------------------------------------
 
 
-def afv_chains(path, geometry_path, voxel_um, settings, family="H"):
-    """``(id, world XYZ)`` of up to ``max_fibres`` AFV fibres of ``family`` (all if unknown)."""
+def afv_tagged_chains(path, geometry_path, voxel_um, settings, family="H"):
+    """``(id, family, world XYZ)`` of up to ``max_fibres`` AFV fibres."""
     from contextlib import closing
 
     from .afv import _header, _open
@@ -296,13 +301,21 @@ def afv_chains(path, geometry_path, voxel_um, settings, family="H"):
             f"SELECT id,{'family' if 'family' in columns else 'NULL'},annotation FROM fibers"
         ).fetchall()
         ids = []
+        families = {}
         for fid, fam, annotation in rows:
             if fam is None:
                 note = json.loads(annotation) if annotation else {}
                 tag = (note.get("hv_classification") or {}) if isinstance(note, dict) else {}
                 fam = tag.get("manual_tag") if isinstance(tag, dict) else None
-            if family in (None, "all") or fam in (family, None):
+            if family in (None, "all"):
+                keep = True
+            elif family == "HV":
+                keep = fam in ("H", "V")
+            else:
+                keep = fam in (family, None)
+            if keep:
                 ids.append(fid)
+                families[fid] = fam
         rng = np.random.default_rng(settings["seed"])
         if len(ids) > settings["max_fibres"]:
             ids = sorted(rng.choice(ids, settings["max_fibres"], replace=False).tolist())
@@ -316,7 +329,13 @@ def afv_chains(path, geometry_path, voxel_um, settings, family="H"):
             if not parts:
                 continue
             points = np.concatenate([parts[0], *[p[1:] for p in parts[1:]]])
-            yield int(fid), (points * spacing + origin) / voxel_um
+            yield int(fid), families[fid], (points * spacing + origin) / voxel_um
+
+
+def afv_chains(path, geometry_path, voxel_um, settings, family="H"):
+    """``(id, world XYZ)`` of up to ``max_fibres`` AFV fibres of ``family`` (all if unknown)."""
+    for fid, _, pts in afv_tagged_chains(path, geometry_path, voxel_um, settings, family=family):
+        yield fid, pts
 
 
 def turns_from_fibres(source, chains, umbilicus, settings):
@@ -424,6 +443,15 @@ def _pitch(profile, step_um, settings):
     return (k + shift) * step_um
 
 
+def _ct_plane_zs(cp, origin, high, n_planes):
+    """Distribute ``n_planes`` Z levels across the overlap of ``umbilicus`` and field Z bounds."""
+    z_lo = max(float(cp[0, 2]), float(origin[2]))
+    z_hi = min(float(cp[-1, 2]), float(high[2]))
+    if z_lo > z_hi:
+        z_lo, z_hi = float(origin[2]), float(high[2])
+    return z_lo + (np.arange(n_planes) + 0.5) / n_planes * (z_hi - z_lo)
+
+
 def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
     """Median ``|dW/dr| * CT pitch`` over ray windows; report dict.
 
@@ -434,10 +462,9 @@ def sheet_step_from_ct(source, umbilicus, ct_line, ct_step_um, settings):
 
     um = float(source.voxel_um)
     cp = np.asarray(umbilicus, float)
-    z_lo, z_hi = cp[0, 2], cp[-1, 2]
-    zs = z_lo + (np.arange(settings["ct_planes"]) + 0.5) / settings["ct_planes"] * (z_hi - z_lo)
     origin = np.asarray(source.origin, float)
     high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
+    zs = _ct_plane_zs(cp, origin, high, settings["ct_planes"])
     step = ct_step_um / um
     window = max(8, int(round(settings["ct_window_um"] / ct_step_um)))
     slopes, radii, pitches = [], [], []
@@ -525,44 +552,373 @@ def ct_line_from_volume(volume, field_voxel_um):
     return ct_line, float(spacing.min()), identity
 
 
+def phase_from_ct(source, umbilicus, h, sheet_step, ct_line, ct_step_um, settings):
+    """Estimate sheet phase in ``[0, 1)`` by 1st-harmonic CT phasor against spiral ``s``."""
+    from .field_correction import sample_field
+
+    settings = dict(DEFAULTS, **(settings or {}))
+    um = float(source.voxel_um)
+    cp = np.asarray(umbilicus, float)
+    origin = np.asarray(source.origin, float)
+    high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
+    zs = _ct_plane_zs(cp, origin, high, settings["ct_planes"])
+    step = ct_step_um / um
+    window = max(8, int(round(settings["ct_window_um"] / ct_step_um)))
+    windows = []
+    slopes = []
+    for z in zs:
+        cx, cy = np.interp(z, cp[:, 2], cp[:, 0]), np.interp(z, cp[:, 2], cp[:, 1])
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            reach = min(
+                (high[0] - cx) if dx > 0 else (cx - origin[0]) if dx < 0 else math.inf,
+                (high[1] - cy) if dy > 0 else (cy - origin[1]) if dy < 0 else math.inf,
+            )
+            r = np.arange(settings["fibre_r_min_um"] / um, reach, step)
+            if len(r) < window:
+                continue
+            xyz = np.column_stack([cx + dx * r, cy + dy * r, np.full(len(r), z)])
+            w, ok, _ = sample_field(source, xyz)
+            ct = np.asarray(ct_line(xyz), float)
+            theta = np.arctan2(xyz[:, 1] - cy, xyz[:, 0] - cx) % (2 * math.pi)
+            for a in range(0, len(r) - window + 1, window // 2):
+                part = slice(a, a + window)
+                if not ok[part].all() or r[part].min() * um < 2 * settings["fibre_r_min_um"]:
+                    continue
+                if np.mean(ct[part] == 0) > MAX_EMPTY_CT_SHARE:
+                    continue
+                s_w = w[part] / sheet_step - h * theta[part] / (2 * math.pi)
+                if float(abs(s_w.max() - s_w.min())) < 2.0:
+                    continue
+                ds_dr = abs(float(np.polyfit(r[part] * um, s_w, 1)[0]))
+                slopes.append(ds_dr)
+                windows.append((s_w, ct[part]))
+    total_windows = len(windows)
+    base_report = dict(method="ct-phasor-v1", windows_total=total_windows)
+    if not windows:
+        return None, dict(base_report, windows_used=0, usable=False, reason="no valid CT windows")
+    slopes_arr = np.asarray(slopes)
+    steep = slopes_arr >= FLAT_SLOPE_FRACTION * float(np.median(slopes_arr))
+    width = max(3, int(round(settings["max_pitch_um"] / ct_step_um)))
+    kernel = np.ones(width) / width
+    z1_list, z2_list = [], []
+    for idx, keep in enumerate(steep):
+        if not keep:
+            continue
+        s_w, ct_w = windows[idx]
+        n_cycles = int(math.floor(abs(float(s_w[-1] - s_w[0]))))
+        if n_cycles < 2:
+            continue
+        deltas = np.abs(s_w - s_w[0])
+        if np.all(np.diff(s_w) > 0) or np.all(np.diff(s_w) < 0):
+            stop = int(np.searchsorted(deltas, float(n_cycles), side="right"))
+            s_w, ct_w = s_w[:stop], ct_w[:stop]
+        else:
+            sel = deltas <= float(n_cycles)
+            s_w, ct_w = s_w[sel], ct_w[sel]
+        if len(s_w) < 8:
+            continue
+        trend = np.convolve(np.pad(ct_w, width, mode="edge"), kernel, "same")[width:-width]
+        x = ct_w - trend
+        x = x - x.mean()
+        std = float(x.std())
+        if std <= 1e-12:
+            continue
+        x_norm = x / std
+        ds_step = np.abs(np.gradient(s_w))
+        ds_sum = float(ds_step.sum())
+        if ds_sum <= 0:
+            continue
+        w_ds = ds_step / ds_sum
+        z1 = complex(np.sum(w_ds * x_norm * np.exp(1j * 2 * math.pi * s_w)))
+        if abs(z1) <= 1e-12:
+            continue
+        z2 = complex(np.sum(w_ds * x_norm * np.exp(1j * 4 * math.pi * s_w)))
+        z1_list.append(z1)
+        z2_list.append(z2)
+    if not z1_list:
+        return None, dict(
+            base_report,
+            windows_used=0,
+            usable=False,
+            reason="all CT windows flat or unmodulated",
+        )
+    z1_arr = np.asarray(z1_list, dtype=np.complex128)
+    z2_arr = np.asarray(z2_list, dtype=np.complex128)
+    a1 = np.abs(z1_arr)
+    u1 = z1_arr / a1
+    coherence = float(np.abs(u1.mean()))
+    mean_z = complex(np.sum(a1 * u1) / np.sum(a1))
+    if abs(mean_z) <= 1e-12:
+        return None, dict(
+            base_report,
+            windows_used=len(u1),
+            coherence=round(coherence, 4),
+            usable=False,
+            reason="mean phasor collapsed to zero",
+        )
+    phase = float((math.atan2(mean_z.imag, mean_z.real) / (2 * math.pi)) % 1.0)
+    phase_r = round(phase, 6)
+    if phase_r >= 1.0:
+        phase_r = 0.0
+    rng = np.random.default_rng(settings["seed"])
+    picks = rng.integers(0, len(u1), size=(settings["bootstrap"], len(u1)))
+    weighted_u = (a1 * u1)[picks].sum(axis=1)
+    good_b = np.abs(weighted_u) > 1e-12
+    if good_b.any():
+        angles = np.angle(weighted_u[good_b] * np.conj(mean_z)) / (2 * math.pi)
+        lo_b, hi_b = (float(v) for v in np.percentile(angles, [2.5, 97.5]))
+    else:
+        lo_b, hi_b = -0.5, 0.5
+    ci_width = hi_b - lo_b
+    ci_lo = round(float((phase_r + lo_b) % 1.0), 6)
+    ci_hi = round(float((phase_r + hi_b) % 1.0), 6)
+    usable = (
+        len(u1) >= MIN_PHASE_WINDOWS
+        and coherence >= MIN_PHASE_COHERENCE
+        and ci_width <= MAX_PHASE_CI_WIDTH
+    )
+    report = dict(
+        base_report,
+        windows_used=int(len(u1)),
+        coherence=round(coherence, 4),
+        phase=phase_r,
+        ci_width=round(ci_width, 4),
+        phase_ci95=[ci_lo if ci_lo < 1.0 else 0.0, ci_hi if ci_hi < 1.0 else 0.0],
+        second_harmonic_ratio_p50=round(float(np.median(np.abs(z2_arr) / a1)), 4),
+        usable=bool(usable),
+    )
+    if not usable:
+        report["reason"] = (
+            f"need windows>={MIN_PHASE_WINDOWS}, coherence>={MIN_PHASE_COHERENCE}, "
+            f"ci_width<={MAX_PHASE_CI_WIDTH}"
+        )
+    return (phase_r if usable else None), report
+
+
+def measure_hv_offset(source, tagged_chains, umbilicus, h, sheet_step, settings):
+    """Estimate signed physical offset from H to V fibres in um and sheets."""
+    from scipy.spatial import cKDTree
+
+    from .field_correction import gather, sample_field, sample_field_gradient
+    from .spiral_orientation import radial_w_sign
+
+    settings = dict(DEFAULTS, **(settings or {}))
+    h_chains, v_chains = [], []
+    for fid, fam, pts in tagged_chains:
+        if fam == "H":
+            h_chains.append((fid, pts))
+        elif fam == "V":
+            v_chains.append((fid, pts))
+    report = dict(
+        method="hv-spatial-offset-v1",
+        h_chains=len(h_chains),
+        v_chains=len(v_chains),
+        usable=False,
+    )
+    if not h_chains or not v_chains:
+        report["reason"] = "requires both H and V labelled fibre chains"
+        return None, None, report
+    um = float(source.voxel_um)
+    origin = np.asarray(source.origin, float)
+    high = origin + (np.asarray(source.shape[::-1], float) - 1) * np.asarray(source.spacing)
+
+    def sample_w(pts):
+        return sample_field(source, pts)[:2]
+
+    step_w = settings["fibre_step_um"] / um
+    r_min_w = settings["fibre_r_min_um"] / um
+    h_samples = gather(
+        h_chains,
+        umbilicus=umbilicus,
+        h=h,
+        sheet_step=sheet_step,
+        sample=sample_w,
+        step=step_w,
+        r_min=r_min_w,
+        box=(origin, high),
+    )
+    v_samples = gather(
+        v_chains,
+        umbilicus=umbilicus,
+        h=h,
+        sheet_step=sheet_step,
+        sample=sample_w,
+        step=step_w,
+        r_min=r_min_w,
+        box=(origin, high),
+    )
+    report["h_samples"] = int(len(h_samples.s))
+    report["v_samples"] = int(len(v_samples.s))
+    if not len(h_samples.s) or not len(v_samples.s):
+        report["reason"] = "no H or V sample inside valid field support"
+        return None, None, report
+
+    _, ok_h, slope_h, grad_h = sample_field_gradient(source, h_samples.points)
+    _, ok_v, slope_v, grad_v = sample_field_gradient(source, v_samples.points)
+    h_valid = ok_h & (slope_h > 0)
+    v_valid = ok_v & (slope_v > 0)
+    if not h_valid.any() or not v_valid.any():
+        report["reason"] = "no H or V sample with positive field gradient"
+        return None, None, report
+
+    h_pts = h_samples.points[h_valid]
+    v_pts = v_samples.points[v_valid]
+    tree = cKDTree(h_pts)
+    r_max = settings["hv_pair_radius_um"] / um
+    dists, nn = tree.query(v_pts, distance_upper_bound=r_max)
+    matched = np.isfinite(dists) & (nn < len(h_pts))
+    if not matched.any():
+        report.update(pairs=0, v_chains_paired=0, reason="no H/V pair within hv_pair_radius_um")
+        return None, None, report
+
+    gh_m = grad_h[h_valid][nn[matched]]
+    gv_m = grad_v[v_valid][matched]
+    aligned = np.einsum("ij,ij->i", gh_m, gv_m) > 0
+    ds_m = v_samples.s[v_valid][matched] - h_samples.s[h_valid][nn[matched]]
+    keep = aligned & (np.abs(ds_m) < 0.45)
+    if not keep.any():
+        report.update(pairs=0, v_chains_paired=0, reason="no aligned H/V pair within half a sheet")
+        return None, None, report
+
+    ds_k = ds_m[keep]
+    sh_m = slope_h[h_valid][nn[matched]][keep]
+    sv_m = slope_v[v_valid][matched][keep]
+    sheets_per_um = 0.5 * (sv_m + sh_m) / (sheet_step * um)
+    pair_um = ds_k / sheets_per_um
+    v_chain_k = v_samples.chain[v_valid][matched][keep]
+    uniq_chains, inv = np.unique(v_chain_k, return_inverse=True)
+    chain_um = np.array([float(np.median(pair_um[inv == i])) for i in range(len(uniq_chains))])
+    chain_sh = np.array([float(np.median(ds_k[inv == i])) for i in range(len(uniq_chains))])
+    offset_um = float(np.median(chain_um))
+    offset_sheets = float(np.median(chain_sh))
+    rng = np.random.default_rng(settings["seed"])
+    boot = [
+        float(np.median(chain_um[pick]))
+        for pick in (
+            rng.integers(0, len(chain_um), len(chain_um)) for _ in range(settings["bootstrap"])
+        )
+    ]
+    w_sign = radial_w_sign(source, umbilicus)
+    usable = len(pair_um) >= settings["min_hv_pairs"] and len(uniq_chains) >= 4
+    report.update(
+        pairs=int(len(pair_um)),
+        v_chains_paired=int(len(uniq_chains)),
+        offset_um=round(offset_um, 2),
+        offset_outward_um=round(w_sign * offset_um, 2),
+        offset_sheets=round(offset_sheets, 6),
+        offset_um_ci95=_pct(boot, [2.5, 97.5]),
+        radial_w_sign=w_sign,
+        usable=bool(usable),
+    )
+    if not usable:
+        report["reason"] = f"need pairs>={settings['min_hv_pairs']} and v_chains_paired>=4"
+        return None, None, report
+    return offset_um, offset_sheets, report
+
+
 # --- command -----------------------------------------------------------------------------
 
 
 def calibrate_spiral(
-    request, output, *, fibres=None, ct=None, settings=None, apply_estimates=False
+    request,
+    output,
+    *,
+    fibres=None,
+    ct=None,
+    orientation=None,
+    correction=None,
+    settings=None,
+    apply_estimates=False,
 ):
     """Measure umbilicus, estimate ``h`` and ``sheet_step``; write recipe and report.
 
     ``request`` has ``field`` and ``geometry`` (``extract-spiral --config`` format; other
     keys are kept in the recipe). ``fibres`` is ``(afv_path, geometry_path or None,
-    family)``; ``ct`` is ``(ct_line, step_um, identity)``. When ``apply_estimates=True``,
-    usable CT/fibre estimates populate ``sheet_step`` and ``h`` in ``recipe.json`` unless
-    explicitly overridden in ``request``.
+    family)``; ``ct`` is ``(ct_line, step_um, identity)``; ``orientation`` is an optional
+    dict of ``z_direction_is_top_to_bottom``, ``left_handed_coordinates``, and/or
+    ``spiral_outward_sense``; ``correction`` is an optional loaded drift correction. When
+    ``apply_estimates=True``, usable CT/catalog/fibre estimates populate ``sheet_step``,
+    ``h``, ``phase`` and ``hv_offset_sheets`` in ``recipe.json`` unless explicitly
+    overridden in ``request``.
     """
+    from .spiral_grid import _CorrectedView
+    from .spiral_orientation import (
+        handedness_from_sense,
+        outward_sense_from_handedness,
+        radial_w_sign,
+        resolve_orientation,
+        spiral_outward_sense_for,
+    )
     from .surface_sources import FieldSource
 
     settings = dict(DEFAULTS, **(settings or {}))
+    raw_explicit_sense = (
+        orientation.get("spiral_outward_sense") if orientation is not None else None
+    )
+    orient = resolve_orientation(**(orientation or {})) if orientation is not None else None
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    with FieldSource(request["field"], request["geometry"]) as source:
+    with FieldSource(request["field"], request["geometry"]) as raw_source:
+        geometry_step = float(raw_source.sheet_step)
+        effective_step = float(request.get("sheet_step", geometry_step))
+        source = (
+            _CorrectedView(raw_source, correction, effective_step)
+            if correction is not None
+            else raw_source
+        )
         if request.get("umbilicus"):
             umbilicus = np.asarray(request["umbilicus"], float)
             axis = dict(method="given", points=len(umbilicus))
         else:
-            umbilicus, axis = umbilicus_from_field(source, settings)
+            umbilicus, axis = umbilicus_from_field(raw_source, settings)
         report = dict(
             schema=SCHEMA,
             settings=settings,
             apply_estimates=bool(apply_estimates),
             umbilicus=axis,
         )
+        h_catalog = None
+        h_explicit_sense = None
+        w_sign = None
+        z_top = lh = catalog_default_sense = None
+        if orient is not None:
+            w_sign = radial_w_sign(source, umbilicus)
+            z_top = orient["z_direction_is_top_to_bottom"]
+            lh = orient["left_handed_coordinates"]
+            catalog_default_sense = (
+                spiral_outward_sense_for(z_top, lh)
+                if (z_top is not None and lh is not None)
+                else None
+            )
+            h_catalog = (
+                handedness_from_sense(catalog_default_sense, w_sign)
+                if catalog_default_sense is not None
+                else None
+            )
+            if raw_explicit_sense is not None:
+                h_explicit_sense = handedness_from_sense(orient["spiral_outward_sense"], w_sign)
+                if request.get("h") is not None and request["h"] != h_explicit_sense:
+                    raise ValueError(
+                        f"explicit h={request['h']} contradicts explicit spiral_outward_sense="
+                        f"{orient['spiral_outward_sense']!r} (w_sign={w_sign:+d} -> "
+                        f"h={h_explicit_sense:+d})"
+                    )
+                if h_catalog is None:
+                    h_catalog = h_explicit_sense
+
         h = step_fibres = None
+        tagged_fibres = None
         if fibres is not None:
             path, geometry_path, family = fibres
-            chains = afv_chains(path, geometry_path, float(source.voxel_um), settings, family)
-            h, step_fibres, report["fibres"] = turns_from_fibres(
-                source, chains, umbilicus, settings
+            tagged_fibres = list(
+                afv_tagged_chains(path, geometry_path, float(source.voxel_um), settings, family)
             )
+            h_only = [(fid, pts) for fid, fam, pts in tagged_fibres if fam != "V"]
+            h_chains_in = h_only if h_only else [(fid, pts) for fid, _, pts in tagged_fibres]
+            h, step_fibres, report["fibres"] = turns_from_fibres(
+                source, h_chains_in, umbilicus, settings
+            )
+
         step_ct = None
         if ct is not None:
             ct_line, step_um, identity = ct
@@ -570,19 +926,87 @@ def calibrate_spiral(
                 source, umbilicus, ct_line, step_um, settings
             )
             report["ct"]["source"] = identity
-        geometry_step = float(source.sheet_step)
-    if "sheet_step" in request:
-        chosen = float(request["sheet_step"])
-        step_source = "request"
-    elif apply_estimates and step_ct is not None:
-        chosen = float(step_ct)
-        step_source = "ct_estimate"
-    elif apply_estimates and step_fibres is not None:
-        chosen = float(step_fibres)
-        step_source = "fibres_estimate"
-    else:
-        chosen = geometry_step
-        step_source = "geometry"
+
+        if "sheet_step" in request:
+            chosen = float(request["sheet_step"])
+            step_source = "request"
+        elif apply_estimates and step_ct is not None:
+            chosen = float(step_ct)
+            step_source = "ct_estimate"
+        elif apply_estimates and step_fibres is not None:
+            chosen = float(step_fibres)
+            step_source = "fibres_estimate"
+        else:
+            chosen = geometry_step
+            step_source = "geometry"
+
+        given = request.get("h")
+        if given is not None:
+            chosen_h, h_source = given, "request"
+        elif raw_explicit_sense is not None:
+            chosen_h, h_source = h_explicit_sense, "spiral_outward_sense"
+        elif apply_estimates and h_catalog is not None:
+            chosen_h, h_source = h_catalog, "catalog"
+        elif apply_estimates and h is not None:
+            chosen_h, h_source = h, "fibres_estimate"
+        else:
+            chosen_h, h_source = None, None
+
+        effective_sense = None
+        if orient is not None:
+            effective_sense = (
+                outward_sense_from_handedness(chosen_h, w_sign)
+                if chosen_h is not None
+                else orient["spiral_outward_sense"]
+            )
+            orient_rep = dict(
+                z_direction_is_top_to_bottom=z_top,
+                left_handed_coordinates=lh,
+                spiral_outward_sense=effective_sense,
+                radial_w_sign=w_sign,
+                catalog_h=h_catalog,
+            )
+            if catalog_default_sense is not None:
+                orient_rep["catalog_spiral_outward_sense"] = catalog_default_sense
+                if effective_sense is not None and effective_sense != catalog_default_sense:
+                    orient_rep["sense_override"] = True
+            report["orientation"] = orient_rep
+
+        phase_est = None
+        if ct is not None and chosen_h is not None:
+            phase_est, phase_report = phase_from_ct(
+                source, umbilicus, chosen_h, chosen, ct[0], ct[1], settings
+            )
+            report["phase"] = dict(
+                value=request.get("phase") if request.get("phase") is not None else phase_est,
+                source="request"
+                if request.get("phase") is not None
+                else ("ct_phasor" if phase_est is not None else None),
+                **phase_report,
+            )
+        else:
+            report["phase"] = dict(
+                value=None,
+                note="not measured: extract a few turns at several --phase values and choose with ink",
+            )
+
+        hv_sheets = None
+        if tagged_fibres is not None and chosen_h is not None and fibres[2] in ("HV", "all", None):
+            has_h = any(fam == "H" for _, fam, _ in tagged_fibres)
+            has_v = any(fam == "V" for _, fam, _ in tagged_fibres)
+            if has_h and has_v:
+                _, hv_sheets, hv_report = measure_hv_offset(
+                    source, tagged_fibres, umbilicus, chosen_h, chosen, settings
+                )
+                if phase_est is not None and hv_sheets is not None:
+                    hv_report["recto_phase_estimate"] = round(
+                        float((phase_est - 0.5 * hv_sheets) % 1.0), 6
+                    )
+                    hv_report["verso_phase_estimate"] = round(
+                        float((phase_est + 0.5 * hv_sheets) % 1.0), 6
+                    )
+                report["hv_offset"] = hv_report
+
     report["sheet_step"] = dict(
         chosen=round(chosen, 4),
         source=step_source,
@@ -594,29 +1018,35 @@ def calibrate_spiral(
         note="estimates: extract a few turns with each candidate and check on CT that "
         "consecutive turns are one sheet apart, then pass --calibrated-sheet-step",
     )
-    given = request.get("h")
-    if given is not None:
-        chosen_h, h_source = given, "request"
-    elif apply_estimates and h is not None:
-        chosen_h, h_source = h, "fibres_estimate"
-    else:
-        chosen_h, h_source = None, None
     report["h"] = dict(
         value=chosen_h,
         source=h_source,
+        catalog_estimate=h_catalog,
         fibres_estimate=h,
         note="estimate: extract a few turns with each sign and check on CT that "
         "consecutive turns are one sheet apart, then pass --handedness",
-    )
-    report["phase"] = dict(
-        value=None,
-        note="not measured: extract a few turns at several --phase values and choose with ink",
     )
     recipe = {k: v for k, v in request.items() if k not in ("umbilicus", "h", "sheet_step")}
     recipe["umbilicus"] = [[round(float(v), 4) for v in p] for p in umbilicus]
     recipe["sheet_step"] = chosen
     if chosen_h is not None:
         recipe["h"] = chosen_h
+    if apply_estimates and phase_est is not None and request.get("phase") is None:
+        recipe["phase"] = phase_est
+    if apply_estimates and hv_sheets is not None and "hv_offset_sheets" not in request:
+        recipe["hv_offset_sheets"] = round(float(hv_sheets), 6)
+    if orient is not None and any(v is not None for v in orient.values()):
+        recipe["grid_layout"] = "catalog"
+        for k in ("z_direction_is_top_to_bottom", "left_handed_coordinates"):
+            if orient[k] is not None:
+                recipe[k] = orient[k]
+        need_recipe_sense = raw_explicit_sense is not None or (
+            catalog_default_sense is not None
+            and effective_sense is not None
+            and effective_sense != catalog_default_sense
+        )
+        if need_recipe_sense and effective_sense is not None:
+            recipe["spiral_outward_sense"] = effective_sense
     atomic_json(output / "recipe.json", recipe)
     report["recipe"] = "recipe.json"
     atomic_json(output / "SPIRAL-CALIBRATION.json", report)

@@ -48,8 +48,16 @@ winding-field extract-spiral --config calib/recipe.json --handedness 1 --turns K
   bottom of 175A) it can be 5-10 mm off. A measured axis passed with
   `--umbilicus-point` (or `umbilicus` in `--config`) is used instead and goes into the
   recipe unchanged; so do `--handedness` and `--calibrated-sheet-step` (or pass
-  `--apply-estimates` to write usable CT/fibre estimates directly into `recipe.json`).
-- **h and field units per turn** (`--fibres-afv`, H fibres by default): on every fibre
+  `--apply-estimates` to write usable estimates into `recipe.json`).
+- **Catalog volume orientation** (`--scroll`, `--scan`, `--no-ct`,
+  `--z-direction-is-top-to-bottom`, `--left-handed-coordinates`, `--spiral-outward-sense`):
+  derives the default outward spiral sense (`CW`/`ACW`) and handedness `h` from the volume
+  metadata and the radial sign of `W`. An explicit `--spiral-outward-sense` or `--handedness`
+  overrides the catalog-boolean default when a scroll winds in the opposite sense (recording
+  `sense_override`), while direct contradictions between `--spiral-outward-sense` and
+  `--handedness` are refused. When `--apply-estimates` or explicit catalog flags are supplied,
+  `recipe.json` records `grid_layout="catalog"` and the resolved orientation flags.
+- **h and field units per turn** (`--fibres-afv`, H fibres by default; `HV` pairs H and V): on every fibre
   piece that goes at least `--min-turn` (a quarter) of a turn around the axis, the slope
   of W against turns. `h` is the sign of the weighted median over fibres; the report gives
   the weighted share of fibres that agree and a bootstrap interval.
@@ -57,6 +65,16 @@ winding-field extract-spiral --config calib/recipe.json --handedness 1 --turns K
   `--ct-planes` planes), each 2 mm window gives the CT pitch (fundamental autocorrelation
   period with prominence 0.1 between `--min-pitch-um` and `--max-pitch-um`) times the
   slope of W. Windows with a near-flat field, CT zeros or near the axis are dropped.
+- **Automatic sheet phase** (`--source` + known or estimated `h`, optionally with `--correction`):
+  integrates the normalized CT intensity over integer sheet periods against the 1st-harmonic phasor
+  $\exp(i 2\pi s)$ per window, recording the circular mean phase in `[0, 1)`, Rayleigh coherence,
+  and seeded circular bootstrap interval in `SPIRAL-CALIBRATION.json` (`phase`). Works for both
+  single-peak and double-wall sheet profiles and enters `recipe.json` when `--apply-estimates` is set.
+- **H/V physical recto-verso offset** (`--fibre-family HV`): pairs V fibre samples with nearest
+  H neighbours within `--hv-pair-radius-um` (200 µm) sharing positive gradient alignment within
+  0.45 sheets, converting $\Delta s$ through the local sheet density `(0.5 * (|∇W_V| + |∇W_H|)) / (sheet_step * voxel_um)`
+  into a physical signed distance along $+\nabla W$ (`--min-hv-pairs` 12 across ≥4 V chains). With
+  `--apply-estimates`, `hv_offset_sheets` enters `recipe.json`.
 
 Measured on PHerc 175A and 483A (reference: the turns we extracted and checked on CT):
 
@@ -73,11 +91,9 @@ the CT pitch is ambiguous by that factor. Before a whole-scroll run, extract a f
 turns and check on CT that consecutive turns are one sheet apart.
 
 By default `recipe.json` keeps the given (or geometry) `sheet_step` and writes `h` only
-from `--handedness` (unless `--apply-estimates` is passed); the CT and fibre values are
-in the report as candidates.
-The phase is not measured either: no CT test without ink told phases apart. Before a
-whole-scroll run, extract a few turns for each candidate step and phase, check on CT
-that consecutive turns are one sheet apart, and choose the phase with ink.
+from `--handedness` (unless `--apply-estimates` is passed); the CT, catalogue orientation,
+phase and H/V offset values are in `SPIRAL-CALIBRATION.json`. When phase calibration is skipped or
+not usable, extract a few turns for candidate steps/phases and choose the phase with ink.
 
 ## Drift correction (`correct-field`, `--correction`)
 
@@ -85,21 +101,36 @@ A fibre lies in one sheet, so along it `S = W/sheet_step - h*theta/2pi` should s
 constant. On a real field it drifts slowly (the field gains or loses sheets along Z or
 the radius), and a level set `s = k + phase` then slides from one sheet to the next.
 `correct-field` fits a smooth `c(x)` in sheets so that `S + c` stays constant along
-AFV fibres, and `extract-spiral` / `extract-range --correction DIR` then read
-`W + sheet_step * c`:
+AFV fibres (optionally anchored by human-verified `tifxyz` patches), and `extract-spiral` /
+`extract-range --correction DIR` then read `W + sheet_step * c`:
 
 ```sh
 winding-field correct-field --config calib/recipe.json --handedness 1 \
   --fibres-afv fibres.afv --output corr
+# With H/V physical offset compensation and verified patches:
+winding-field correct-field --config calib/recipe.json --handedness 1 \
+  --fibres-afv fibres.afv --fibre-family HV --hv-offset-um auto \
+  --verified-patches patch_dir --output corr_hv
 # Inspect corr/SATISFACTION.json; extraction refuses a NO_GAIN correction.
 winding-field extract-spiral --config calib/recipe.json --handedness 1 \
-  --correction corr --turns K0 K1 --phase 0.625 ...
+  --correction corr --turns K0 K1 --phase auto --source CT_ZARR --output spiral
 ```
 
-- **Chains**: every fibre of `--fibre-family` (H by default; at most `--max-fibres`,
-  seeded) is resampled every `--fibre-step-um` (100 um); samples closer than
-  `--fibre-r-min-um` (1 mm) to the umbilicus, outside the field box or off the field
-  support are cut, and `theta` is unwrapped along each piece.
+- **Chains**: every fibre of `--fibre-family` (`H` by default, `HV` for H and V together, `all`
+  for every fibre; at most `--max-fibres`, seeded) is resampled every `--fibre-step-um` (100 µm);
+  samples closer than `--fibre-r-min-um` (1 mm) to the umbilicus, outside the field box or off
+  the field support are cut, and `theta` is unwrapped along each piece.
+- **H/V physical offset** (`--hv-offset-um auto` or µm): when `V` fibres are included,
+  `--hv-offset-um auto` estimates the physical H-to-V separation strictly on **even (training)
+  chain ids** (`--hv-pair-radius-um`, `--min-hv-pairs`) so odd held-out chains never leak into the
+  fit. Each V sample is shifted onto the H datum via `-(offset_um / voxel_um) * |grad W| / sheet_step`,
+  preserving accuracy under spatially varying sheet compression. `SATISFACTION.json` records
+  per-family H and V held-out metrics (`hv_offset.held_out_by_family`).
+- **Verified patches** (`--verified-patches DIR...`): unwraps verified human `tifxyz` patch grids
+  onto the umbilicus coordinate frame, erodes border cells (`--patch-erosion-cells`, default 2),
+  subsamples every `--patch-step-um` (200 µm), and weights samples with `--patch-weight` (default 4.0)
+  inside IRLS (`--verified-patches-voxel-um` / `--verified-patches-origin-xyz-um` override frame). Can
+  anchor `c(x)` alongside fibres or on patches alone (`SATISFACTION.json` `verified_patches`).
 - **Fit** on even fibre ids: `--model lattice` (default; trilinear on a lattice of
   `--lattice-spacing-um`, 2 mm, neighbour differences weighted by `--smoothness`,
   nodes without `--support-weight` of samples hold the nearest supported value) or
@@ -142,13 +173,18 @@ receipt lists them. Optional keys, also available as flags:
 | Key / flag | Default | Meaning |
 |---|---|---|
 | `sheet_step` / `--calibrated-sheet-step` | geometry `sheet_step` | raw field units per turn |
-| `phase` / `--phase` | 0.5 | level offset in [0, 1) |
-| `nth` / `--nth` | 6400 | theta columns per turn |
-| `min_area_mm2` / `--min-area-mm2` | 1.0 | isosurface components smaller than this are dropped |
+| `phase` / `--phase` | `0.5` | level offset in `[0, 1)`, or `auto` from CT (`--source` / `--scroll`) |
+| `nth` / `--nth` | `6400` | theta columns per turn |
+| `min_area_mm2` / `--min-area-mm2` | `1.0` | isosurface components smaller than this are dropped |
 | `output_voxel_um` / `--output-voxel-um` | geometry `voxel_um` | voxel size of the written XYZ (for example the CT voxel) |
 | `output_origin_xyz_um` / `--output-origin-xyz-um` | `[0, 0, 0]` | origin in micrometres subtracted before dividing by `output_voxel_um` |
-| `slab` / `--slab` | 128 | field Z nodes per job |
-| `turns_per_job` / `--turns-per-job` | 12 | turns extracted together in one job |
+| `slab` / `--slab` | `128` | field Z nodes per job |
+| `turns_per_job` / `--turns-per-job` | `12` | turns extracted together in one job |
+| `turns_per_sheet` / `--turns-per-sheet` | `1` | combine `N` contiguous turns across `theta = 0` seams into `sheets/` |
+| `grid_layout` / `--grid-layout` | `spiral` | `spiral` (increasing `theta`, `Z`) or `catalog` (`row 0` = scroll top, `col 0` = outermost) |
+| `--z-direction-is-top-to-bottom`, `--left-handed-coordinates`, `--spiral-outward-sense` | unset / catalog | catalog orientation flags checked against `h` and radial W sign |
+| `surface_side` / `--surface-side`, `hv_offset_sheets` / `--hv-offset-sheets` | `mid` / unset | extract `mid`, `recto` (`-0.5 * hv_offset_sheets`) or `verso` (`+0.5 * hv_offset_sheets`) |
+| `--splice-patches` (`--splice-max-distance-um`, `--splice-min-quad-fraction`, `--splice-erosion-cells`, `--splice-blend-cells`) | unset | snap verified `tifxyz` patches onto `turns_spliced/` (and `sheets_spliced/` when `turns_per_sheet > 1`) |
 
 ```sh
 winding-field extract-spiral --config recipe.json --turns -134 9 \
@@ -213,32 +249,39 @@ not a calibration for another scroll: measure `h`, the umbilicus, `sheet_step` a
 ```
 spiral/
   SPIRAL_RECIPE.json      run identity (no paths)
-  SPIRAL.json             receipt, written last: per-turn files and QC, pair gaps
+  SPIRAL.json             receipt, written last: per-turn / per-sheet files and QC, pair gaps
   jobs/<job>.json         job markers
   turns/turn_<k>/x.tif y.tif z.tif mask.tif surface.npz meta.json cut_recovered.tif [interp_mask.tif]
+  turns_spliced/turn_<k>/... splice_mask.tif             # when --splice-patches is passed
+  sheets/sheet_<idx>_turns_<first>_<last>/...            # when --turns-per-sheet > 1
+  sheets_spliced/sheet_<idx>_turns_<first>_<last>/...    # when both --turns-per-sheet > 1 and --splice-patches
 ```
 
 TIFF channels are 256x256 tiled deflate images; XYZ are float32 in output voxels
 (`(world * voxel_um - output_origin_xyz_um) / output_voxel_um`), `-1` for empty nodes,
 with `mask.tif` (`255` valid, `0` empty) and `bbox` / `shape_yx` in `meta.json`.
 `surface.npz` holds the welded 3D Marching Cubes manifold mesh (`vertices_xyz`, `faces`)
-in field world units. `meta.json` also gives `turn`, `level_s`, the grid, `scale`
-(cells per output voxel; columns at the pre-recovery median radius) and geometric QC.
-`SPIRAL.json` adds, for consecutive turns, the radial gap on shared nodes and the share
+in field world units (for `--turns-per-sheet > 1`, constituent turn meshes are welded back
+onto the `theta = 0` cut plane across consecutive turns). `meta.json` also gives `turn`,
+`level_s`, the grid, `scale` (cells per output voxel; columns at the pre-recovery median radius),
+and geometric QC (`grid_orientation`, `component_winding_ids`, `turn_column_ranges`, `surface_side`,
+and `hv_offset_sheets` when active). `SPIRAL.json` adds, for consecutive turns, the radial gap
+on shared nodes (computed in canonical spiral order regardless of `grid_layout`) and the share
 of nodes where the order is reversed. None of these is an on-sheet test.
 
 `cut_recovered.tif` is uint8 on the same grid: `1` only at newly extracted XYZ,
 `0` elsewhere. `cut_recovered_nodes` counts these in the turn metadata and receipt.
-It is separate from `interp_mask.tif`; the field, all previously valid XYZ and the
-original tifxyz `scale` (based on the pre-recovery median radius) are preserved.
+`splice_mask.tif` marks snapped verified patch regions (`255` patch interior, `1..254` cosine
+feathering collar, `0` native turn).
 
 ## Flattening the turns
 
 The cylindrical `theta x Z` grid is an unwrap, good for quick inspection but stretched
-and single-valued across S-folds. `export-sheets` flattens every turn's true 3D manifold
-mesh (`surface.npz`) directly on the default route (native sheet, Flatboi SLIM, with
-umbilicus-guided unroll seeding) when given an `extract-spiral` output, or one turn
-folder to export that turn alone:
+and single-valued across S-folds. `export-sheets` flattens every turn or combined sheet's
+true 3D manifold mesh (`surface.npz`) directly on the default route (native sheet, Flatboi
+SLIM, with umbilicus-guided unroll seeding) when given an `extract-spiral` output directory,
+a `turns/` / `turns_spliced/` / `sheets/` / `sheets_spliced/` variant folder, or an
+individual turn/sheet folder:
 
 ```sh
 winding-field export-sheets --mesh-bundle spiral --source CT_ZARR --voxel-um 8.64 \

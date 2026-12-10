@@ -2,6 +2,7 @@
 
 import argparse
 from copy import deepcopy
+import math
 from pathlib import Path
 
 from .cli_settings import field_overrides, merge_explicit, read_settings
@@ -9,6 +10,17 @@ from .cli_settings import field_overrides, merge_explicit, read_settings
 
 def auto_float(value):
     return None if value == "auto" else float(value)
+
+
+def auto_or_float(value):
+    if type(value) is bool:
+        raise ValueError("expected 'auto' or a finite number, got boolean")
+    if value == "auto":
+        return "auto"
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError("expected 'auto' or a finite number")
+    return out
 
 
 _FLOATS = (
