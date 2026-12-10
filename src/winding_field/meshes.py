@@ -37,7 +37,11 @@ def select_levels(run, config, source, stop=None):
                     continue
                 low = min(low, float(field[valid].min()))
                 high = max(high, float(field[valid].max()))
-                channel = "surface_phase" if meta.get("surface_method") == "lasagna" else "presence"
+                channel = (
+                    "surface_phase"
+                    if meta.get("surface_method") in ("lasagna", "winding-surface")
+                    else "presence"
+                )
                 presence = maps.sample((channel,), map_axes(meta, geometry, lo, hi))[channel]
                 weight = presence[valid]
                 phase += np.sum(weight * np.exp(2j * np.pi * field[valid]))
@@ -77,6 +81,7 @@ def mesh(run, config, stop=None):
         return dict(status="PAUSED", mesh=result)
     if not sum(item["faces"] for item in result["levels"]):
         raise ValueError("requested levels contain no supported mesh cells")
+    surface_method = json.loads((run / "PREPARED.json").read_bytes()).get("surface_method")
     atomic_json(
         run / "MESHES.json",
         dict(
@@ -86,8 +91,9 @@ def mesh(run, config, stop=None):
             if config.get("levels")
             else (
                 "Lasagna cos circular phase"
-                if json.loads((run / "PREPARED.json").read_bytes()).get("surface_method")
-                == "lasagna"
+                if surface_method == "lasagna"
+                else "winding-surface band circular phase"
+                if surface_method == "winding-surface"
                 else "CT-presence circular phase"
             ),
         ),
