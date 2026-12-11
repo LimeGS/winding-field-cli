@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import os
 import signal
 import sqlite3
@@ -319,6 +320,18 @@ def test_actual_cli_cancellation_preserves_checkpoints_and_resumes(tmp_path, met
     )
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     field_before = (out / "field/CHECKPOINT.json").read_bytes()
+    root = out / "surfaces/level-0000"
+
+    def committed_charts():
+        # The writer creates the charts directory after initializing its ledger.
+        if not (root / "charts").is_dir():
+            return set()
+        uri = (root / "work.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            return {
+                name for (name,) in db.execute("SELECT name FROM files WHERE name LIKE 'charts/%'")
+            }
+
     env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
     env.pop("PYTHONPATH", None)
     with (tmp_path / "resume.log").open("w+") as log:
@@ -330,10 +343,9 @@ def test_actual_cli_cancellation_preserves_checkpoints_and_resumes(tmp_path, met
             stderr=subprocess.STDOUT,
         )
         try:
-            # No clock here: the first chart is 6 to 7 s of work on an idle machine and took
-            # more than 30 s beside the rest of the suite. The run bounds itself with
-            # --surface-time-limit, and a run that ends without a chart fails the test.
-            while not list((out / "surfaces").glob("level-*/charts/*.npz")):
+            # Whole-sheet output stages NPZ files before registering a batch in SQLite.
+            # Interrupt after a durable checkpoint, on either flattening backend.
+            while not (observed := committed_charts()):
                 assert process.poll() is None, (tmp_path / "resume.log").read_text()
                 time.sleep(0.01)
             if method == "sigint":
@@ -351,10 +363,8 @@ def test_actual_cli_cancellation_preserves_checkpoints_and_resumes(tmp_path, met
     state = json.loads((out / "RUN.json").read_bytes())
     assert state["status"] == "PAUSED"
     assert "surfaces" not in state["stages"]
-    root = out / "surfaces/level-0000"
-    with sqlite3.connect(root / "work.sqlite") as db:
-        names = [r[0] for r in db.execute("SELECT name FROM files WHERE name LIKE 'charts/%'")]
-    assert names
+    names = committed_charts()
+    assert observed <= names
     before = {
         name: ((root / name).read_bytes(), (root / name).stat().st_mtime_ns) for name in names
     }
