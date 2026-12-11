@@ -305,6 +305,51 @@ winding-field export-sheets --mesh-bundle spiral/turns/turn_-107 --source CT_ZAR
   filled by local harmonic interpolation (skipping tears across multi-sheet 3D jumps).
   `filled_mask.tif` marks the filled nodes. The tifxyz itself is unchanged.
 
+### Processing several turns together
+
+Pass the **batch directory** that contains `SPIRAL.json`, or its `turns/` directory, to one
+native export. A watcher that invokes the CLI separately for every `turn_<k>` uses the
+single-turn path. Combined sheets and individual turns keep their sequential route.
+
+```bash
+WINDING_SLIM_BACKEND=cuda winding-field export-sheets \
+  --mesh-bundle "$SPIRAL/turns" --source "$CT" --level 2 \
+  --spiral-decimate 9 --turn-pipeline --output "$OUT"
+```
+
+Preparation runs libigl qslim and imports the mesh. One persistent worker cuts, seeds and
+flattens full sheets using the configured backend. A separate CPU process prefetches CT
+and renders assembled UVs. Mesh bundles and UV checkpoints live on disk. Only their paths,
+receipts and configuration travel between processes. Reissue the same command with
+`--resume` after an interruption. Queue time does not consume the per-turn surface budget.
+The saved identity and product checks also apply when switching between sequential and
+pipelined scheduling within the same version.
+
+The automatic setting measures the first preparation's peak resident memory. It admits
+up to two preparation processes, allowing an additional footprint of that size for each
+downstream stage. A missing memory observation, empty first turn or reused first bundle
+keeps preparation at one process. This is a sizing estimate. Different turns and CT
+renders can require different amounts of RAM. Use `--turn-prep-workers 1` or `2` to test
+an explicit width. At most the preparation width plus two turns can be in flight.
+On multi-core hosts, set BLAS/OpenMP thread counts in the launch environment to fit the
+CPU allocation. Use separate output directories for independent CLI processes.
+
+A pipeline run writes `TURN-TIMINGS.json`. Add `--turn-timings` to the sequential command
+to collect the reference trace. Each interval uses seconds from the start of the export.
+Preparation includes decimation and import timings. The UV and CT intervals include I/O
+and checkpoint validation. See `LEVEL.json` for solver and renderer phase times.
+The per-worker peak RSS in the trace is a process-lifetime high-water mark.
+
+To measure a representative lot, use six or more full turns, identical CT cache conditions
+and a fresh output directory for every run. The benchmark needs `psutil`, samples aggregate
+RSS (shared pages can be counted more than once) and records per-process GPU memory when
+`nvidia-smi` exposes it. It retains all exports for pixel and mesh comparisons.
+
+```bash
+WINDING_SLIM_BACKEND=cuda python benchmarks/spiral_turn_pipeline.py \
+  --spiral "$SPIRAL/turns" --ct "$CT" --output "$BENCH" --pairs 3 -- --level 2
+```
+
 ## Limits
 
 - The grid is a cylindrical unwrap, not a flattening; see above.

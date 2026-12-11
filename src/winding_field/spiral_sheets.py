@@ -16,11 +16,15 @@ The bundle's level value 0.0 is a storage slot: the turn and its level ``s`` are
 ``SPIRAL-PIECES.json``.
 """
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import math
 from pathlib import Path
+import shutil
+import time
 
 import numpy as np
 
@@ -168,7 +172,7 @@ def _write_npz(path, arrays):
     write(path, arrays)
 
 
-def _bundle_piece(folder, meta, record_base, recipe, output, decimate):
+def _bundle_piece(folder, meta, record_base, recipe, output, decimate, timings):
     """Build and import one turn or combined sheet bundle into ``output/<name>``."""
     from .native_mesh import import_mesh
     from .scroll import DecimationRefused, decimate_arrays
@@ -198,10 +202,13 @@ def _bundle_piece(folder, meta, record_base, recipe, output, decimate):
         grid_vertices=len(vertices),
         grid_faces=len(faces),
     )
-    if not len(faces):
-        return dict(record, decimation=None, source=None, source_sha256=None, bundle=None)
     target = output / record["name"]
     target.mkdir(parents=True)
+    if not len(faces):
+        record.update(decimation=None, source=None, source_sha256=None, bundle=None)
+        atomic_json(target / "PIECE.json", record)
+        return record
+    started = time.monotonic()
     if decimate > 1:
         try:
             vertices_um = vertices * recipe["geometry"]["voxel_um"]
@@ -213,6 +220,8 @@ def _bundle_piece(folder, meta, record_base, recipe, output, decimate):
             record["decimation"] = dict(factor=1, requested_factor=decimate, reason=str(error))
     else:
         record["decimation"] = dict(factor=1)
+    timings["decimation_s"] = time.monotonic() - started
+    started = time.monotonic()
     source = target / "turn.npz"
     _write_npz(source, dict(vertices_xyz=vertices, faces=faces))
     digest = file_sha(source)
@@ -229,6 +238,7 @@ def _bundle_piece(folder, meta, record_base, recipe, output, decimate):
         geometry,
         max_bytes=max(512 * 1024**2, source.stat().st_size),
     )
+    timings["write_and_import_s"] = time.monotonic() - started
     level = result["levels"][0] if result.get("status") == "MESH_READY" else {}
     if level.get("faces") != len(faces) or level.get("vertices") != len(vertices):
         raise ValueError(f"{record['name']}: mesh import did not keep every vertex and face")
@@ -243,7 +253,7 @@ def _bundle_piece(folder, meta, record_base, recipe, output, decimate):
     return record
 
 
-def _turn_piece(root, recipe, k, output, decimate, *, variant="turns"):
+def _turn_piece(root, recipe, k, output, decimate, *, variant, timings):
     """One turn as a bundle under ``output/turn_<k>``; returns its record."""
     folder = root / variant / f"turn_{k}"
     meta = json.loads((folder / "meta.json").read_text())
@@ -253,10 +263,10 @@ def _turn_piece(root, recipe, k, output, decimate, *, variant="turns"):
         level_s=meta["level_s"],
         grid_rows=meta["grid"]["rows"],
     )
-    return _bundle_piece(folder, meta, record_base, recipe, output, decimate)
+    return _bundle_piece(folder, meta, record_base, recipe, output, decimate, timings)
 
 
-def _sheet_piece(root, recipe, entry, output, decimate, *, variant="sheets"):
+def _sheet_piece(root, recipe, entry, output, decimate, *, variant, timings):
     """One combined sheet as a bundle under ``output/<name>``; returns its record."""
     name = entry["name"]
     folder = root / variant / name
@@ -269,15 +279,22 @@ def _sheet_piece(root, recipe, entry, output, decimate, *, variant="sheets"):
         level_s=float(meta["level_s"]),
         grid_rows=meta["grid"]["rows"],
     )
-    return _bundle_piece(folder, meta, record_base, recipe, output, decimate)
+    return _bundle_piece(folder, meta, record_base, recipe, output, decimate, timings)
 
 
-def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
-    """Bundle every turn or combined sheet of an ``extract-spiral`` output for flattening.
+@dataclass
+class SpiralBatch:
+    root: Path
+    variant: str
+    recipe: dict
+    output: Path
+    metadata: dict
+    jobs: dict
 
-    Writes ``output/<piece>/mesh`` and ``output/SPIRAL-PIECES.json`` (written last). A
-    resumed call keeps the pieces already bundled and refuses a different request.
-    """
+
+@contextmanager
+def spiral_batch(source, output, *, decimate, resume):
+    """Fix the piece order and hold the preparation lock until publication."""
     if type(decimate) is not int or decimate < 1:
         raise ValueError("decimate must be a positive integer (1: no decimation)")
     found = _spiral_source(source)
@@ -336,41 +353,84 @@ def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
             raise ValueError("these spiral pieces were made from another spiral or request")
         if not saved:
             atomic_json(output / "IDENTITY.json", identity)
-        done = _json(output / "SPIRAL-PIECES.json")
-        if done.get("identity") == identity:
-            return done
-        pieces = []
-        if is_sheet_variant:
-            for entry in selected_entries:
-                target = output / entry["name"]
-                record = _json(target / "PIECE.json")
-                if not record:
-                    if target.exists():
-                        import shutil
-
-                        shutil.rmtree(target)
-                    record = _sheet_piece(root, recipe, entry, output, decimate, variant=variant)
-                pieces.append(record)
-        else:
-            for k in turns:
-                target = output / f"turn_{k}"
-                record = _json(target / "PIECE.json")
-                if not record:
-                    if target.exists():
-                        import shutil
-
-                        shutil.rmtree(target)  # an interrupted bundle of this turn
-                    record = _turn_piece(root, recipe, k, output, decimate, variant=variant)
-                pieces.append(record)
-        result = dict(
+        jobs = (
+            {entry["name"]: entry for entry in selected_entries}
+            if is_sheet_variant
+            else {f"turn_{k}": k for k in turns}
+        )
+        if len(jobs) != (len(selected_entries) if is_sheet_variant else len(turns)):
+            raise ValueError("duplicate spiral piece name")
+        if any(not name or name in (".", "..") or Path(name).name != name for name in jobs):
+            raise ValueError("invalid spiral piece name")
+        metadata = dict(
             identity=identity,
             spiral=str(root),
             geometry={key: recipe["geometry"][key] for key in GEOMETRY_KEYS},
             output_voxel_um=recipe["output_voxel_um"],
-            pieces=pieces,
         )
-        atomic_json(output / "SPIRAL-PIECES.json", result)
-        return result
+        yield SpiralBatch(root, variant, recipe, output, metadata, jobs), lock
+
+
+def prepare_spiral_piece(batch, name, timings=None):
+    """Prepare or reuse one independently committed piece under the batch lock."""
+    if timings is None:
+        timings = {}
+    target = batch.output / name
+    if target.is_symlink():
+        raise ValueError(f"symlink in spiral piece output {name}")
+    record = _json(target / "PIECE.json")
+    if record:
+        if record.get("name") != name or record.get("bundle") not in (None, f"{name}/mesh"):
+            raise ValueError(f"invalid spiral piece receipt for {name}")
+        folder = batch.root / batch.variant / name
+        tracked = {
+            path
+            for path in ("x.tif", "y.tif", "z.tif", "mask.tif", "meta.json", "surface.npz")
+            if (folder / path).is_file()
+        }
+        if record.get("turn_files") != {path: file_sha(folder / path) for path in tracked}:
+            raise ValueError(f"{name}: input files changed since preparation")
+        if record["bundle"] and file_sha(target / "turn.npz") != record["source_sha256"]:
+            raise ValueError(f"{name}: prepared mesh source changed")
+        timings["reused"] = True
+        return record
+    if target.exists():
+        shutil.rmtree(target)
+    job = batch.jobs[name]
+    prepare = _sheet_piece if isinstance(job, dict) else _turn_piece
+    return prepare(
+        batch.root,
+        batch.recipe,
+        job,
+        batch.output,
+        batch.metadata["identity"]["decimate"],
+        variant=batch.variant,
+        timings=timings,
+    )
+
+
+def publish_spiral_pieces(batch, records):
+    identity = batch.metadata["identity"]
+    if (
+        file_sha(batch.root / "SPIRAL.json") != identity["spiral_receipt_sha256"]
+        or file_sha(batch.root / "SPIRAL_RECIPE.json") != identity["recipe_sha256"]
+    ):
+        raise ValueError("spiral source changed during preparation")
+    result = dict(batch.metadata, pieces=[records[name] for name in batch.jobs])
+    path = batch.output / "SPIRAL-PIECES.json"
+    if path.exists():
+        if _json(path) != result:
+            raise ValueError("spiral pieces changed during the export")
+    else:
+        atomic_json(path, result)
+    return result
+
+
+def spiral_pieces(source, output, *, decimate=DEFAULT_DECIMATE, resume=False):
+    """Bundle every turn or combined sheet, committing the ordered index last."""
+    with spiral_batch(source, output, decimate=decimate, resume=resume) as (batch, _):
+        records = {name: prepare_spiral_piece(batch, name) for name in batch.jobs}
+        return publish_spiral_pieces(batch, records)
 
 
 def fill_small_holes(xyz, max_nodes, *, max_jump_ratio=4.0):

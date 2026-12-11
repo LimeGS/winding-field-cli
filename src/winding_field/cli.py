@@ -1405,6 +1405,21 @@ def main(argv=None):
         "(sheet when only --flattening-solver is given)",
     )
     p.add_argument(
+        "--turn-pipeline",
+        action="store_true",
+        help="overlap qslim, sheet flattening and CT across independent spiral turns",
+    )
+    p.add_argument(
+        "--turn-prep-workers",
+        type=int,
+        help="concurrent turn preparations (default: calibrate for 1 or 2)",
+    )
+    p.add_argument(
+        "--turn-timings",
+        action="store_true",
+        help="write per-turn stage wall times for a native spiral export",
+    )
+    p.add_argument(
         "--spiral-decimate",
         type=int,
         help="extract-spiral input only: collapse each turn's grid triangles to 1/N before "
@@ -2137,6 +2152,23 @@ def main(argv=None):
                 from .flattening.matrix_pipeline import export_existing
             from .flattening import native_export as _native
 
+            if args.turn_prep_workers is not None and (
+                not args.turn_pipeline or args.turn_prep_workers < 1
+            ):
+                raise ValueError(
+                    "--turn-prep-workers needs --turn-pipeline and a positive worker count"
+                )
+            if args.turn_pipeline or args.turn_timings:
+                from .spiral_sheets import spiral_root
+
+                if (
+                    export_existing is not _native.export_existing
+                    or not args.mesh_bundle
+                    or spiral_root(Path(args.mesh_bundle).expanduser()) is None
+                ):
+                    raise ValueError(
+                        "--turn-pipeline/--turn-timings require a native extract-spiral export"
+                    )
             if (
                 export_existing is not _native.export_existing
                 and not args.run

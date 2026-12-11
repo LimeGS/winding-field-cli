@@ -31,7 +31,7 @@ def _root(run):
     return run, root
 
 
-def _settings(config):
+def _settings(config, parameterizer=None):
     from .flattening.native_charts import solver_identity
 
     result = dict(
@@ -40,7 +40,7 @@ def _settings(config):
         chart_faces=config.get("chart_faces", 1024),
         mesh_tile=config.get("mesh_tile", 64),
         export_tifxyz=config.get("export_tifxyz", False),
-        parameterizer=solver_identity(config.get("flattening_method", "default")),
+        parameterizer=parameterizer or solver_identity(config.get("flattening_method", "default")),
     )
     if (
         type(result["coverage_target"]) not in (int, float)
@@ -193,7 +193,10 @@ def _geometry_and_render(
     recipe = settings["parameterizer"].get("recipe", "historical")
     available = target
     sheet = settings.get("flattening_scope") == "sheet"
-    if sheet and store.get("render_identity") is None:
+    uv_ready = sheet and store.get("turn_uv_ready", False)
+    if until == "turn-ct" and not uv_ready:
+        raise ValueError("turn render requires committed assembled UVs")
+    if sheet and not uv_ready and store.get("render_identity") is None:
         from .flattening.native_global import flatten_sheet
 
         # One global map per connected piece; charts are stored already assembled.
@@ -226,7 +229,7 @@ def _geometry_and_render(
         if until == "assemble":
             assemble(store, target)
         return None
-    if store.get("render_identity") is not None:
+    if uv_ready or store.get("render_identity") is not None:
         mapped = summary(store)
     elif sheet:
         pass
@@ -258,6 +261,11 @@ def _geometry_and_render(
                 if available >= 1.0:
                     break
                 available = min(1.0, available + 0.1)
+    if until == "turn-uv":
+        reader.validate()
+        with store.db:
+            store.set("turn_uv_ready", True)
+        return None
     rendered = render(
         store,
         volume,
@@ -328,7 +336,7 @@ def _extended(store, extra_seconds):
     return extensions
 
 
-def render_mesh(reader, output, volume, config, stop=None):
+def render_mesh(reader, output, volume, config, stop=None, *, turn_stage=None, parameterizer=None):
     """Reuse a real immutable indexed mesh; timing is explicitly mesh-to-render.
 
     ``config["extra_surface_seconds"]`` adds that much to the time limit of an output
@@ -336,7 +344,12 @@ def render_mesh(reader, output, volume, config, stop=None):
     """
     from .workflow import implementation_sha
 
-    settings = _settings(config)
+    settings = _settings(config, parameterizer)
+    if turn_stage and (
+        turn_stage not in ("uv", "ct") or settings.get("flattening_scope") != "sheet"
+    ):
+        raise ValueError("turn pipeline requires sheet-scope flattening")
+    ready = dict(status="UV_READY", parameterizer=settings["parameterizer"])
     extra = config.get("extra_surface_seconds", 0.0)
     if type(extra) not in (int, float) or not math.isfinite(extra) or extra < 0:
         raise ValueError("extra surface seconds must be nonnegative finite")
@@ -354,6 +367,9 @@ def render_mesh(reader, output, volume, config, stop=None):
         implementation_sha256=implementation_sha(),
     )
     if _committed_level(output):
+        if turn_stage == "uv":
+            # The CT consumer verifies this committed level and its CT snapshot.
+            return ready
         result = verify_level(output, identity)
         verify_ct_snapshot(output, volume)
         return result
@@ -369,10 +385,12 @@ def render_mesh(reader, output, volume, config, stop=None):
                 volume,
                 settings,
                 pitch,
-                "render",
+                f"turn-{turn_stage}" if turn_stage else "render",
                 offline=config.get("offline", False),
                 flatten_workers=config.get("flatten_workers", 1),
             )
+            if turn_stage == "uv":
+                return ready
             result["timing_scope"] = "existing-mesh-to-render"
             if extensions:
                 # Recorded only when used, so receipts of unextended renders are unchanged.
