@@ -102,6 +102,7 @@ jobs:
             -e WINDING_LASAGNA_PYTHON=/opt/lasagna/bin/python \
             -e WINDING_REQUIRE_FLATBOI=1 \
             --mount "type=bind,src=$PWD/tests,dst=/tests,readonly" \
+            --mount "type=bind,src=$PWD/notebooks,dst=/notebooks,readonly" \
             --mount "type=bind,src=$PWD/examples,dst=/examples,readonly" \
             --mount "type=bind,src=$PWD/tools,dst=/tools,readonly" \
             --mount "type=bind,src=$PWD/benchmarks,dst=/benchmarks,readonly" \

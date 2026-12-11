@@ -125,6 +125,7 @@ def test_full_suites_and_optional_gpu_checks_are_preserved_and_timed():
         if step.get("name") == "Installed suite with official native checkpoint qualification"
     )
     assert suite["if"] == "github.event_name != 'pull_request'"
+    assert '--mount "type=bind,src=$PWD/notebooks,dst=/notebooks,readonly"' in suite["run"]
     smoke = next(
         step
         for step in docker["jobs"]["cpu"]["steps"]
