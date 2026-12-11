@@ -846,14 +846,25 @@ def test_colab_notebook_structure_and_syntax():
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text())
     assert nb["nbformat"] == 4
-    assert len(nb["cells"]) >= 9
+    assert len(nb["cells"]) == 19
     header = "".join(nb["cells"][0]["source"])
     assert "notebooks/scroll_winding_surface_to_spiral.ipynb" in header
 
+    md_cells = [c for c in nb["cells"] if c["cell_type"] == "markdown"]
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(md_cells) == 10
+    assert len(code_cells) == 9
+
+    md_source = "\n".join("".join(c["source"]) for c in md_cells)
+    for stage in range(1, 10):
+        assert f"Stage {stage}" in md_source
+
     joined = []
-    for cell in nb["cells"]:
+    for idx, cell in enumerate(nb["cells"]):
         if cell["cell_type"] != "code":
             continue
+        assert idx > 0 and nb["cells"][idx - 1]["cell_type"] == "markdown"
+        assert len("".join(nb["cells"][idx - 1]["source"]).strip()) >= 250
         code = "".join(cell["source"])
         for line in code.splitlines():
             assert not line.lstrip().startswith(("!", "%"))
