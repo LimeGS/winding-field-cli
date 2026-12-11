@@ -206,7 +206,8 @@ supported without translation.
 
 `export-sheets` accepts either a saved `--run`, an immutable `--mesh-bundle`
 (also a RANGE wrapper, a `cut-range` output, or an `extract-spiral` output or turn
-folder, with `--spiral-decimate N`, `--spiral-all-pieces` and `--fill-holes-max-nodes N`; see
+folder, with `--spiral-decimate N`, `--spiral-all-pieces`, `--fill-holes-max-nodes N`,
+`--turn-pipeline`, `--turn-prep-workers N` and `--turn-timings`; see
 [SPIRAL.md](SPIRAL.md#flattening-the-turns)),
 or the field descriptor/geometry flags above (optionally merged over
 `--field-config`). Direct field export also requires raw `--levels`. Mesh/run
