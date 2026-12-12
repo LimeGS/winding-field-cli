@@ -1,4 +1,4 @@
-name: Publish v2.1.1 images
+name: Publish v2.1.1 CUDA image
 on:
   push:
     branches: ['publish/images-v2.1.1-f150725']
@@ -23,55 +23,15 @@ jobs:
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$RELEASE_SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$RELEASE_TAG"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/48952103421/jobs" --jq '.jobs[] | select(.name=="release") | .conclusion')" = success
           for run in 48948166415 48948166460; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.head_branch,.head_sha,.conclusion] | join(" ")')" = "main $RELEASE_SHA success"
           done
 
-  release:
-    needs: verify-tag
-    # Stable, CPU variant: pushing the git tag vX.Y.Z promotes the image main qualified and
-    # published for that exact commit to X.Y.Z-cpu and cpu. Nothing is rebuilt; a release is
-    # never overwritten. The default (CUDA) image of the release comes from release-cuda.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: f15072574c9ce089ea3dc9f49fba40ea92e10754
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Promote the qualified image of this commit
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          if [ "$RELEASE_TAG" != "v$version" ]; then
-            echo "::error::tag $RELEASE_TAG does not match the pyproject version $version"; exit 1
-          fi
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/winding-field-cli"
-          source="$image:sha-${RELEASE_SHA::7}-cpu"
-          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}'; }
-          if ! qualified=$(digest "$source"); then
-            echo "::error::$source is not published: tag a main commit whose CPU image qualified"; exit 1
-          fi
-          if released=$(digest "$image:$version-cpu" 2>/dev/null) && [ "$released" != "$qualified" ]; then
-            echo "::error::$version-cpu is already published with other contents; releases are never overwritten"; exit 1
-          fi
-          # A pre-release (PEP 440 aN, bN, rcN) publishes only its own version tag: the rolling
-          # cpu tag stays on the last stable release.
-          rolling=(--tag "$image:cpu")
-          if [[ "$version" =~ (a|b|rc)[0-9]+$ ]]; then rolling=(); fi
-          docker buildx imagetools create --tag "$image:$version-cpu" "${rolling[@]}" "$source"
-
   release-cuda:
     # Stable, default image: the CUDA build, published as X.Y.Z and latest. It is built and
     # qualified on the GPU runner (real CUDA operations and model inference), only for releases.
-    needs: release
+    needs: verify-tag
     runs-on: [self-hosted, linux, x64, nvidia]
     timeout-minutes: 180
     permissions:
@@ -93,7 +53,22 @@ jobs:
           if docker buildx imagetools inspect "$image:$version" > /dev/null 2>&1; then
             echo "::error::$image:$version is already published; releases are never overwritten"; exit 1
           fi
-      - run: docker buildx bake cuda --load
+      - name: Build the pinned CUDA target using runner DNS
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx bake --print cuda > "$RUNNER_TEMP/cuda-build.json"
+          python3 - "$RUNNER_TEMP/cuda-build.json" <<'PY'
+          import json, subprocess, sys
+          target = json.load(open(sys.argv[1]))["target"]["cuda"]
+          assert target["tags"] == ["winding-field:cuda"]
+          assert target["platforms"] == ["linux/amd64"]
+          assert target["args"]["TORCH_VARIANT"] == "cu128"
+          args = ["docker", "buildx", "build", "--network=host", "--load", "--platform", "linux/amd64", "-t", target["tags"][0], "-f", target["dockerfile"]]
+          for key, val in target["args"].items():
+              args.extend(["--build-arg", key + "=" + val])
+          subprocess.run(args + [target["context"]], check=True)
+          PY
       - name: CUDA imports without GPU execution
         run: docker run --rm --entrypoint python winding-field:cuda /opt/runtime-provenance/docker/verify-runtime.py --variant cu128
       - name: Real GPU operations and pinned model inference
@@ -107,7 +82,7 @@ jobs:
           fi
           echo "GPU device: $device"
           mkdir -p "$RUNNER_TEMP/wf-release"/{outputs,models,cache,scratch}
-          docker run --rm --init --gpus "\"device=$device\"" --user "$(id -u):$(id -g)" --memory=16g --memory-swap=16g \
+          docker run --rm --init --network=host --gpus "\"device=$device\"" --user "$(id -u):$(id -g)" --memory=16g --memory-swap=16g \
             --mount "type=bind,src=$RUNNER_TEMP/wf-release/outputs,dst=/outputs" \
             --mount "type=bind,src=$RUNNER_TEMP/wf-release/models,dst=/home/worker/.cache/winding-field/models" \
             --mount "type=bind,src=$RUNNER_TEMP/wf-release/cache,dst=/cache" \
