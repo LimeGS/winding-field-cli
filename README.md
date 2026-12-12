@@ -12,6 +12,10 @@ Build a winding field from scroll CT, then extract meshes and CT-textured surfac
 Defaults: Lasagna surface observations, Qual V2 fibres/splines and native surfaces
 flattened with Flatboi SLIM. Saved stages let you stop and continue later.
 
+For a GPU pilot, [open the winding-surface notebook in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
+It pins the CLI and core to v2.1.1 and selects the CT scan registered to each fibre file.
+Start with a 4 mm slab. Even a pilot downloads the complete fibre file (4.95 GiB for PHerc0175A).
+
 Start with **1 → 2 → 4**: install, run the demo, then a small region. Use **3**
 for a full scroll only when its plan fits your resources; **5** resumes work,
 **6** exports surfaces, **7** reuses existing inputs, **8** summarizes options and
