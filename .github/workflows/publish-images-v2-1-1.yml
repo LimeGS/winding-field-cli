@@ -1,4 +1,4 @@
-name: Reclaim stale build cache and measure headroom for v2.1.1
+name: Reclaim unused Docker layers for v2.1.1
 on:
   push:
     branches: ['publish/images-v2.1.1-f150725']
@@ -21,14 +21,17 @@ jobs:
           df -hT -l -x tmpfs -x devtmpfs -x overlay | awk 'NR==1 || $2 ~ /^(ext[234]|xfs|btrfs|zfs)$/ {print $2,$3,$4,$5,$6,($7 ~ /^\/(mnt|data|var|home|opt|scratch|srv)(\/|$)/ ? $7 : "-")}'
           test "$root" = /ssd/docker
           docker system df
-          docker buildx prune --builder default -f --filter 'until=4h' --filter 'shared=false' | tail -3
-          df -h "$root"
-          docker system df -v | sed -n '/Images space usage:/,/Containers space usage:/p' | awk 'NR<=2 || /winding-field|cuda|<none>|nvidia/ {print}'
-          docker buildx du --builder default --verbose | awk '/^ID:/ {id=$2} /^Size:/ {size=$2} /^Description:/ {if(size ~ /GB/) print id, size, substr($0,1,100)}'
-          for d in "$HOME"/.cache/{pip,uv,torch} "$RUNNER_TOOL_CACHE" "$RUNNER_TEMP" "$GITHUB_WORKSPACE/.." ; do
-            if [ -d "$d" ]; then du -sh "$d" 2>/dev/null | sed -E 's@/home/[^/]+@HOME@g' || true; fi
-          done
+          if docker image ls -q --filter dangling=true | grep -Fxq 2fa8de08bbb4; then
+            docker image rm 2fa8de08bbb4
+          fi
+          docker buildx prune --builder default --force --filter 'until=3h' | tail -3
           docker system df
+          df -h "$root"
+          docker buildx du --builder default --verbose | awk '/^ID:/ {id=$2} /^Size:/ {size=$2} /^Description:/ {if(size ~ /GB/) print id, size, substr($0,1,110)}'
+          docker system df -v | sed -n '/Images space usage:/,/Containers space usage:/p' | head -17
+          for d in /ssd/*cache* /ssd/*/cache /ssd/*/.cache /ssd/*/tmp /ssd/*/pip-cache /ssd/actions-runner-wf-cli/_diag ; do
+            if [ -d "$d" ] && [ ! -L "$d" ]; then du -shx "$d" 2>/dev/null | awk '{print "Cache candidate", $1,NR}'; fi
+          done
           docker buildx version
           docker buildx du --builder default | tail -n 8
           docker buildx prune --help | grep -E 'free-space|reserved-space|keep-storage|filter' || true
