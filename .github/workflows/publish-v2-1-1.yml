@@ -1,0 +1,40 @@
+name: Publish v2.1.1
+on:
+  push:
+    branches: ['publish/v2.1.1-f150725']
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'LimeGS/winding-field-cli' && github.actor == 'LimeGS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: LimeGS/winding-field-cli
+      TARGET: f15072574c9ce089ea3dc9f49fba40ea92e10754
+    steps:
+      - name: Publish v2.1.1 at the verified main commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$TARGET"
+          test "$(gh api "repos/$REPO/git/matching-refs/tags/v2.1.1" --jq length)" = 0
+          gh release create v2.1.1 --repo "$REPO" --target "$TARGET" --title v2.1.1 --notes-file - <<'NOTES'
+          ## Full-scroll reconstruction from CT to flattened sheets
+          
+          - **Run winding-surface inference across a full scroll.** Process CT in overlapping tiles with bounded tile memory and synchronize their signs before merging. The [Colab notebook](https://github.com/LimeGS/winding-field-cli/blob/v2.1.1/notebooks/scroll_winding_surface_to_spiral.ipynb) walks through the workflow and offers 23 catalogued scans.
+          - **Reconstruct complete spiral turns.** [`calibrate-spiral` and `extract-spiral`](https://github.com/LimeGS/winding-field-cli/blob/v2.1.1/docs/SPIRAL.md) take you from estimates of the scroll axis, handedness, sheet step and phase to welded 3D meshes and TIFXYZ grids. Inspect the per-turn diagnostics to locate ambiguous folds.
+          - **Measure and correct field drift.** `correct-field` fits a correction from fibres and verified patches, then scores it on held-out fibres. Extraction rejects corrections without demonstrated improvement by default.
+          - **Export multiple turns as sheets.** Combine adjacent turns, incorporate verified patches and account for recto-verso offsets. For independent turns, `export-sheets --turn-pipeline` overlaps preparation, flattening and CT rendering. Resume interrupted exports from saved checkpoints.
+          - **Accelerate extraction and flattening.** [Spiral extraction](https://github.com/LimeGS/winding-field-cli/pull/174) ran 11.06× faster in the single-process benchmark. [Optional FP64 CUDA SLIM](https://github.com/LimeGS/winding-field-cli/pull/176) accelerated flattening by 10.31–11.51× over the original CPU path on two 18,432-triangle crops on a Colab L4. These measurements cover separate stages. Full-scroll performance depends on geometry, hardware and CT access.
+          - **Bound numerical error.** The pinned [core v2.1.1](https://github.com/LimeGS/winding-field/releases/tag/v2.1.1) includes a maximum-error verifier for saved field volumes and block checkpoints. It certifies numerical accuracy for the specified system. Physical sheet alignment still needs independent validation.
+          
+          ### Upgrading
+          
+          Keep completed older ranges separate from new ones. Older ranges remain readable and can join with each other. Use a fresh export directory when switching flattening backends. CPU Flatboi remains the default on Linux x86-64. See the [flattening guide](https://github.com/LimeGS/winding-field-cli/blob/v2.1.1/docs/FLATTENING.md) for CUDA setup.
+          
+          [Changes since v2.0.3](https://github.com/LimeGS/winding-field-cli/compare/v2.0.3...v2.1.1) · [All CLI changes since v2.0.1](https://github.com/LimeGS/winding-field-cli/compare/v2.0.1...v2.1.1) · [Core changes since v2.0.1](https://github.com/LimeGS/winding-field/compare/v2.0.1...v2.1.1)
+          NOTES
+          test "$(gh api "repos/$REPO/git/ref/tags/v2.1.1" --jq .object.sha)" = "$TARGET"
+          gh release view v2.1.1 --repo "$REPO" --json url,isDraft,isPrerelease
