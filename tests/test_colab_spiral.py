@@ -263,6 +263,198 @@ def test_colab_invalid_fibre_settings(pilot, local_scan):
         stage(3, pilot)
 
 
+@pytest.fixture
+def surface_bundle(pilot, tmp_path, local_scan):
+    from test_winding_surface_cli import _synthetic_tile_fields, _write_npz_manifest_tile
+
+    afv = tmp_path / "test.afv"
+    make_afv(afv, local_scan, embed=True)
+    pilot["MODEL_CACHE"].unlink()
+    folder = tmp_path / "saved surfaces"
+    tile = _write_npz_manifest_tile(
+        folder / "tiles/0.npz",
+        "A",
+        (0, 0, 0),
+        (9,) * 3,
+        _synthetic_tile_fields((32,) * 3, 0, 9.0),
+    )
+    tile["path"] = "tiles/0.npz"
+    doc = dict(
+        schema="winding-tiles-v1",
+        frame="PHerc0175A/20250521115057",
+        voxel_um=9,
+        spacing_xyz=[9] * 3,
+        tiles=[tile],
+    )
+    manifest = folder / "winding_tiles.json"
+    manifest.write_text(json.dumps(doc))
+    params = dict(
+        USE_DRIVE=False,
+        AFV_SOURCE="custom",
+        CUSTOM_AFV_PATH=str(afv),
+        SURFACE_SOURCE="custom",
+        CUSTOM_SURFACE_PATH=str(folder),
+        INFERENCE_ROI_ZYX="0 32 0 32 0 32",
+    )
+    return params, manifest
+
+
+def test_colab_custom_surface_solve_and_resume(pilot, surface_bundle, monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    params, manifest = surface_bundle
+    orig = file_sha(manifest)
+    stage(1, pilot, **params)
+    stage(3, pilot)
+    assert pilot["bounds_zyx"] == [0, 32, 0, 32, 0, 32]
+    stage(4, pilot)
+    args = pilot["plan_doc"]["run_args"]
+    assert args[args.index("--winding-tiles") + 1] == pilot["surface_args"][1]
+    assert not {"--winding-model-path", "--winding-tile-size", "--winding-tile-stride"} & set(args)
+    stage(5, pilot)
+    assert "--cleanup-surface-cache" not in pilot["cmd"]
+    stage(6, pilot)
+    assert (pilot["MERGED_DIR"] / "FIELD.json").is_file()
+    assert file_sha(manifest) == orig and (manifest.parent / "tiles/0.npz").is_file()
+    first = pilot["STAGE_ROOT"]
+    stage(3, pilot)
+    assert first == pilot["STAGE_ROOT"]
+    doc = json.loads(manifest.read_bytes())
+    doc["model"] = "different"
+    manifest.write_text(json.dumps(doc))
+    stage(3, pilot)
+    assert first != pilot["STAGE_ROOT"]
+    (manifest.parent / "tiles/0.npz").write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="tile hash mismatch"):
+        stage(3, pilot)
+
+
+@pytest.mark.parametrize("pin", [True, False])
+def test_colab_public_surface_download_and_reuse(pilot, surface_bundle, monkeypatch, pin):
+    from io import BytesIO
+    from urllib import request
+
+    params, manifest = surface_bundle
+    doc = json.loads(manifest.read_bytes())
+    doc["tiles"].append(
+        dict(doc["tiles"][0], id="outside", origin_xyz=[450] * 3, path="outside.npz")
+    )
+    manifest.write_text(json.dumps(doc))
+    base = "https://example.invalid/predictions/"
+    url = base + manifest.name
+    urls = []
+
+    def download(req, **kwargs):
+        uri = req if isinstance(req, str) else req.full_url
+        urls.append(uri)
+        assert uri in (url, base + "tiles/0.npz")
+        response = BytesIO((manifest.parent / uri.removeprefix(base)).read_bytes())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(request, "urlopen", download)
+    params.update(
+        SURFACE_SOURCE="public",
+        PUBLIC_SURFACE_URL=url,
+        PUBLIC_SURFACE_SHA256=file_sha(manifest) if pin else "",
+    )
+    stage(1, pilot, **params)
+    stage(3, pilot)
+    assert urls == [url, base + "tiles/0.npz"]
+    first = pilot["STAGE_ROOT"]
+    stage(3, pilot)
+    assert urls[2:] == ([] if pin else [url])
+    assert first == pilot["STAGE_ROOT"]
+    params.update(PUBLIC_SURFACE_SHA256="0" * 64)
+    stage(1, pilot, **params)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        stage(3, pilot)
+    doc["tiles"][0]["path"] = "../escape.npz"
+    manifest.write_text(json.dumps(doc))
+    params.update(PUBLIC_SURFACE_SHA256=file_sha(manifest))
+    stage(1, pilot, **params)
+    with pytest.raises(ValueError, match="relative NPZ"):
+        stage(3, pilot)
+
+
+def test_colab_rejects_incompatible_surfaces_before_tracing(pilot, surface_bundle):
+    params, manifest = surface_bundle
+    params.update(AFV_SOURCE="infer", CUSTOM_SURFACE_PATH=str(manifest))
+    stage(1, pilot, **params)
+    pilot["run_cmd"] = lambda cmd: pytest.fail("unexpected inference")
+    doc = json.loads(manifest.read_bytes())
+    manifest.write_text(json.dumps(dict(doc, frame="PHerc0175A/9999")))
+    with pytest.raises(ValueError, match="surface frame"):
+        stage(3, pilot)
+    manifest.write_text(json.dumps(doc))
+    pilot["INFERENCE_ROI_ZYX"] = "0 40 0 32 0 32"
+    with pytest.raises(ValueError, match="cover"):
+        stage(3, pilot)
+
+
+def test_colab_qual_tracing_uses_imported_surfaces(pilot, surface_bundle):
+    params, manifest = surface_bundle
+    params.update(AFV_SOURCE="infer", CUSTOM_SURFACE_PATH=str(manifest))
+    stage(1, pilot, **params)
+    calls = []
+
+    def capture(cmd):
+        calls.append(cmd)
+        if cmd[3] == "run":
+            raise InterruptedError
+
+    pilot["run_cmd"] = capture
+    with pytest.raises(InterruptedError):
+        stage(3, pilot)
+    models, cmd = calls
+    assert "qual-v2" in models
+    assert cmd[cmd.index("--winding-tiles") + 1] == pilot["surface_args"][1]
+    assert "--winding-model-path" not in cmd and "--winding-tile-size" not in cmd
+    assert cmd[cmd.index("--prediction") + 1] == "qual-v2"
+    assert not pilot["MODEL_CACHE"].exists()
+
+
+def test_colab_surface_gap_inside_region(pilot, surface_bundle):
+    params, manifest = surface_bundle
+    stage(1, pilot, **params)
+    doc = json.loads(manifest.read_bytes())
+    left = doc["tiles"][0]
+    # Two archives cover both extremes, leaving one missing X plane between them.
+    left["origin_xyz"] = [-16 * 9, 0, 0]
+    right = dict(left, id="B", origin_xyz=[17 * 9, 0, 0])
+    doc["tiles"].append(right)
+    manifest.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="cover"):
+        stage(3, pilot)
+    right["origin_xyz"][0] -= 9
+    manifest.write_text(json.dumps(doc))
+    stage(3, pilot)
+    assert len(json.loads(Path(pilot["surface_args"][1]).read_bytes())["tiles"]) == 2
+
+
+def test_colab_surface_form_checks(pilot):
+    with pytest.raises(ValueError, match="CUSTOM_SURFACE_PATH"):
+        stage(1, pilot, USE_DRIVE=False, SURFACE_SOURCE="custom")
+    with pytest.raises(ValueError, match="HTTPS"):
+        stage(
+            1,
+            pilot,
+            USE_DRIVE=False,
+            SURFACE_SOURCE="public",
+            PUBLIC_SURFACE_URL="file:///tmp/surface",
+        )
+    with pytest.raises(ValueError, match="PUBLIC_SURFACE_SHA256"):
+        stage(
+            1,
+            pilot,
+            USE_DRIVE=False,
+            SURFACE_SOURCE="public",
+            PUBLIC_SURFACE_URL="https://example.invalid/manifest",
+            PUBLIC_SURFACE_SHA256="invalid",
+        )
+
+
 def prepare_spiral(pilot, tmp_path):
     """Supply a calibrated analytic field and offline scan. Run extract-spiral unchanged."""
     cache = pilot["CT_CACHE"]

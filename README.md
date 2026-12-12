@@ -21,6 +21,14 @@ It pins the CLI and core to v2.1.1. Choose `AFV_SOURCE` in Stage 1.
 
 For `custom` and `infer`, set `SCAN_OVERRIDE` to use another catalog scan for the scroll.
 
+Choose `SURFACE_SOURCE` separately for winding-surface predictions.
+
+- `infer` (default) runs the pinned winding-surface model.
+- `custom` reads `CUSTOM_SURFACE_PATH`, either a local or Drive `winding_tiles.json` file or its directory. Keep the referenced NPZ tiles.
+- `public` takes an HTTPS `PUBLIC_SURFACE_URL` pointing to a `winding-tiles-v1` manifest with relative NPZ paths. Optionally pin `PUBLIC_SURFACE_SHA256`. The notebook downloads and verifies only tiles intersecting the selected region.
+
+Imported predictions supply both Qual V2 tracing and the field solve without downloading the winding-surface weights. For a cropped bundle, set `INFERENCE_ROI_ZYX` to its level-0 pilot bounds. M7 probability maps alone lack the phase and normal observations required here.
+
 Start with **1 → 2 → 4**: install, run the demo, then a small region. Use **3**
 for a full scroll only when its plan fits your resources; **5** resumes work,
 **6** exports surfaces, **7** reuses existing inputs, **8** summarizes options and
