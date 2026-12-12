@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "winding-field-cli"
-version = "2.1.0"
+version = "2.1.1"
 description = "Resumable original-CT to winding-field, meshes and linked flat charts"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = "MIT"
 license-files = ["LICENSE", "licenses/*.txt"]
 dependencies = [
-  "winding-field @ git+https://github.com/LimeGS/winding-field@16b95c1b9d6879c9128b86315ba09368a0c8f649",
+  "winding-field @ git+https://github.com/LimeGS/winding-field@9e43c8aa52cfa3de7ffc286a347410e8f36366eb",
   "numpy>=1.26,<3",
   "scipy>=1.11",
   "torch>=2.6",
