@@ -13,8 +13,13 @@ Defaults: Lasagna surface observations, Qual V2 fibres/splines and native surfac
 flattened with Flatboi SLIM. Saved stages let you stop and continue later.
 
 For a GPU pilot, [open the winding-surface notebook in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
-It pins the CLI and core to v2.1.1 and selects the CT scan registered to each fibre file.
-Start with a 4 mm slab. Even a pilot downloads the complete fibre file (4.95 GiB for PHerc0175A).
+It pins the CLI and core to v2.1.1. Choose `AFV_SOURCE` in Stage 1.
+
+- `public` selects the registered CT and downloads the full published AFV (4.95 GiB for PHerc0175A), even for a 4 mm pilot slab.
+- `custom` reads `CUSTOM_AFV_PATH` from Colab or Drive. For unregistered files, provide `CUSTOM_GEOMETRY_PATH` or confirm that the points use the selected CT's level-0 voxels.
+- `infer` traces and caches an AFV with Qual V2 on uint8 CT at isotropic 8.64–9.6 µm. The pilot covers a central 192 × 192 voxel area over the slab height. Set `INFERENCE_ROI_ZYX` to target a specific region. Small crops can lack the wraps needed for spiral calibration.
+
+For `custom` and `infer`, set `SCAN_OVERRIDE` to use another catalog scan for the scroll.
 
 Start with **1 → 2 → 4**: install, run the demo, then a small region. Use **3**
 for a full scroll only when its plan fits your resources; **5** resumes work,
