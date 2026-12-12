@@ -8,6 +8,7 @@ prune .sdd
 prune docs/superpowers
 prune docs/verification
 recursive-include tests *.py
+include notebooks/scroll_winding_surface_to_spiral.ipynb
 include benchmarks/field_cpu.py
 include benchmarks/flatboi_prep.py
 include tools/vendor.py
