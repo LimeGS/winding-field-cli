@@ -24,7 +24,9 @@ The notebook pins the CLI and core to v2.1.1. Configure **Stage 1** before you c
 Expand **Files and links** for file paths and community URLs. Expand **Optional settings** for storage, export and solver controls.
 To flatten and export all turns, select `RUN_EXPORT_SHEETS`. Otherwise Stage 9 shows a sample command.
 
-Select **Runtime → Change runtime type** and choose a GPU. Select **Run all**. The nine stages run in order.
+The notebook requests Colab **2026.07** (Python 3.12). Both v2.1.1 packages require Python 3.11 or 3.12.
+If Colab shows **Latest**, open **Runtime → Change runtime type**. Keep your GPU, set **Runtime version** to **2026.07** and select **Save**.
+Select **Run all**. The nine stages run in order.
 Colab can ask for Drive access. A blank upload or Drive path opens a file picker during setup.
 
 | Source | Fibers | Winding surfaces |

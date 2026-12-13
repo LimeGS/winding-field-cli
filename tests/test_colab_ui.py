@@ -1,6 +1,7 @@
 """Exercise the notebook presentation without a GPU, Drive or network."""
 
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -99,6 +100,35 @@ def test_native_setup_is_visible_without_execution():
         "Infer",
     ]
     assert "ipywidgets" not in NOTEBOOK.read_text()
+
+
+def test_colab_runtime_matches_install_requirements(colab, monkeypatch):
+    nb = json.loads(NOTEBOOK.read_text())
+    assert nb["metadata"]["accelerator"] == "GPU"
+    version = nb["metadata"]["colab"]["runtime_attributes"]["runtime_version"]
+    assert version == "2026.07"
+    mounts = []
+    colab.drive.mount = lambda *a, **kw: mounts.append(a)
+    monkeypatch.setattr(sys, "version_info", (3, 13, 18))
+    monkeypatch.setattr(sys, "version", "3.13.18 (test)")
+    with pytest.raises(RuntimeError) as error:
+        stage(1, {}, USE_DRIVE=True)
+    message = str(error.value)
+    assert "3.13.18" in message and f"Runtime version to {version}" in message
+    assert "Save" in message and "Run all" in message
+    assert not mounts
+
+
+def test_colab_cache_is_local_to_commands(colab, monkeypatch):
+    name = "WINDING_FLATBOI_CACHE"
+    monkeypatch.delenv(name, raising=False)
+    scope = {}
+    stage(1, scope, USE_DRIVE=False)
+    command = [sys.executable, "-c", f"import os; print(os.environ[{name!r}])"]
+    assert scope["run_cmd"](command).stdout.strip() == "/content/flatboi"
+    assert name not in os.environ
+    monkeypatch.setenv(name, "/custom/cache")
+    assert scope["run_cmd"](command).stdout.strip() == "/custom/cache"
 
 
 def test_manual_setup_matches_form_defaults(notebook):
