@@ -13,20 +13,28 @@ Defaults: Lasagna surface observations, Qual V2 fibres/splines and native surfac
 flattened with Flatboi SLIM. Saved stages let you stop and continue later.
 
 [Open CT to flattened meshes in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
-The notebook pins the CLI and core to v2.1.1. Run **Set up the run** to show the controls.
+The notebook pins the CLI and core to v2.1.1. Configure **Stage 1** before you connect to a runtime.
 
-1. **Scan** — Select one of 74 CT scans with a unique public Zarr source or enter a catalog ID. The scan identifies the scroll.
-2. **Mode** — Select **Pilot slab** (4 mm), **Full scroll** or **Custom ROI**.
-3. **ROI** — For **Custom ROI** only, enter `z0 z1 y0 y1 x0 x1` in level 0 voxels. Exclude the upper limits.
-4. **Fiber input** — Select the source of the AFV.
-5. **Winding-surface input** — Select the source of the predictions.
+1. **Scan** — Select one of 74 CT scans or enter a catalog ID. The scan identifies the scroll.
+2. **Mode** — Select **Pilot slab**, **Full scroll** or **Custom ROI**.
+3. **ROI_ZYX** — Enter `z0 z1 y0 y1 x0 x1` in level 0 voxels for **Custom ROI**. Exclude the upper limits. Other modes ignore this field.
+4. **Fiber input** — Select a source or a named AFV. Each named set shows the scroll, creator, variant, file size and scan ID.
+5. **Surface input** — Select the source of the winding-surface predictions.
+
+Expand **Files and links** for file paths and community URLs. Expand **Optional settings** for storage, export and solver controls.
+To flatten and export all turns, select `RUN_EXPORT_SHEETS`. Otherwise Stage 9 shows a sample command.
+
+Select **Runtime → Change runtime type** and choose a GPU. Select **Run all**. The nine stages run in order.
+Colab can ask for Drive access. A blank upload or Drive path opens a file picker during setup.
 
 | Source | Fibers | Winding surfaces |
 |:---|:---|:---|
-| Community | Choose a creator for the selected scan (default). For another contributor, enter the name, HTTPS URL and SHA-256. | Enter the creator and HTTPS URL of a `winding-tiles-v1` manifest. The manifest SHA-256 is optional. |
-| Custom upload | Upload an `.afv` file. | Upload a ZIP with `winding_tiles.json` and its NPZ tiles. Keep the relative paths. |
-| Google Drive | Browse for an `.afv` file. | Browse for `winding_tiles.json`. Keep the tiles in place. |
-| Infer | Trace fibers with [Qual’s AFV v2 model](https://huggingface.co/Qualzz20/afv_fiber_9um_v2). | Run the [ScrollPrize model](https://huggingface.co/scrollprize/winding_surface_model) on the CT (default). |
+| Community | **Match scan** uses the first complete set listed for the exact scan. To use **Other URL**, enter the creator, HTTPS URL and SHA-256. | Enter the creator and HTTPS URL of a `winding-tiles-v1` manifest. The manifest SHA-256 is optional. |
+| Custom upload | Enter a local AFV path or upload an `.afv` file. | Enter a local manifest path or upload a ZIP with `winding_tiles.json` and the NPZ tiles. Keep the relative paths. |
+| Google Drive | Enter the AFV path or browse after connection. | Enter the manifest path or browse for `winding_tiles.json` after connection. |
+| Infer | Trace fibers with [Qual’s AFV v2 model](https://huggingface.co/Qualzz20/afv_fiber_9um_v2). | Run the [ScrollPrize model](https://huggingface.co/scrollprize/winding_surface_model) on the CT. |
+
+The menus are static. Stage 1 checks that a named AFV matches the scan and region before download. If there is no match, select a different input.
 
 [Praveen Perera](https://huggingface.co/datasets/praveenperera/afv-v2-fibers) supplies cleaned AFVs for 20 scans.
 PHerc0483A scan `20250521140913` also has a raw AFV from [Paulo Sergio Camillo](https://huggingface.co/datasets/pscamillo/afv-v2-fibers-483a).
@@ -35,9 +43,8 @@ PHerc0483A scan `20250521140913` also has a raw AFV from [Paulo Sergio Camillo](
 The catalog contains 37 AFVs across 27 scans. A CT listing indicates availability only. The selected inputs must support its resolution.
 
 Even a pilot downloads the full AFV (4.95 GiB for PHerc0175A). Use Drive for large files.
-For uploaded files already in Colab, enter the local path. Use **Optional settings** for geometry, storage and solver parameters.
+Use `MyDrive/` or `/content/drive/` for Drive paths. Select **Custom upload** for an existing file in the runtime.
 
-**Check settings** confirms your choices and prompts for uploads. If there is no matching preset, select another input.
 Fiber inference requires isotropic uint8 CT at 8.64–9.6 µm. It supports PHerc0125 scan `20261202110721`.
 The 2.403 µm scans of PHerc0846A and PHerc1203 require a matching AFV.
 Full scroll uses the AFV extent or the full CT for inferred fibers. The inference pilot uses a central 192 × 192 voxel area.

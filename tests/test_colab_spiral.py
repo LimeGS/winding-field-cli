@@ -103,7 +103,10 @@ def test_colab_custom_afv_registration_and_cache(pilot, tmp_path, local_scan):
     make_afv(afv, local_scan)
     original = file_sha(afv)
     params = dict(
-        USE_DRIVE=False, AFV_SOURCE="custom", CUSTOM_AFV_PATH=str(afv), SCAN="20261202110721"
+        USE_DRIVE=False,
+        FIBER_INPUT="Custom upload",
+        CUSTOM_AFV_PATH=str(afv),
+        SCAN="20261202110721",
     )
     stage(1, pilot, **params)
     with pytest.raises(ValueError, match="Unregistered AFV"):
@@ -154,7 +157,7 @@ def test_colab_registered_vc3d_fibres(pilot, local_scan, mode):
         )
         pilot["META_SHA"]["PHerc0175A"] = file_sha(meta)
     else:
-        stage(1, pilot, USE_DRIVE=False, AFV_SOURCE="custom", CUSTOM_AFV_PATH=str(afv))
+        stage(1, pilot, USE_DRIVE=False, FIBER_INPUT="Custom upload", CUSTOM_AFV_PATH=str(afv))
     stage(3, pilot)
     assert pilot["afv_path"] == afv
     assert pilot["plan_inputs"]["afv_sha256"] == file_sha(afv)
@@ -172,7 +175,7 @@ def test_colab_roi_with_inferred_surfaces(pilot, local_scan, source):
     ct, _ = local_scan
     afv = pilot["AFV_CACHE"] / "PHerc0175A_afv_v2_clean.afv"
     make_afv(afv, local_scan, embed=True)
-    kwargs = {"MODE": "custom_roi", "ROI_ZYX": "4 36 8 40 0 32"}
+    kwargs = {"MODE": "Custom ROI", "ROI_ZYX": "4 36 8 40 0 32"}
     if source == "public":
         stage(1, pilot, skip_options=True, **kwargs)
         meta = afv.with_suffix(".json")
@@ -188,7 +191,14 @@ def test_colab_roi_with_inferred_surfaces(pilot, local_scan, source):
         )
         pilot["META_SHA"]["PHerc0175A"] = file_sha(meta)
     else:
-        stage(1, pilot, **kwargs, USE_DRIVE=False, AFV_SOURCE="custom", CUSTOM_AFV_PATH=str(afv))
+        stage(
+            1,
+            pilot,
+            **kwargs,
+            USE_DRIVE=False,
+            FIBER_INPUT="Custom upload",
+            CUSTOM_AFV_PATH=str(afv),
+        )
     stage(3, pilot)
     assert pilot["bounds_zyx"] == [4, 36, 8, 40, 0, 32]
     assert pilot["nodes_zyx"] == [8, 8, 8]
@@ -207,7 +217,7 @@ def test_colab_roi_with_inferred_surfaces(pilot, local_scan, source):
 def test_colab_custom_rejects_wrong_embedded_scan(pilot, tmp_path, local_scan):
     afv = tmp_path / "wrong.afv"
     make_afv(afv, ("other", local_scan[1]), embed=True)
-    stage(1, pilot, USE_DRIVE=False, AFV_SOURCE="custom", CUSTOM_AFV_PATH=str(afv))
+    stage(1, pilot, USE_DRIVE=False, FIBER_INPUT="Custom upload", CUSTOM_AFV_PATH=str(afv))
     with pytest.raises(ValueError, match="AFV source mismatch"):
         stage(3, pilot)
 
@@ -218,8 +228,8 @@ def test_colab_infer_fresh_resume_reuse_and_tamper(pilot, local_scan):
         1,
         pilot,
         USE_DRIVE=False,
-        AFV_SOURCE="infer",
-        MODE="custom_roi",
+        FIBER_INPUT="Infer",
+        MODE="Custom ROI",
         ROI_ZYX="0 48, 8 56, 16 64",
     )
     calls = []
@@ -277,20 +287,24 @@ def test_colab_infer_fresh_resume_reuse_and_tamper(pilot, local_scan):
 
 def test_colab_invalid_fibre_settings(pilot, local_scan):
     with pytest.raises(ValueError, match="registered scan"):
-        stage(1, pilot, USE_DRIVE=False, SCAN="20261202110721", AFV_SOURCE="public")
-    with pytest.raises(ValueError, match="CUSTOM_AFV_PATH"):
-        stage(1, pilot, USE_DRIVE=False, AFV_SOURCE="custom")
-    with pytest.raises(ValueError, match="custom_roi"):
         stage(
             1,
             pilot,
             USE_DRIVE=False,
-            AFV_SOURCE="infer",
-            MODE="full_scroll",
-            ROI_ZYX="1 2",
+            SCAN="20261202110721",
+            FIBER_INPUT="Community fibers · Match scan",
         )
+    with pytest.raises(ValueError, match="CUSTOM_AFV_PATH"):
+        stage(1, pilot, USE_DRIVE=False, FIBER_INPUT="Custom upload")
+    stage(1, pilot, USE_DRIVE=False, FIBER_INPUT="Infer", MODE="Full scroll", ROI_ZYX="1 2")
+    assert pilot["requested_roi"] is None and not pilot["ROI_ZYX"]
     stage(
-        1, pilot, USE_DRIVE=False, AFV_SOURCE="infer", MODE="custom_roi", ROI_ZYX="0 1000 0 48 0 48"
+        1,
+        pilot,
+        USE_DRIVE=False,
+        FIBER_INPUT="Infer",
+        MODE="Custom ROI",
+        ROI_ZYX="0 1000 0 48 0 48",
     )
     pilot["run_cmd"] = lambda cmd: pytest.fail("invalid region started inference")
     with pytest.raises(ValueError, match="inside"):
@@ -324,11 +338,11 @@ def surface_bundle(pilot, tmp_path, local_scan):
     manifest.write_text(json.dumps(doc))
     params = dict(
         USE_DRIVE=False,
-        AFV_SOURCE="custom",
+        FIBER_INPUT="Custom upload",
         CUSTOM_AFV_PATH=str(afv),
-        SURFACE_SOURCE="custom",
+        SURFACE_INPUT="Custom upload",
         CUSTOM_SURFACE_PATH=str(folder),
-        MODE="custom_roi",
+        MODE="Custom ROI",
         ROI_ZYX="0 32 0 32 0 32",
     )
     return params, manifest
@@ -390,7 +404,7 @@ def test_colab_public_surface_download_and_reuse(pilot, surface_bundle, monkeypa
 
     monkeypatch.setattr(request, "urlopen", download)
     params.update(
-        SURFACE_SOURCE="public",
+        SURFACE_INPUT="Community predictions",
         PUBLIC_SURFACE_URL=url,
         SURFACE_CREATOR="Example",
         PUBLIC_SURFACE_SHA256=file_sha(manifest) if pin else "",
@@ -416,7 +430,7 @@ def test_colab_public_surface_download_and_reuse(pilot, surface_bundle, monkeypa
 
 def test_colab_rejects_incompatible_surfaces_before_tracing(pilot, surface_bundle):
     params, manifest = surface_bundle
-    params.update(AFV_SOURCE="infer", CUSTOM_SURFACE_PATH=str(manifest))
+    params.update(FIBER_INPUT="Infer", CUSTOM_SURFACE_PATH=str(manifest))
     stage(1, pilot, **params)
     pilot["run_cmd"] = lambda cmd: pytest.fail("unexpected inference")
     doc = json.loads(manifest.read_bytes())
@@ -431,7 +445,7 @@ def test_colab_rejects_incompatible_surfaces_before_tracing(pilot, surface_bundl
 
 def test_colab_qual_tracing_uses_imported_surfaces(pilot, surface_bundle):
     params, manifest = surface_bundle
-    params.update(AFV_SOURCE="infer", CUSTOM_SURFACE_PATH=str(manifest))
+    params.update(FIBER_INPUT="Infer", CUSTOM_SURFACE_PATH=str(manifest))
     stage(1, pilot, **params)
     calls = []
 
@@ -471,13 +485,13 @@ def test_colab_surface_gap_inside_region(pilot, surface_bundle):
 
 def test_colab_surface_form_checks(pilot):
     with pytest.raises(ValueError, match="CUSTOM_SURFACE_PATH"):
-        stage(1, pilot, USE_DRIVE=False, SURFACE_SOURCE="custom")
+        stage(1, pilot, USE_DRIVE=False, SURFACE_INPUT="Custom upload")
     with pytest.raises(ValueError, match="HTTPS"):
         stage(
             1,
             pilot,
             USE_DRIVE=False,
-            SURFACE_SOURCE="public",
+            SURFACE_INPUT="Community predictions",
             PUBLIC_SURFACE_URL="file:///tmp/surface",
         )
     with pytest.raises(ValueError, match="PUBLIC_SURFACE_SHA256"):
@@ -485,7 +499,7 @@ def test_colab_surface_form_checks(pilot):
             1,
             pilot,
             USE_DRIVE=False,
-            SURFACE_SOURCE="public",
+            SURFACE_INPUT="Community predictions",
             PUBLIC_SURFACE_URL="https://example.invalid/manifest",
             PUBLIC_SURFACE_SHA256="invalid",
         )
@@ -596,11 +610,11 @@ def test_colab_linked_afv_uses_embedded_registration(pilot, tmp_path, local_scan
     stage(
         1,
         pilot,
-        AFV_PROVIDER="other",
+        FIBER_INPUT="Community fibers · Other URL",
         AFV_CREATOR="Researcher",
         PUBLIC_AFV_SHA256=sha,
         PUBLIC_AFV_URL="https://example.org/test.afv",
-        MODE="custom_roi",
+        MODE="Custom ROI",
         ROI_ZYX="0 48 0 48 0 48",
     )
     cached = pilot["CACHE_ROOT"] / f"{sha}.afv"
@@ -612,7 +626,14 @@ def test_colab_linked_afv_uses_embedded_registration(pilot, tmp_path, local_scan
 
 
 def test_raw_provider_requires_exact_ct_before_download(pilot, local_scan):
-    stage(1, pilot, SCAN="20250521140913", AFV_PROVIDER="pscamillo")
+    stage(
+        1,
+        pilot,
+        SCAN="20250521140913",
+        FIBER_INPUT=pilot["dataset_label"](
+            "20250521140913", pilot["FIBER_CATALOG"]["20250521140913"]["pscamillo"]
+        ),
+    )
     with pytest.raises(ValueError, match="registered CT volume"):
         stage(3, pilot)
 
@@ -627,8 +648,10 @@ def test_colab_pinned_provider_download_and_registration(pilot, monkeypatch, tmp
         1,
         pilot,
         SCAN="20250521140913",
-        AFV_PROVIDER="pscamillo",
-        MODE="custom_roi",
+        FIBER_INPUT=pilot["dataset_label"](
+            "20250521140913", pilot["FIBER_CATALOG"]["20250521140913"]["pscamillo"]
+        ),
+        MODE="Custom ROI",
         ROI_ZYX="0 48 0 48 0 48",
     )
     preset = pilot["preset"]

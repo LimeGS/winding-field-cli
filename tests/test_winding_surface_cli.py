@@ -846,7 +846,7 @@ def test_colab_notebook_structure_and_syntax():
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text())
     assert nb["nbformat"] == 4
-    assert len(nb["cells"]) == 23
+    assert len(nb["cells"]) == 25
     header = "".join(nb["cells"][0]["source"])
     assert header.startswith("# Winding Field · CT to flattened meshes")
     assert all(stage in header for stage in ("1–3", "4–6", "7–8", "**9**"))
@@ -856,8 +856,8 @@ def test_colab_notebook_structure_and_syntax():
 
     md_cells = [c for c in nb["cells"] if c["cell_type"] == "markdown"]
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(md_cells) == 12
-    assert len(code_cells) == 11
+    assert len(md_cells) == 13
+    assert len(code_cells) == 12
 
     md_source = "\n".join("".join(c["source"]) for c in md_cells)
     for stage in range(1, 10):

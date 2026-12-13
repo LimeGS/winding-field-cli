@@ -16,11 +16,11 @@ def stage(number, scope, *, skip_options=False, **params):
             if source.startswith("## Stage "):
                 active = source.startswith(f"## Stage {number} ")
             continue
-        if not active or (skip_options and cell["id"] == "run-options"):
+        if not active or (skip_options and cell["id"] in ("file-options", "run-options")):
             continue
         for line in source.splitlines():
             name = line.partition(" = ")[0]
-            if ("# @param" in line or "# input" in line) and name in params:
+            if "# @param" in line and name in params:
                 unused.remove(name)
                 source = source.replace(line, f"{name} = {params[name]!r}")
         executed.append(cell["id"])
