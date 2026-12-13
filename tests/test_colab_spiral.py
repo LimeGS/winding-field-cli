@@ -392,6 +392,7 @@ def test_colab_public_surface_download_and_reuse(pilot, surface_bundle, monkeypa
     params.update(
         SURFACE_SOURCE="public",
         PUBLIC_SURFACE_URL=url,
+        SURFACE_CREATOR="Example",
         PUBLIC_SURFACE_SHA256=file_sha(manifest) if pin else "",
     )
     stage(1, pilot, **params)
@@ -586,3 +587,80 @@ def test_colab_refuses_reuse_after_tile_change(pilot, tmp_path):
     checkpoint.write_bytes(checkpoint.read_bytes() + b" ")
     with pytest.raises(ValueError, match="changed since merging"):
         stage(6, pilot)
+
+
+def test_colab_linked_afv_uses_embedded_registration(pilot, tmp_path, local_scan):
+    afv = tmp_path / "input.afv"
+    make_afv(afv, local_scan, embed=True)
+    sha = file_sha(afv)
+    stage(
+        1,
+        pilot,
+        AFV_PROVIDER="other",
+        AFV_CREATOR="Researcher",
+        PUBLIC_AFV_SHA256=sha,
+        PUBLIC_AFV_URL="https://example.org/test.afv",
+        MODE="custom_roi",
+        ROI_ZYX="0 48 0 48 0 48",
+    )
+    cached = pilot["CACHE_ROOT"] / f"{sha}.afv"
+    cached.write_bytes(afv.read_bytes())
+    stage(3, pilot)
+    assert pilot["afv_path"] == cached
+    assert pilot["plan_inputs"]["afv_sha256"] == sha
+    assert pilot["credits"]["fibers"] == "Community · Researcher (as entered)"
+
+
+def test_raw_provider_requires_exact_ct_before_download(pilot, local_scan):
+    stage(1, pilot, SCAN="20250521140913", AFV_PROVIDER="pscamillo")
+    with pytest.raises(ValueError, match="registered CT volume"):
+        stage(3, pilot)
+
+
+def test_colab_pinned_provider_download_and_registration(pilot, monkeypatch, tmp_path, local_scan):
+    from io import BytesIO
+    from urllib import request
+    import sqlite3
+    import winding_field.io as io
+
+    stage(
+        1,
+        pilot,
+        SCAN="20250521140913",
+        AFV_PROVIDER="pscamillo",
+        MODE="custom_roi",
+        ROI_ZYX="0 48 0 48 0 48",
+    )
+    preset = pilot["preset"]
+    ct = "s3://vesuvius-challenge-open-data/PHerc0483A/volumes/" + preset["volume"]
+    monkeypatch.setattr(
+        io, "resolve_source", lambda **kw: dict(source=ct, scan=kw["scan"], voxel_um=9.0)
+    )
+    reader = io.Volume
+    monkeypatch.setattr(io, "Volume", lambda source, **kw: reader(str(local_scan[0]), **kw))
+    afv = tmp_path / "raw.afv"
+    make_afv(afv, local_scan)
+    with sqlite3.connect(afv) as db:
+        root = json.loads(db.execute("SELECT value FROM metadata WHERE key='root'").fetchone()[0])
+        root.update(
+            vc_open_data_source_original_resolution=9.0,
+            vc_open_data_source_coordinate_scale_factor=1,
+            vc_open_data_source_coordinate_level=0,
+            coordinate_base_shape_zyx=list(local_scan[1]),
+        )
+        db.execute("UPDATE metadata SET value=? WHERE key='root'", (json.dumps(root),))
+        db.execute("UPDATE metadata SET value='{}' WHERE key='frame'")
+    preset.update(bytes=afv.stat().st_size, sha256=file_sha(afv))
+
+    def download(req, timeout):
+        assert req.full_url == preset["url"]
+        response = BytesIO(afv.read_bytes())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(request, "urlopen", download)
+    stage(3, pilot)
+    assert pilot["nblocks"] == 1
+    assert pilot["afv_sha"] == preset["sha256"]
+    assert "Paulo Sergio Camillo" in pilot["credits"]["fibers"]
+    assert pilot["afv_path"].parent != pilot["AFV_CACHE"]

@@ -75,9 +75,9 @@ def test_optional_section_is_closed_and_matches_defaults(notebook):
     def controls(key):
         return [s.split()[0] for s in cells[key]["source"] if "# @param" in s]
 
-    assert controls("cell-02") == ["SCAN", "MODE", "ROI_ZYX"]
+    assert controls("cell-02") == []
     optional = controls("run-options")
-    assert len(set(optional)) == 30
+    assert len(set(optional)) == 24
     initial = {}
     stage(1, initial)
     stage(1, notebook, skip_options=True)
@@ -107,31 +107,180 @@ def test_invalid_custom_roi_stops_at_setup(notebook, roi):
         stage(1, notebook, skip_options=True, MODE="custom_roi", ROI_ZYX=roi)
 
 
-def test_scan_options_identify_scroll_and_fibres(notebook):
-    nb = json.loads(NOTEBOOK.read_text())
-    line = next(s for s in nb["cells"][2]["source"] if s.startswith("SCAN = "))
-    labels, _ = json.JSONDecoder().raw_decode(line.split("# @param ")[1])
+def test_scan_catalog_and_community_coverage(notebook):
     catalog = notebook["SCAN_CATALOG"]
-    assert len(labels) == len(catalog) == 23
-    assert {label.split(" · ")[0] for label in labels} == set(catalog)
-    assert notebook["SCAN"] in labels
+    presets = notebook["FIBER_CATALOG"]
+    assert len(catalog) == 74 and len(presets) == 27
     assert notebook["SCAN_ID"] == "20250521115057"
-    assert {scroll for scroll, _, public in catalog.values() if public} == set(notebook["META_SHA"])
-    assert len(notebook["META_SHA"]) == 20
-    for label in labels:
-        scan, scroll, pitch, route = label.split(" · ")
-        if route == "Custom AFV":
-            with pytest.raises(ValueError, match="CUSTOM_AFV_PATH"):
-                stage(1, notebook, SCAN=label, skip_options=True)
-            stage(1, notebook, SCAN=label, AFV_SOURCE="custom", CUSTOM_AFV_PATH="my.afv")
-        else:
-            stage(1, notebook, SCAN=label, skip_options=True)
+    assert {catalog[k][0] for k in presets if "praveenperera" in presets[k]} == set(
+        notebook["META_SHA"]
+    )
+    for scan, (scroll, pitch) in catalog.items():
+        stage(1, notebook, SCAN=scan, AFV_SOURCE="custom", CUSTOM_AFV_PATH="my.afv")
         assert notebook["RUN_BASE"].parts[-3:] == (scroll, scan, "pilot_slab")
-        assert notebook["scan_pitch"] == float(pitch.split()[0])
-        assert (
-            notebook["fibre_source"]
-            == {"Public AFV": "public", "Qual V2": "infer", "Custom AFV": "custom"}[route]
-        )
+        assert notebook["scan_pitch"] == pitch
+        for provider, item in presets.get(scan, {}).items():
+            stage(1, notebook, SCAN=scan, skip_options=True, AFV_PROVIDER=provider)
+            assert notebook["fiber_label"].startswith(item["label"])
+            assert item["bytes"] > 0
+            if "volume" in item:
+                assert item["volume"].startswith(scan + "-")
+                assert len(item["sha256"]) == 64
+                assert item["url"].startswith("https://")
+    stage(1, notebook, SCAN="20250521140913", AFV_PROVIDER="pscamillo")
+    assert "Paulo Sergio Camillo" in notebook["fiber_label"]
+    with pytest.raises(ValueError, match="registered scan"):
+        stage(1, notebook, AFV_PROVIDER="pscamillo")
+
+
+def test_simple_view_filters_providers_and_ignores_hidden_roi(notebook):
+    pytest.importorskip("ipywidgets")
+    panel, selection, _ = notebook["make_picker"]()
+    scan_box, mode_box, roi_box, fibers, surfaces = panel.children
+    scan, mode, roi = [box.children[1] for box in (scan_box, mode_box, roi_box)]
+    assert all("AFV" not in label and "Qual" not in label for label, _ in scan.options)
+    assert len(scan.options) == 75
+    assert roi_box.layout.display == "none"
+    mode.value = "custom_roi"
+    roi.value = "0 12 0 12 0 12"
+    assert roi_box.layout.display == "flex" and selection()["ROI_ZYX"] == roi.value
+    mode.value = "full_scroll"
+    assert roi_box.layout.display == "none" and not selection()["ROI_ZYX"]
+    provider = fibers.children[2].children[0]
+    scan.value = "20250521140913"
+    assert "Praveen Perera" in provider.options[0][0]
+    assert "Paulo Sergio Camillo" in provider.options[1][0]
+    provider.value = "pscamillo"
+    assert selection()["AFV_PROVIDER"] == "pscamillo"
+    for f in ("public", "upload", "drive", "infer"):
+        fibers.children[1].value = f
+        for s in ("public", "upload", "drive", "infer"):
+            surfaces.children[1].value = s
+            state = selection()
+            assert (state["AFV_SOURCE"], state["SURFACE_SOURCE"]) == (f, s)
+            assert state["SCAN"] == "20250521140913"
+            for box in (fibers, surfaces):
+                assert sum(c.layout.display != "none" for c in box.children[2:]) == 1
+    scan.value = "20261202110721"
+    assert selection()["AFV_SOURCE"] == selection()["SURFACE_SOURCE"] == "infer"
+    assert provider.value == "other" and len(provider.options) == 1
+    scan.value = "20250521115057"
+    assert provider.value == "praveenperera"
+
+
+def test_imported_inputs_and_contributor_labels(notebook):
+    opts = dict(
+        AFV_SOURCE="public", AFV_PROVIDER="other", PUBLIC_AFV_URL="https://example.org/x.afv"
+    )
+    with pytest.raises(ValueError, match="PUBLIC_AFV_SHA256"):
+        stage(1, notebook, **opts)
+    opts.update(PUBLIC_AFV_SHA256="a" * 64)
+    with pytest.raises(ValueError, match="contributor"):
+        stage(1, notebook, **opts)
+    opts.update(
+        AFV_CREATOR="A",
+        SURFACE_SOURCE="public",
+        PUBLIC_SURFACE_URL="https://example.org/manifest.json",
+    )
+    with pytest.raises(ValueError, match="contributor"):
+        stage(1, notebook, **opts)
+    stage(1, notebook, **opts, SURFACE_CREATOR="B")
+    assert "A (as entered)" in notebook["fiber_label"]
+    assert "B (as entered)" in notebook["surface_label"]
+
+
+def test_surface_archive_and_drive_scope(notebook, tmp_path):
+    from zipfile import ZipFile
+
+    archive = tmp_path / "tiles.zip"
+    with ZipFile(archive, "w") as z:
+        z.writestr("bundle/winding_tiles.json", "{}")
+        z.writestr("bundle/tiles/0.npz", b"tile")
+    path = notebook["unpack_tiles"](archive)
+    assert (path.parent / "tiles/0.npz").read_bytes() == b"tile"
+    notebook["DRIVE_ROOT"] = path.parent
+    assert notebook["drive_path"](str(path)) == path
+    with pytest.raises(ValueError, match="inside Google Drive"):
+        notebook["drive_path"](str(archive))
+    with ZipFile(archive, "w") as z:
+        z.writestr("../x.npz", b"escape")
+    with pytest.raises(ValueError, match="relative"):
+        notebook["unpack_tiles"](archive)
+    assert not (tmp_path / "x.npz").exists()
+
+
+@pytest.mark.parametrize(
+    "scan,source,z0,z1",
+    [
+        ("20250521115057", "qual_1mm", 1490, 11486),
+        ("20250821151825", "qual_3mm", 9425, 11985),
+    ],
+)
+def test_partial_preset_bounds(notebook, scan, source, z0, z1):
+    opts = dict(SCAN=scan, AFV_PROVIDER=source)
+    with pytest.raises(ValueError, match="covers only"):
+        stage(1, notebook, MODE="full_scroll", **opts)
+    with pytest.raises(ValueError, match="covers only"):
+        stage(1, notebook, MODE="custom_roi", ROI_ZYX=f"{z0 - 1} {z1} 0 16 0 16", **opts)
+    stage(1, notebook, MODE="custom_roi", ROI_ZYX=f"{z0} {z1} 0 16 0 16", **opts)
+    assert "Qual" in notebook["fiber_label"]
+
+
+def test_colab_picker_snapshot_and_uploads(monkeypatch, tmp_path):
+    pytest.importorskip("ipywidgets")
+    from pathlib import Path
+    from zipfile import ZipFile
+    from IPython import display
+
+    monkeypatch.chdir(tmp_path)
+    colab = ModuleType("google.colab")
+    google = ModuleType("google")
+    google.colab = colab
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.colab", colab)
+    monkeypatch.setattr(display, "display", lambda *_: None)
+    uploads = []
+
+    def upload(target_dir):
+        file = Path(target_dir) / ("test.zip" if uploads else "test.afv")
+        if uploads:
+            with ZipFile(file, "w") as zipfile:
+                zipfile.writestr("winding_tiles.json", "{}")
+        else:
+            file.write_bytes(b"input")
+        uploads.append(file)
+        return {str(file): b""}
+
+    colab.files = ModuleType("files")
+    colab.files.upload = upload
+    cells = {c["id"]: "".join(c["source"]) for c in json.loads(NOTEBOOK.read_text())["cells"]}
+    scope = {}
+    exec(cells["cell-02"], scope)
+    scope["USE_DRIVE"] = False
+    panel = scope["panel"]
+    fiber, surface = panel.children[-2:]
+    fiber.children[1].value = "upload"
+    surface.children[1].value = "upload"
+    exec(cells["run-check"], scope)
+    assert scope["CUSTOM_AFV_PATH"] == str(uploads[0])
+    assert Path(scope["CUSTOM_SURFACE_PATH"]).name == "winding_tiles.json"
+    exec(cells["run-check"], scope)
+    assert len(uploads) == 2
+    scope["DRIVE_ROOT"] = tmp_path
+    scope["mount_drive"] = lambda: None
+    drive_file = tmp_path / "my.afv"
+    drive_file.touch()
+    fiber.children[1].value = "drive"
+    browse, listing, path, _ = fiber.children[4].children
+    browse.click()
+    dropdown, choose = listing.children
+    dropdown.value = str(drive_file)
+    choose.click()
+    assert path.value == str(drive_file)
+    assert scope["FIBER_INPUT"] == "upload"
+    exec(cells["run-check"], scope)
+    assert scope["FIBER_INPUT"] == "drive" and scope["CUSTOM_AFV_PATH"] == str(drive_file)
+    assert scope["SURFACE_INPUT"] == "upload"
 
 
 @pytest.mark.parametrize("scan", ["20261202110721", "20260319102732", "20260319130212"])
@@ -139,7 +288,7 @@ def test_alternate_scans_never_reuse_registered_fibres(notebook, scan):
     with pytest.raises(ValueError, match="registered scan"):
         stage(1, notebook, SCAN=scan, AFV_SOURCE="public")
     if scan == "20261202110721":
-        stage(1, notebook, SCAN=scan, skip_options=True)
+        stage(1, notebook, SCAN=scan, skip_options=True, AFV_SOURCE="infer")
         assert (notebook["SCROLL"], notebook["fibre_source"]) == ("PHerc0125", "infer")
     else:
         with pytest.raises(ValueError, match="Qual V2"):
@@ -168,7 +317,7 @@ def test_new_catalog_scan_id(notebook, monkeypatch):
         return response
 
     monkeypatch.setattr(request, "urlopen", fetch)
-    stage(1, notebook, SCAN=scan, skip_options=True)
+    stage(1, notebook, SCAN=scan, skip_options=True, AFV_SOURCE="infer")
     assert notebook["RUN_BASE"].parts[-3:] == ("PHerc0175B", scan, "pilot_slab")
     assert notebook["fibre_source"] == "infer"
     samples["PHerc0175A"] = samples["PHerc0175B"]

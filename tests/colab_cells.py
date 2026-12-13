@@ -20,7 +20,7 @@ def stage(number, scope, *, skip_options=False, **params):
             continue
         for line in source.splitlines():
             name = line.partition(" = ")[0]
-            if "# @param" in line and name in params:
+            if ("# @param" in line or "# input" in line) and name in params:
                 unused.remove(name)
                 source = source.replace(line, f"{name} = {params[name]!r}")
         executed.append(cell["id"])
