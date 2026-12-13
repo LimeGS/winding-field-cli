@@ -848,7 +848,11 @@ def test_colab_notebook_structure_and_syntax():
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) == 23
     header = "".join(nb["cells"][0]["source"])
-    assert "notebooks/scroll_winding_surface_to_spiral.ipynb" in header
+    assert header.startswith("# Winding Field · CT to flattened meshes")
+    assert all(stage in header for stage in ("1–3", "4–6", "7–8", "**9**"))
+    assert "https://" not in header and "Default" not in header
+    readme = (nb_path.parents[1] / "README.md").read_text()
+    assert f"notebooks/{nb_path.name}" in readme
 
     md_cells = [c for c in nb["cells"] if c["cell_type"] == "markdown"]
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
