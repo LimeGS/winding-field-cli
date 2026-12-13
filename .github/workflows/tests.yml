@@ -168,3 +168,34 @@ jobs:
           winding-field patch-visuals --help
           winding-field run-watch --help
           python -I examples/ct_visuals.py --output "$RUNNER_TEMP/ct-visuals"
+
+  colab-reader:
+    needs: preflight
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    permissions:
+      contents: read
+    steps:
+      - run: apt-get update -qq && apt-get install -y --no-install-recommends git ca-certificates curl
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install packaging numpy==2.0.2 cmake==3.31.10
+      - name: Build and import the Colab reader on Ubuntu 22.04
+        env:
+          PYTHONPATH: tests
+        run: |
+          python - <<'PY'
+          import json, subprocess, sys
+          from colab_cells import NOTEBOOK, stage
+
+          scope = {}
+          stage(1, scope, USE_DRIVE=False)
+          cell = next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "cell-04")
+          build, marker, _ = "".join(cell["source"]).partition('print("[4/5]')
+          assert marker
+          exec(build, scope)
+          subprocess.run([sys.executable, "-m", "pip", "install", scope["cached_wheels"][-1]], check=True)
+          from vc_reader.reader import ObjectStore, ZarrReader, ArrayMeta, decode_chunk
+          PY
