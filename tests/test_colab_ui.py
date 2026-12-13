@@ -4,23 +4,18 @@ import json
 import shlex
 import subprocess
 import sys
-from pathlib import Path
 from types import ModuleType
 
 import pytest
 
-NOTEBOOK = Path(__file__).resolve().parents[1] / "notebooks/scroll_winding_surface_to_spiral.ipynb"
-
-
-def cell(stage):
-    return "".join(json.loads(NOTEBOOK.read_text())["cells"][2 * stage]["source"])
+from colab_cells import NOTEBOOK, stage
 
 
 @pytest.fixture
 def notebook(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     scope = {}
-    exec(cell(1).replace("USE_DRIVE = True", "USE_DRIVE = False"), scope)
+    stage(1, scope, USE_DRIVE=False)
     return scope
 
 
@@ -61,8 +56,52 @@ def test_export_off_shows_copyable_command(notebook, tmp_path, capsys):
         turn_id="pilot",
         run_cmd=lambda *args: pytest.fail("Export must stay off by default"),
     )
-    exec(cell(9), notebook)
+    stage(9, notebook)
     out = capsys.readouterr().out
     cmd = shlex.split(out.split("Shell command", 1)[1])
     assert cmd == notebook["sample_cmd"]
     assert cmd[cmd.index("--mesh-bundle") + 1] == str(tmp_path / "turn 1")
+
+
+def test_optional_section_is_closed_and_matches_defaults(notebook):
+    nb = json.loads(NOTEBOOK.read_text())
+    cells = {c["id"]: c for c in nb["cells"]}
+    assert nb["metadata"]["colab"]["collapsed_sections"] == [
+        cells["optional-settings"]["metadata"]["id"]
+    ]
+    assert cells["optional-settings"]["source"][0].startswith("### Optional settings")
+    assert cells["check-settings"]["source"][0].startswith("### Check settings")
+
+    def controls(key):
+        return [s.split()[0] for s in cells[key]["source"] if "# @param" in s]
+
+    assert controls("cell-02") == ["SCROLL", "MODE", "ROI_ZYX"]
+    optional = controls("run-options")
+    assert len(set(optional)) == 31
+    initial = {}
+    stage(1, initial)
+    stage(1, notebook, skip_options=True)
+    assert {k: notebook[k] for k in optional} == {k: initial[k] for k in optional}
+
+
+@pytest.mark.parametrize(
+    "mode,roi,expected",
+    [
+        ("pilot_slab", "", "Pilot"),
+        ("full_scroll", "", "Full scroll"),
+        ("custom_roi", "0 48, 8 56, 16 64", "Z [0, 48) · Y [8, 56) · X [16, 64)"),
+    ],
+)
+def test_minimal_setup_resets_previous_options(notebook, mode, roi, expected):
+    stage(1, notebook, AFV_SOURCE="infer", RUN_EXPORT_SHEETS=True, USE_DRIVE=False)
+    stage(1, notebook, skip_options=True, MODE=mode, ROI_ZYX=roi)
+    assert expected in notebook["region_label"]
+    assert notebook["AFV_SOURCE"] == "public" and notebook["SURFACE_SOURCE"] == "infer"
+    assert not notebook["RUN_EXPORT_SHEETS"]
+    assert notebook["RUN_BASE"].name == mode
+
+
+@pytest.mark.parametrize("roi", ["", "0 16", "-1 9 1 9 1 9", "16 0 0 32 0 32", "0 7 0 10 0 10"])
+def test_invalid_custom_roi_stops_at_setup(notebook, roi):
+    with pytest.raises(ValueError, match="ROI"):
+        stage(1, notebook, skip_options=True, MODE="custom_roi", ROI_ZYX=roi)

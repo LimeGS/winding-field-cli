@@ -6,24 +6,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from colab_cells import stage
 from ct_fixture import write_ct
 from test_native_slim import flatboi_app  # noqa: F401
 from test_spiral_grid import recipe
 from winding_field.cli import main
 from winding_field.util import file_sha
-
-NOTEBOOK = Path(__file__).resolve().parents[1] / "notebooks/scroll_winding_surface_to_spiral.ipynb"
-
-
-def stage(number, scope, **params):
-    cell = json.loads(NOTEBOOK.read_text())["cells"][2 * number]
-    source = "".join(cell["source"])
-    # Override only form defaults, leaving validation and the cell body intact.
-    for name, value in params.items():
-        (line,) = (line for line in source.splitlines() if line.startswith(name + " = "))
-        assert "# @param" in line
-        source = source.replace(line, f"{name} = {value!r}")
-    exec(compile(source, f"{NOTEBOOK}:stage-{number}", "exec"), scope)
 
 
 @pytest.fixture
@@ -179,6 +167,43 @@ def test_colab_registered_vc3d_fibres(pilot, local_scan, mode):
             stage(3, pilot)
 
 
+@pytest.mark.parametrize("source", ["public", "custom"])
+def test_colab_roi_with_inferred_surfaces(pilot, local_scan, source):
+    ct, _ = local_scan
+    afv = pilot["AFV_CACHE"] / "PHerc0175A_afv_v2_clean.afv"
+    make_afv(afv, local_scan, embed=True)
+    kwargs = {"MODE": "custom_roi", "ROI_ZYX": "4 36 8 40 0 32"}
+    if source == "public":
+        stage(1, pilot, skip_options=True, **kwargs)
+        meta = afv.with_suffix(".json")
+        meta.write_text(
+            json.dumps(
+                dict(
+                    exterior_ct=str(ct) + "/0",
+                    sha256=file_sha(afv),
+                    bytes=afv.stat().st_size,
+                    counts={"blocks": 1},
+                )
+            )
+        )
+        pilot["META_SHA"]["PHerc0175A"] = file_sha(meta)
+    else:
+        stage(1, pilot, **kwargs, USE_DRIVE=False, AFV_SOURCE="custom", CUSTOM_AFV_PATH=str(afv))
+    stage(3, pilot)
+    assert pilot["bounds_zyx"] == [4, 36, 8, 40, 0, 32]
+    assert pilot["nodes_zyx"] == [8, 8, 8]
+    assert pilot["surface_args"][0] == "--winding-model-path"
+    first = pilot["STAGE_ROOT"]
+    pilot["ROI_ZYX"] = "4 40 8 40 0 32"
+    stage(3, pilot)
+    assert pilot["STAGE_ROOT"] != first
+    if source == "public":
+        afv.unlink()
+        pilot["ROI_ZYX"] = "0 128 0 32 0 32"
+        with pytest.raises(ValueError, match="inside"):
+            stage(3, pilot)
+
+
 def test_colab_custom_rejects_wrong_embedded_scan(pilot, tmp_path, local_scan):
     afv = tmp_path / "wrong.afv"
     make_afv(afv, ("other", local_scan[1]), embed=True)
@@ -189,7 +214,14 @@ def test_colab_custom_rejects_wrong_embedded_scan(pilot, tmp_path, local_scan):
 
 def test_colab_infer_fresh_resume_reuse_and_tamper(pilot, local_scan):
     bounds = [0, 48, 8, 56, 16, 64]
-    stage(1, pilot, USE_DRIVE=False, AFV_SOURCE="infer", INFERENCE_ROI_ZYX="0 48, 8 56, 16 64")
+    stage(
+        1,
+        pilot,
+        USE_DRIVE=False,
+        AFV_SOURCE="infer",
+        MODE="custom_roi",
+        ROI_ZYX="0 48, 8 56, 16 64",
+    )
     calls = []
 
     def run(cmd):
@@ -238,7 +270,7 @@ def test_colab_infer_fresh_resume_reuse_and_tamper(pilot, local_scan):
     with pytest.raises(ValueError, match="Invalid inferred AFV"):
         stage(3, pilot)
     bounds[1] = 40
-    pilot["INFERENCE_ROI_ZYX"] = " ".join(map(str, bounds))
+    pilot["ROI_ZYX"] = " ".join(map(str, bounds))
     stage(3, pilot)
     assert pilot["afv_path"] != afv and calls[-1] == "run"
 
@@ -248,16 +280,18 @@ def test_colab_invalid_fibre_settings(pilot, local_scan):
         stage(1, pilot, USE_DRIVE=False, SCAN_OVERRIDE="123")
     with pytest.raises(ValueError, match="CUSTOM_AFV_PATH"):
         stage(1, pilot, USE_DRIVE=False, AFV_SOURCE="custom")
-    with pytest.raises(ValueError, match="pilot_slab"):
+    with pytest.raises(ValueError, match="custom_roi"):
         stage(
             1,
             pilot,
             USE_DRIVE=False,
             AFV_SOURCE="infer",
             MODE="full_scroll",
-            INFERENCE_ROI_ZYX="1 2",
+            ROI_ZYX="1 2",
         )
-    stage(1, pilot, USE_DRIVE=False, AFV_SOURCE="infer", INFERENCE_ROI_ZYX="0 1000 0 48 0 48")
+    stage(
+        1, pilot, USE_DRIVE=False, AFV_SOURCE="infer", MODE="custom_roi", ROI_ZYX="0 1000 0 48 0 48"
+    )
     pilot["run_cmd"] = lambda cmd: pytest.fail("invalid region started inference")
     with pytest.raises(ValueError, match="inside"):
         stage(3, pilot)
@@ -294,7 +328,8 @@ def surface_bundle(pilot, tmp_path, local_scan):
         CUSTOM_AFV_PATH=str(afv),
         SURFACE_SOURCE="custom",
         CUSTOM_SURFACE_PATH=str(folder),
-        INFERENCE_ROI_ZYX="0 32 0 32 0 32",
+        MODE="custom_roi",
+        ROI_ZYX="0 32 0 32 0 32",
     )
     return params, manifest
 
@@ -388,7 +423,7 @@ def test_colab_rejects_incompatible_surfaces_before_tracing(pilot, surface_bundl
     with pytest.raises(ValueError, match="surface frame"):
         stage(3, pilot)
     manifest.write_text(json.dumps(doc))
-    pilot["INFERENCE_ROI_ZYX"] = "0 40 0 32 0 32"
+    pilot["ROI_ZYX"] = "0 40 0 32 0 32"
     with pytest.raises(ValueError, match="cover"):
         stage(3, pilot)
 
