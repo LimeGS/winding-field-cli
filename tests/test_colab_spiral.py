@@ -31,9 +31,9 @@ def pilot(tmp_path, monkeypatch):
     ],
 )
 def test_colab_registered_scan(pilot, scroll, scan):
-    stage(1, pilot, USE_DRIVE=False, SCROLL=scroll)
+    stage(1, pilot, USE_DRIVE=False, SCAN=scan)
     assert pilot["SCAN_ID"] == scan
-    assert len(pilot["AFV_SCANS"]) == 20
+    assert pilot["SCROLL"] == scroll and pilot["fibre_source"] == "public"
     assert pilot["RUN_BASE"].parts[-3:] == (scroll, scan, "pilot_slab")
 
 
@@ -103,14 +103,14 @@ def test_colab_custom_afv_registration_and_cache(pilot, tmp_path, local_scan):
     make_afv(afv, local_scan)
     original = file_sha(afv)
     params = dict(
-        USE_DRIVE=False, AFV_SOURCE="custom", CUSTOM_AFV_PATH=str(afv), SCAN_OVERRIDE="1234"
+        USE_DRIVE=False, AFV_SOURCE="custom", CUSTOM_AFV_PATH=str(afv), SCAN="20261202110721"
     )
     stage(1, pilot, **params)
     with pytest.raises(ValueError, match="Unregistered AFV"):
         stage(3, pilot)
     stage(1, pilot, **params, CUSTOM_IN_CT_VOXELS=True)
     stage(3, pilot)
-    assert pilot["SCAN_ID"] == "1234" and pilot["afv_path"] == afv
+    assert pilot["SCAN_ID"] == "20261202110721" and pilot["afv_path"] == afv
     assert json.loads(pilot["fibres_geometry_path"].read_text())["source"] == str(local_scan[0])
     geometry = tmp_path / "frame.json"
     descriptor = dict(source=str(local_scan[0]), origin_xyz_um=[0] * 3, spacing_xyz_um=[9] * 3)
@@ -277,7 +277,7 @@ def test_colab_infer_fresh_resume_reuse_and_tamper(pilot, local_scan):
 
 def test_colab_invalid_fibre_settings(pilot, local_scan):
     with pytest.raises(ValueError, match="registered scan"):
-        stage(1, pilot, USE_DRIVE=False, SCAN_OVERRIDE="123")
+        stage(1, pilot, USE_DRIVE=False, SCAN="20261202110721", AFV_SOURCE="public")
     with pytest.raises(ValueError, match="CUSTOM_AFV_PATH"):
         stage(1, pilot, USE_DRIVE=False, AFV_SOURCE="custom")
     with pytest.raises(ValueError, match="custom_roi"):

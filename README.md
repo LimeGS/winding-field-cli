@@ -12,14 +12,23 @@ Build a winding field from scroll CT, then extract meshes and CT-textured surfac
 Defaults: Lasagna surface observations, Qual V2 fibres/splines and native surfaces
 flattened with Flatboi SLIM. Saved stages let you stop and continue later.
 
-For a GPU pilot, [open the winding-surface notebook in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
-It pins the CLI and core to v2.1.1. Choose `AFV_SOURCE` in Stage 1.
+[Open CT to flattened meshes in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
+The notebook pins the CLI and core to v2.1.1. Select a CT scan and a mode in Stage 1.
+The scan ID identifies the scroll. You can also enter a catalog scan ID for one of the 20 supported scrolls.
 
-- `public` selects the registered CT and downloads the full published AFV (4.95 GiB for PHerc0175A), even for a 4 mm pilot slab.
-- `custom` reads `CUSTOM_AFV_PATH` from Colab or Drive. For unregistered files, provide `CUSTOM_GEOMETRY_PATH` or confirm that the points use the selected CT's level-0 voxels.
-- `infer` traces and caches an AFV with Qual V2 on uint8 CT at isotropic 8.64–9.6 µm. The pilot covers a central 192 × 192 voxel area over the slab height. Set `INFERENCE_ROI_ZYX` to target a specific region. Small crops can lack the wraps needed for spiral calibration.
+- `pilot_slab` uses a 4 mm slab by default.
+- `full_scroll` covers the AFV extent, or the full CT for inferred fibres.
+- `custom_roi` uses `ROI_ZYX` in level 0 voxels. Enter `z0 z1 y0 y1 x0 x1` with exclusive upper limits.
 
-For `custom` and `infer`, set `SCAN_OVERRIDE` to use another catalog scan for the scroll.
+**Optional settings** controls the fibre source (`AFV_SOURCE`).
+
+- `auto` (default) uses a registered public AFV when available. Otherwise it selects Qual V2 on compatible scans.
+- `public` downloads the complete AFV for its registered scan, even for a pilot (4.95 GiB for PHerc0175A).
+- `custom` reads `CUSTOM_AFV_PATH` from Colab or Drive. For unregistered files, provide `CUSTOM_GEOMETRY_PATH` or confirm the coordinates use the selected CT's level 0 voxels.
+- `infer` traces fibres with Qual V2 on isotropic uint8 CT at 8.64–9.6 µm. The pilot uses a central 192 × 192 voxel area.
+
+Of the 23 listed scans, 20 have a public AFV. PHerc0125 scan `20261202110721` uses inference by default.
+The 2.403 µm scans of PHerc0846A and PHerc1203 require a custom AFV registered to the selected scan.
 
 Choose `SURFACE_SOURCE` separately for winding-surface predictions.
 
@@ -27,7 +36,7 @@ Choose `SURFACE_SOURCE` separately for winding-surface predictions.
 - `custom` reads `CUSTOM_SURFACE_PATH`, either a local or Drive `winding_tiles.json` file or its directory. Keep the referenced NPZ tiles.
 - `public` takes an HTTPS `PUBLIC_SURFACE_URL` pointing to a `winding-tiles-v1` manifest with relative NPZ paths. Optionally pin `PUBLIC_SURFACE_SHA256`. The notebook downloads and verifies only tiles intersecting the selected region.
 
-Imported predictions supply both Qual V2 tracing and the field solve without downloading the winding-surface weights. For a cropped bundle, set `INFERENCE_ROI_ZYX` to its level-0 pilot bounds. M7 probability maps alone lack the phase and normal observations required here.
+Imported predictions supply both Qual V2 tracing and the field solve without downloading the winding-surface weights. For a cropped bundle, select `custom_roi` and enter its level 0 bounds in `ROI_ZYX`. M7 probability maps alone lack the phase and normal observations required here.
 
 Start with **1 → 2 → 4**: install, run the demo, then a small region. Use **3**
 for a full scroll only when its plan fits your resources; **5** resumes work,

@@ -75,9 +75,9 @@ def test_optional_section_is_closed_and_matches_defaults(notebook):
     def controls(key):
         return [s.split()[0] for s in cells[key]["source"] if "# @param" in s]
 
-    assert controls("cell-02") == ["SCROLL", "MODE", "ROI_ZYX"]
+    assert controls("cell-02") == ["SCAN", "MODE", "ROI_ZYX"]
     optional = controls("run-options")
-    assert len(set(optional)) == 31
+    assert len(set(optional)) == 30
     initial = {}
     stage(1, initial)
     stage(1, notebook, skip_options=True)
@@ -96,7 +96,7 @@ def test_minimal_setup_resets_previous_options(notebook, mode, roi, expected):
     stage(1, notebook, AFV_SOURCE="infer", RUN_EXPORT_SHEETS=True, USE_DRIVE=False)
     stage(1, notebook, skip_options=True, MODE=mode, ROI_ZYX=roi)
     assert expected in notebook["region_label"]
-    assert notebook["AFV_SOURCE"] == "public" and notebook["SURFACE_SOURCE"] == "infer"
+    assert notebook["fibre_source"] == "public" and notebook["SURFACE_SOURCE"] == "infer"
     assert not notebook["RUN_EXPORT_SHEETS"]
     assert notebook["RUN_BASE"].name == mode
 
@@ -105,3 +105,72 @@ def test_minimal_setup_resets_previous_options(notebook, mode, roi, expected):
 def test_invalid_custom_roi_stops_at_setup(notebook, roi):
     with pytest.raises(ValueError, match="ROI"):
         stage(1, notebook, skip_options=True, MODE="custom_roi", ROI_ZYX=roi)
+
+
+def test_scan_options_identify_scroll_and_fibres(notebook):
+    nb = json.loads(NOTEBOOK.read_text())
+    line = next(s for s in nb["cells"][2]["source"] if s.startswith("SCAN = "))
+    labels, _ = json.JSONDecoder().raw_decode(line.split("# @param ")[1])
+    catalog = notebook["SCAN_CATALOG"]
+    assert len(labels) == len(catalog) == 23
+    assert {label.split(" · ")[0] for label in labels} == set(catalog)
+    assert notebook["SCAN"] in labels
+    assert notebook["SCAN_ID"] == "20250521115057"
+    assert {scroll for scroll, _, public in catalog.values() if public} == set(notebook["META_SHA"])
+    assert len(notebook["META_SHA"]) == 20
+    for label in labels:
+        scan, scroll, pitch, route = label.split(" · ")
+        if route == "Custom AFV":
+            with pytest.raises(ValueError, match="CUSTOM_AFV_PATH"):
+                stage(1, notebook, SCAN=label, skip_options=True)
+            stage(1, notebook, SCAN=label, AFV_SOURCE="custom", CUSTOM_AFV_PATH="my.afv")
+        else:
+            stage(1, notebook, SCAN=label, skip_options=True)
+        assert notebook["RUN_BASE"].parts[-3:] == (scroll, scan, "pilot_slab")
+        assert notebook["scan_pitch"] == float(pitch.split()[0])
+        assert (
+            notebook["fibre_source"]
+            == {"Public AFV": "public", "Qual V2": "infer", "Custom AFV": "custom"}[route]
+        )
+
+
+@pytest.mark.parametrize("scan", ["20261202110721", "20260319102732", "20260319130212"])
+def test_alternate_scans_never_reuse_registered_fibres(notebook, scan):
+    with pytest.raises(ValueError, match="registered scan"):
+        stage(1, notebook, SCAN=scan, AFV_SOURCE="public")
+    if scan == "20261202110721":
+        stage(1, notebook, SCAN=scan, skip_options=True)
+        assert (notebook["SCROLL"], notebook["fibre_source"]) == ("PHerc0125", "infer")
+    else:
+        with pytest.raises(ValueError, match="Qual V2"):
+            stage(1, notebook, SCAN=scan, AFV_SOURCE="infer")
+
+
+def test_invalid_scan_selection(notebook):
+    with pytest.raises(ValueError, match="14-digit"):
+        stage(1, notebook, SCAN="PHerc0175A")
+    with pytest.raises(ValueError, match="does not match"):
+        stage(1, notebook, SCAN="20250521115057 · PHerc0125")
+
+
+def test_new_catalog_scan_id(notebook, monkeypatch):
+    import gzip
+    from io import BytesIO
+    from urllib import request
+
+    scan = "20260102030405"
+    volume = {"properties": {"pixel_size_um": 8.64}, "data": [{"type": "ome-zarr"}]}
+    samples = {"PHerc0175B": {"volumes": {scan: volume}}}
+
+    def fetch(*args, **kwargs):
+        response = BytesIO(gzip.compress(json.dumps({"samples": samples}).encode()))
+        response.headers = {"Content-Encoding": "gzip"}
+        return response
+
+    monkeypatch.setattr(request, "urlopen", fetch)
+    stage(1, notebook, SCAN=scan, skip_options=True)
+    assert notebook["RUN_BASE"].parts[-3:] == ("PHerc0175B", scan, "pilot_slab")
+    assert notebook["fibre_source"] == "infer"
+    samples["PHerc0175A"] = samples["PHerc0175B"]
+    with pytest.raises(ValueError, match="unique"):
+        stage(1, notebook, SCAN=scan)
