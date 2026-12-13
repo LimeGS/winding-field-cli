@@ -871,8 +871,11 @@ def test_colab_notebook_structure_and_syntax():
         instructions = "".join(nb["cells"][idx - 1]["source"]).strip()
         if cell["id"] == "run-check":
             assert instructions.startswith("### Check settings")
-        else:
-            assert len(instructions) >= 250
+        sections = instructions.split("\n\n")[1:]
+        labels = ("**Task** · ", "**Check** · ", "**Output** · ")
+        assert len(sections) == len(labels), cell["id"]
+        for section, label in zip(sections, labels):
+            assert section.startswith(label) and section[len(label) :].strip(), cell["id"]
         code = "".join(cell["source"])
         for line in code.splitlines():
             assert not line.lstrip().startswith(("!", "%"))
