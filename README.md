@@ -64,15 +64,15 @@ Select Drive to retain completed tiles across runtime resets. The active tile
 can resume on the same machine. A new runtime must repeat the unfinished tile.
 Use the same settings and folder to resume. Old CLI revisions use separate folders.
 
-The CLI equivalent for a new inferred winding-surface plan is
+For Docker, mount local storage at `/outputs/local-ssd` and use a new inferred winding-surface plan.
 
 ```bash
-winding-field scroll tiles PLAN --surface-scratch /local/ssd --cleanup-surface-cache --surface-batch 1
+wf scroll tiles /outputs/plan --surface-scratch /outputs/local-ssd --cleanup-surface-cache --surface-batch 1
 ```
 
 Use one tile job. The compact checkpoints support `scroll merge`. They omit the
 full-resolution maps needed to resume a standalone tile after the field stage.
-Omit both surface options for the standard workflow. Keep batch 1 for reference
+Omit `--surface-scratch` and `--surface-batch` for the standard workflow. Keep batch 1 for reference
 results. Limits 2 and 4 can change floating-point rounding. The scheduler reduces
 the batch for host memory or CUDA allocation failures. It reads up to eight
 windows ahead and uses at most four writers. The default CT cache is 2 GiB.
