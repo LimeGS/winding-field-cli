@@ -666,6 +666,9 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
         recipe=RECIPE_VERSION,
         invalid_value=config.get("invalid_value"),
     )
+    batch = int(os.environ.get("WF_LOCAL_SURFACE_BATCH", "0"))
+    if batch:
+        identity["local_batch_limit"] = batch
     id_path = root / "IDENTITY.json"
     if id_path.exists():
         if json.loads(id_path.read_bytes()) != identity:
@@ -685,76 +688,105 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
     invalid = config.get("invalid_value")
     reserve = int(config.get("reserve_bytes", 0))
 
-    encoder = None
+    def sample(entry):
+        indices = [
+            lo_roi[i] + np.arange(a, b) * stride
+            for i, (a, b) in enumerate(zip(entry["lo_zyx"], entry["hi_zyx"]))
+        ]
+        return volume.sample(indices)
+
+    def make_encoder():
+        return WindingSurfaceEncoder(
+            path=ckpt_path, device=config.get("device", "cpu"), offline=config.get("offline", False)
+        )
+
+    def encode(ct, pred, spacing, feather):
+        prob = np.clip(pred["surface_prob"], 0.0, 1.0).astype(np.float32)
+        if invalid is not None:
+            prob = np.where(ct != invalid, prob, 0.0).astype(np.float32)
+        aligned_n, _ = orient_tile_normals_to_phase(
+            pred["normal_xyz"], pred["phase"], prob, spacing
+        )
+        return dict(
+            surface_prob=prob,
+            normal_xyz=aligned_n.astype(np.float32),
+            phase=pred["phase"].astype(np.float32),
+            embedding=pred["embedding"].astype(np.float16),
+            feather=feather,
+        )
+
+    if batch:
+        from .surface_pipeline import pipeline
+
+        if not pipeline(
+            plan_info["tiles"],
+            root,
+            work,
+            sample,
+            encode,
+            make_encoder,
+            spacing,
+            reserve,
+            batch,
+            stop,
+        ):
+            return None
+    else:
+        encoder = None
+        for entry in plan_info["tiles"]:
+            tid = entry["id"]
+            tile_file = tiles_dir / f"{tid}.npz"
+            ct = sample(entry)
+            ct_sha = hashlib.sha256(np.ascontiguousarray(ct).tobytes()).hexdigest()
+            recorded = work.get(tid)
+            if recorded is not None:
+                if (
+                    not tile_file.is_file()
+                    or file_sha(tile_file) != recorded["sha256"]
+                    or recorded.get("ct_sha256") != ct_sha
+                    or recorded.get("lo_zyx") != entry["lo_zyx"]
+                    or recorded.get("hi_zyx") != entry["hi_zyx"]
+                ):
+                    raise ValueError(f"retained winding-surface tile changed or corrupt: {tid}")
+            else:
+                if stop and stop():
+                    return None
+                if shutil.disk_usage(root).free < reserve + (64 << 20):
+                    raise OSError("insufficient free space for winding-surface tiles and reserve")
+                if encoder is None:
+                    encoder = make_encoder()
+                sha = _write_npz_tile(
+                    tile_file,
+                    encode(
+                        ct,
+                        encoder.predict(ct),
+                        spacing,
+                        tile_feather_weights(ct.shape).astype(np.float32),
+                    ),
+                )
+                work[tid] = dict(
+                    sha256=sha,
+                    ct_sha256=ct_sha,
+                    lo_zyx=entry["lo_zyx"],
+                    hi_zyx=entry["hi_zyx"],
+                )
+                atomic_json(work_path, work)
+                if stop and stop():
+                    return None
+
     manifest_tiles = []
     for entry in plan_info["tiles"]:
         tid = entry["id"]
-        tile_file = tiles_dir / f"{tid}.npz"
-        rel = f"tiles/{tid}.npz"
         t_lo = np.asarray(entry["lo_zyx"], dtype=np.int64)
-        t_hi = np.asarray(entry["hi_zyx"], dtype=np.int64)
-        indices = [lo_roi[i] + np.arange(t_lo[i], t_hi[i]) * stride for i in range(3)]
-        ct = volume.sample(indices)
-        ct_sha = hashlib.sha256(np.ascontiguousarray(ct).tobytes()).hexdigest()
         t_origin = (origin + t_lo[::-1].astype(np.float64) * spacing).tolist()
-        t_shape = list(entry["shape_zyx"])
-        recorded = work.get(tid)
-        if recorded is not None:
-            if (
-                not tile_file.is_file()
-                or file_sha(tile_file) != recorded["sha256"]
-                or recorded.get("ct_sha256") != ct_sha
-                or recorded.get("lo_zyx") != entry["lo_zyx"]
-                or recorded.get("hi_zyx") != entry["hi_zyx"]
-            ):
-                raise ValueError(f"retained winding-surface tile changed or corrupt: {tid}")
-            sha = recorded["sha256"]
-        else:
-            if stop and stop():
-                return None
-            if shutil.disk_usage(root).free < reserve + (64 << 20):
-                raise OSError("insufficient free space for winding-surface tiles and reserve")
-            if encoder is None:
-                encoder = WindingSurfaceEncoder(
-                    path=ckpt_path,
-                    device=config.get("device", "cpu"),
-                    offline=config.get("offline", False),
-                )
-            pred = encoder.predict(ct)
-            prob = np.clip(pred["surface_prob"], 0.0, 1.0).astype(np.float32)
-            if invalid is not None:
-                prob = np.where(ct != invalid, prob, 0.0).astype(np.float32)
-            aligned_n, _ = orient_tile_normals_to_phase(
-                pred["normal_xyz"], pred["phase"], prob, spacing
-            )
-            feather = tile_feather_weights(ct.shape)
-            sha = _write_npz_tile(
-                tile_file,
-                dict(
-                    surface_prob=prob.astype(np.float32),
-                    normal_xyz=aligned_n.astype(np.float32),
-                    phase=pred["phase"].astype(np.float32),
-                    embedding=pred["embedding"].astype(np.float16),
-                    feather=feather.astype(np.float32),
-                ),
-            )
-            work[tid] = dict(
-                sha256=sha,
-                ct_sha256=ct_sha,
-                lo_zyx=entry["lo_zyx"],
-                hi_zyx=entry["hi_zyx"],
-            )
-            atomic_json(work_path, work)
-            if stop and stop():
-                return None
         manifest_tiles.append(
             dict(
                 id=tid,
-                path=rel,
-                sha256=sha,
+                path=f"tiles/{tid}.npz",
+                sha256=work[tid]["sha256"],
                 origin_xyz=t_origin,
                 spacing_xyz=spacing.tolist(),
-                shape_zyx=t_shape,
+                shape_zyx=list(entry["shape_zyx"]),
             )
         )
 

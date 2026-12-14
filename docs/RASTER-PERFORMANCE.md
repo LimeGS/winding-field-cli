@@ -154,7 +154,7 @@ remain distinct from cache misses and corruption. Encoded reads and decoding are
 capped at 256 MiB; disk publication preserves the configured reserve.
 
 The archived pre-cutover source-test experiment also used Python 3.13. It is
-not qualification for the supported Python 3.11/3.12 installed environments.
+not qualification for the installed environments for Python 3.11 through 3.14.
 Current raster admission includes per-worker sampling workspace: up to 100,000
 points at 1024 bytes each for corner jobs and sorting, in addition to tile/cache
 memory. Worker cancellation must not publish unfinished tiles.

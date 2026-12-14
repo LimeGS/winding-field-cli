@@ -22,7 +22,7 @@ offline local baseline.
 ## One-time runtime setup
 
 Skip this setup when using `--lasagna-input` or the Docker images, which already
-include Lasagna. The CLI/core use Python 3.11/3.12.
+include Lasagna. The CLI and core support Python 3.11 through 3.14.
 Pinned Villa Lasagna inference requires Python 3.14,
 so install it separately with [uv](https://docs.astral.sh/uv/):
 

@@ -69,6 +69,7 @@ def test_vendored_winding_surface_provenance_and_encoder(tmp_path, monkeypatch):
         AtlasWindingModel,
     )
 
+    torch.manual_seed(7)
     model = AtlasWindingModel(
         embed_dim=8,
         trainable_blocks=0,
@@ -77,7 +78,7 @@ def test_vendored_winding_surface_provenance_and_encoder(tmp_path, monkeypatch):
         token_refine_dilations=(),
         half_res_winding_heads=False,
     )
-    wrapped_sd = {f"_orig_mod.winding.{k}": v.clone() for k, v in model.state_dict().items()}
+    wrapped_sd = {f"_orig_mod.winding.{k}": v for k, v in model.state_dict().items()}
     wrapped_sd["_orig_mod.mesh_decoder.unused_bias"] = torch.zeros(4)
     first_param_name, first_param_tensor = next(model.named_parameters())
     ema_tensor = torch.full_like(first_param_tensor, 0.125)
@@ -94,12 +95,17 @@ def test_vendored_winding_surface_provenance_and_encoder(tmp_path, monkeypatch):
     monkeypatch.setattr(models, "WINDING_SURFACE_MODEL_SHA", file_sha(ckpt_path))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
+    del model, wrapped_sd, first_param_tensor
     encoder = models.WindingSurfaceEncoder(path=ckpt_path, device="cpu", offline=True)
     loaded_param = dict(encoder.model.named_parameters())[first_param_name]
     assert torch.allclose(loaded_param, ema_tensor)
 
     ct = (np.arange(10 * 12 * 14, dtype=np.uint8).reshape(10, 12, 14) * 3) % 251
     pred = encoder.predict(ct)
+    batch = encoder.predict_batch([ct, ct[::-1].copy()])
+    for item, single in zip(batch, [pred, encoder.predict(ct[::-1].copy())]):
+        for name in single:
+            np.testing.assert_allclose(item[name], single[name], atol=2e-4, rtol=2e-4)
     assert pred["surface_prob"].shape == (10, 12, 14)
     assert pred["phase"].shape == (10, 12, 14)
     assert pred["normal_xyz"].shape == (10, 12, 14, 3)
@@ -110,6 +116,7 @@ def test_vendored_winding_surface_provenance_and_encoder(tmp_path, monkeypatch):
     np.testing.assert_allclose(np.linalg.norm(pred["normal_xyz"], axis=-1), 1.0, atol=1e-5)
     np.testing.assert_allclose(np.linalg.norm(pred["embedding"], axis=-1), 1.0, atol=1e-5)
 
+    del encoder, loaded_param
     isolated_check = "\n".join(
         [
             "import sys",
@@ -619,7 +626,8 @@ def test_winding_tile_store_bounded_lru_and_streaming_equivalence(tmp_path, monk
         volume.close()
 
 
-def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path):
+@pytest.mark.parametrize("local", [False, True])
+def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path, local):
     import sqlite3
     from avf_spline_generator.afv import export_afv
     from field_store import BlockStore
@@ -763,6 +771,7 @@ def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path):
                 "--jobs",
                 "1",
                 "--cleanup-surface-cache",
+                *(["--surface-scratch", str(tmp_path / "scratch")] if local else []),
                 "--executable",
                 sys.executable,
                 str(wrapper),
@@ -846,14 +855,18 @@ def test_colab_notebook_structure_and_syntax():
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text())
     assert nb["nbformat"] == 4
-    assert len(nb["cells"]) == 19
+    assert len(nb["cells"]) == 25
     header = "".join(nb["cells"][0]["source"])
-    assert "notebooks/scroll_winding_surface_to_spiral.ipynb" in header
+    assert header.startswith("# Winding Field · CT to flattened meshes")
+    assert all(stage in header for stage in ("1–3", "4–6", "7–8", "**9**"))
+    assert "https://" not in header and "Default" not in header
+    readme = (nb_path.parents[1] / "README.md").read_text()
+    assert f"notebooks/{nb_path.name}" in readme
 
     md_cells = [c for c in nb["cells"] if c["cell_type"] == "markdown"]
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(md_cells) == 10
-    assert len(code_cells) == 9
+    assert len(md_cells) == 13
+    assert len(code_cells) == 12
 
     md_source = "\n".join("".join(c["source"]) for c in md_cells)
     for stage in range(1, 10):
@@ -864,7 +877,14 @@ def test_colab_notebook_structure_and_syntax():
         if cell["cell_type"] != "code":
             continue
         assert idx > 0 and nb["cells"][idx - 1]["cell_type"] == "markdown"
-        assert len("".join(nb["cells"][idx - 1]["source"]).strip()) >= 250
+        instructions = "".join(nb["cells"][idx - 1]["source"]).strip()
+        if cell["id"] == "run-check":
+            assert instructions.startswith("### Check settings")
+        sections = instructions.split("\n\n")[1:]
+        labels = ("**Task** · ", "**Check** · ", "**Output** · ")
+        assert len(sections) == len(labels), cell["id"]
+        for section, label in zip(sections, labels):
+            assert section.startswith(label) and section[len(label) :].strip(), cell["id"]
         code = "".join(cell["source"])
         for line in code.splitlines():
             assert not line.lstrip().startswith(("!", "%"))

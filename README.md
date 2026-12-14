@@ -3,7 +3,7 @@
 [![Audit](https://github.com/LimeGS/winding-field-cli/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/LimeGS/winding-field-cli/actions/workflows/tests.yml)
 [![Coverage (local): 84.01%](https://img.shields.io/badge/coverage%20%28local%29-84.01%25-brightgreen)](#checks)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%E2%80%933.12-blue)](pyproject.toml)
+[![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)](pyproject.toml)
 [![Release](https://img.shields.io/github/v/release/LimeGS/winding-field-cli?include_prereleases)](https://github.com/LimeGS/winding-field-cli/releases)
 
 ![Illustrated workflow: original CT → Lasagna surfaces + Qual V2 fibres/splines → winding field → 3D meshes → flattened charts](docs/assets/workflow-banner.png)
@@ -12,14 +12,72 @@ Build a winding field from scroll CT, then extract meshes and CT-textured surfac
 Defaults: Lasagna surface observations, Qual V2 fibres/splines and native surfaces
 flattened with Flatboi SLIM. Saved stages let you stop and continue later.
 
-For a GPU pilot, [open the winding-surface notebook in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
-It pins the CLI and core to v2.1.1. Choose `AFV_SOURCE` in Stage 1.
+[Open CT to flattened meshes in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
+The notebook pins a CLI commit with local inference and core v2.1.1. Configure **Stage 1** before you connect to a runtime.
 
-- `public` selects the registered CT and downloads the full published AFV (4.95 GiB for PHerc0175A), even for a 4 mm pilot slab.
-- `custom` reads `CUSTOM_AFV_PATH` from Colab or Drive. For unregistered files, provide `CUSTOM_GEOMETRY_PATH` or confirm that the points use the selected CT's level-0 voxels.
-- `infer` traces and caches an AFV with Qual V2 on uint8 CT at isotropic 8.64–9.6 µm. The pilot covers a central 192 × 192 voxel area over the slab height. Set `INFERENCE_ROI_ZYX` to target a specific region. Small crops can lack the wraps needed for spiral calibration.
+1. **Scan** — Select one of 74 CT scans or enter a catalog ID. The scan identifies the scroll.
+2. **Mode** — Select **Pilot slab**, **Full scroll** or **Custom ROI**.
+3. **ROI_ZYX** — Enter `z0 z1 y0 y1 x0 x1` in level 0 voxels for **Custom ROI**. Exclude the upper limits. Other modes ignore this field.
+4. **Fiber input** — Select a source or a named AFV. Each named set shows the scroll, creator, variant, file size and scan ID.
+5. **Surface input** — Select the source of the winding-surface predictions.
 
-For `custom` and `infer`, set `SCAN_OVERRIDE` to use another catalog scan for the scroll.
+Expand **Files and links** for file paths and community URLs. Expand **Optional settings** for storage, export and solver controls.
+To flatten and export all turns, select `RUN_EXPORT_SHEETS`. Otherwise Stage 9 shows a sample command.
+
+The notebook uses the default Colab runtime. Select a GPU and keep **Latest**.
+The pinned CLI and core support Python 3.11 through 3.14. Earlier release tags still require 3.11 or 3.12.
+Select **Run all**. The nine stages run in order.
+Colab can ask for Drive access. A blank upload or Drive path opens a file picker during setup.
+
+| Source | Fibers | Winding surfaces |
+|:---|:---|:---|
+| Community | **Match scan** uses the first complete set listed for the exact scan. To use **Other URL**, enter the creator, HTTPS URL and SHA-256. | Enter the creator and HTTPS URL of a `winding-tiles-v1` manifest. The manifest SHA-256 is optional. |
+| Custom upload | Enter a local AFV path or upload an `.afv` file. | Enter a local manifest path or upload a ZIP with `winding_tiles.json` and the NPZ tiles. Keep the relative paths. |
+| Google Drive | Enter the AFV path or browse after connection. | Enter the manifest path or browse for `winding_tiles.json` after connection. |
+| Infer | Trace fibers with [Qual’s AFV v2 model](https://huggingface.co/Qualzz20/afv_fiber_9um_v2). | Run the [ScrollPrize model](https://huggingface.co/scrollprize/winding_surface_model) on the CT. |
+
+The menus are static. Stage 1 checks that a named AFV matches the scan and region before download. If there is no match, select a different input.
+
+[Praveen Perera](https://huggingface.co/datasets/praveenperera/afv-v2-fibers) supplies cleaned AFVs for 20 scans.
+PHerc0483A scan `20250521140913` also has a raw AFV from [Paulo Sergio Camillo](https://huggingface.co/datasets/pscamillo/afv-v2-fibers-483a).
+[Qual](https://dl.ash2txt.org/community-uploads/qual/AutomatedFiberVolumes/) supplies two PHerc1447 sets and partial sets for PHerc0175A and PHerc0125. The selector shows the Z limits.
+[Chase Hendrick](https://huggingface.co/SharpMeow) supplies two sets each for PHerc0009B, PHerc0139, PHerc0332, PHerc0814, PHerc0841 and PHerc1667.
+The catalog contains 37 AFVs across 27 scans. A CT listing indicates availability only. The selected inputs must support its resolution.
+
+Even a pilot downloads the full AFV (4.95 GiB for PHerc0175A). Use Drive for large files.
+Use `MyDrive/` or `/content/drive/` for Drive paths. Select **Custom upload** for an existing file in the runtime.
+
+Fiber inference requires isotropic uint8 CT at 8.64–9.6 µm. It supports PHerc0125 scan `20261202110721`.
+The 2.403 µm scans of PHerc0846A and PHerc1203 require a matching AFV.
+Full scroll uses the AFV extent or the full CT for inferred fibers. The inference pilot uses a central 192 × 192 voxel area.
+
+Imported predictions supply both fiber tracing and the solver. Each remote NPZ needs a relative path and SHA-256.
+The notebook verifies the tiles that intersect the region. M7 probability maps alone lack the phase and normal data.
+
+### Local surface inference
+
+Colab uses local disk for Stage 5 when you select **Infer** for surfaces and keep
+`CLEANUP_SURFACE_CACHE` on. It stores the working CT cache, maps and uncompressed
+predictions on the runtime. It verifies each completed field checkpoint and the
+phase samples for the merge in your work folder before it removes the local tile.
+Select Drive to retain completed tiles across runtime resets. The active tile
+can resume on the same machine. A new runtime must repeat the unfinished tile.
+Use the same settings and folder to resume. Old CLI revisions use separate folders.
+
+For Docker, mount local storage at `/outputs/local-ssd` and use a new inferred winding-surface plan.
+
+```bash
+wf scroll tiles /outputs/plan --surface-scratch /outputs/local-ssd --cleanup-surface-cache --surface-batch 1
+```
+
+Use one tile job. The compact checkpoints support `scroll merge`. They omit the
+full-resolution maps needed to resume a standalone tile after the field stage.
+Omit `--surface-scratch` and `--surface-batch` for the standard workflow. Keep batch 1 for reference
+results. Limits 2 and 4 can change floating-point rounding. The scheduler reduces
+the batch for host memory or CUDA allocation failures. It reads up to eight
+windows ahead and uses at most four writers. The default CT cache is 2 GiB.
+Use `python tools/colab_progress.py PLAN` to see the measured rate and ETA.
+The read, model, postprocessing and save times overlap. Do not add them together.
 
 Start with **1 → 2 → 4**: install, run the demo, then a small region. Use **3**
 for a full scroll only when its plan fits your resources; **5** resumes work,

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sys
+import venv
 
 import pytest
 
@@ -56,12 +57,16 @@ def test_doctor_respects_explicit_venv_symlink_and_reports_incompatibility(
     capsys, readonly_models, tmp_path
 ):
     python = tmp_path / "venv/bin/python"
-    python.parent.mkdir(parents=True)
-    python.symlink_to(sys.executable)
+    venv.EnvBuilder(symlinks=True).create(tmp_path / "venv")
+    assert python.is_symlink()
     code, result = doctor(capsys, "--prediction", "qual-v2", "--lasagna-python", python)
     check = result["preflight"]["checks"]["lasagna_runtime"]
     assert code == 1 and check["status"] == "INCOMPATIBLE"
-    assert check["executable"] == str(python) and "Python 3.14" in check["error"]
+    assert check["executable"] == str(python)
+    if sys.version_info[:2] == (3, 14):
+        assert "PackageNotFoundError" in check["error"] and "vesuvius-lasagna" in check["error"]
+    else:
+        assert "official Lasagna runtime requires Python 3.14" in check["error"]
 
 
 @pytest.mark.parametrize("valid", [False, True])
