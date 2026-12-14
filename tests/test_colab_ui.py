@@ -480,3 +480,105 @@ def test_new_catalog_scan_id(notebook, monkeypatch):
     samples["PHerc0175A"] = samples["PHerc0175B"]
     with pytest.raises(ValueError, match="unique"):
         stage(1, notebook, SCAN=scan)
+
+
+def test_pilot_plan_respects_drive_space(notebook, tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+
+    import torch
+    from winding_field import scroll
+
+    gib = 2**30
+    root = tmp_path / notebook["key"]({})
+    old = root / "plan"
+    old.mkdir(parents=True)
+    (old / "TILES.json").write_text('{"tile_nodes":704}')
+    afv = tmp_path / "test.afv"
+    afv.touch()
+    original = Path.stat
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda p, **kw: (
+            SimpleNamespace(st_size=int(4.4142 * gib)) if p == afv else original(p, **kw)
+        ),
+    )
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=int(215.8 * gib)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=96 * gib)
+    )
+    nodes = [116, 1578, 1727]
+
+    def plan(cmd):
+        memory = float(cmd[cmd.index("--gpu-memory-gib") + 1])
+        core, _ = scroll.auto_tile_nodes(memory * gib, 34.56, 32)
+        assert core == 256
+        assert "--tile-nodes" not in cmd
+        out = Path(cmd[cmd.index("--output") + 1])
+        assert out == root / "disk-fit" / "plan"
+        out.mkdir()
+        doc = dict(
+            tiles=[{"supported": True}],
+            grid=dict(voxel_lo_zyx=[0] * 3, shape_zyx=nodes, ratio=4, spacing_um=34.56),
+            ct=dict(source="scan"),
+            surface_model="winding-surface",
+            overlap_nodes=32,
+            tile_nodes=core,
+        )
+        (out / "TILES.json").write_text(json.dumps(doc))
+
+    notebook.update(
+        RUN_BASE=tmp_path,
+        plan_inputs={},
+        afv_path=afv,
+        ct_source="scan",
+        ct_voxel_um=8.64,
+        ratio=4,
+        nodes_zyx=nodes,
+        bounds_zyx=[0, 461, 0, 6309, 0, 6905],
+        fibres_geometry_path=None,
+        surface_args=[],
+        run_cmd=plan,
+    )
+    stage(4, notebook)
+    assert notebook["tile_space"](256, 0) / gib == pytest.approx(106.73, abs=0.01)
+    assert notebook["disk_budget"](96 * gib, 1000 * gib, 0) is None
+    with pytest.raises(RuntimeError, match="Smaller|smaller ROI"):
+        notebook["disk_budget"](96 * gib, 5 * gib, 0)
+    notebook["run_cmd"] = lambda cmd: pytest.fail("Rebuilt a saved plan")
+    stage(4, notebook)
+    assert json.loads((old / "TILES.json").read_text())["tile_nodes"] == 704
+
+
+def test_failed_tile_reports_disk_requirement(notebook, tmp_path, capsys):
+    for path, data in (
+        ("status/A.json", '{"status":"FAILED"}'),
+        ("logs/A.log", "disk error"),
+        (
+            "tiles/A/RUN.json",
+            json.dumps(
+                dict(
+                    error="insufficient disk space",
+                    plan=dict(
+                        estimated_remaining_bytes=342 << 30,
+                        reserve_bytes=1 << 30,
+                        free_bytes=215 << 30,
+                    ),
+                )
+            ),
+        ),
+    ):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(data)
+
+    def fail(cmd):
+        raise subprocess.CalledProcessError(3, cmd)
+
+    notebook.update(PLAN_DIR=tmp_path, run_cmd=fail)
+    with pytest.raises(RuntimeError, match="Tile A failed"):
+        stage(5, notebook)
+    assert "Disk required: 343.0 GiB. Free: 215.0 GiB" in capsys.readouterr().out
