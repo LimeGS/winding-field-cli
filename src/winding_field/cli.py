@@ -274,7 +274,7 @@ def main(argv=None):
             "--stride",
             type=int,
             default=1,
-            help="CT observation sampling step: 1..8; 16 or 32 require both --fibres and --lasagna-input; keep 1 for fine inference",
+            help="CT observation sampling step: 1..8; 16 or 32 require --fibres with imported Lasagna or a coarse winding-surface field; keep 1 for fine inference",
         )
         p.add_argument(
             "--field-spacing-um",

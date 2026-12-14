@@ -220,3 +220,32 @@ def test_local_rejects_imported_predictions(tmp_path):
     )
     with pytest.raises(ValueError, match="inferred surfaces"):
         scroll.run_tiles(args)
+
+
+def test_session_reuses_only_matching_single_windows(tmp_path, monkeypatch):
+    session = pipeline.Session(1)
+    session.limit = 4 << 20
+    next_tile = dict(roi=[0, 16, 0, 16, 16, 64])
+    warmed = []
+    monkeypatch.delenv("WF_LOCAL_SURFACE_BATCH", raising=False)
+    with session.activate(next_tile, lambda: warmed.append(1)):
+        assert pipeline.local_batch() == 1
+        inferred(tmp_path / "first", monkeypatch)
+    assert warmed == [1]
+    assert pipeline.local_batch() == 0
+    assert len(session.cache) == 3
+    with session.activate(next_tile):
+        inferred(tmp_path / "next", monkeypatch)
+
+    def timing(name):
+        return json.loads((tmp_path / name / "winding-surface-source/TIMING.json").read_text())
+
+    assert timing("next")["adjacent_hits"] == 3
+    with session.activate(None):
+        inferred(tmp_path / "different", monkeypatch, constant=True)
+    assert not timing("different").get("adjacent_hits")
+    assert not session.cache and session.used == 0
+    assert pipeline.ACTIVE.get() is None
+    assert session.model is not None
+    session.prepare(("different-model",))
+    assert session.model is None

@@ -74,6 +74,7 @@ def publish(run, dest):
                 copy(run / "field" / name, rec["sha256"])
             for name in (
                 "FIELD.json",
+                "CALIBRATION.json",
                 "PREPARED.json",
                 "RUN.json",
                 "WINDING_SURFACE.json",

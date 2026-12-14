@@ -20,13 +20,14 @@ The notebook pins a CLI commit with local inference and core v2.1.1. Configure *
 3. **ROI_ZYX** — Enter `z0 z1 y0 y1 x0 x1` in level 0 voxels for **Custom ROI**. Exclude the upper limits. Other modes ignore this field.
 4. **Fiber input** — Select a source or a named AFV. Each named set shows the scroll, creator, variant, file size and scan ID.
 5. **Surface input** — Select the source of the winding-surface predictions.
+6. **SOLVE_TO** — Select **Coarse then fine** or **Coarse only**.
 
 Expand **Files and links** for file paths and community URLs. Expand **Optional settings** for storage, export and solver controls.
 To flatten and export all turns, select `RUN_EXPORT_SHEETS`. Otherwise Stage 9 shows a sample command.
 
 The notebook uses the default Colab runtime. Select a GPU and keep **Latest**.
 The pinned CLI and core support Python 3.11 through 3.14. Earlier release tags still require 3.11 or 3.12.
-Select **Run all**. The nine stages run in order.
+Select **Run all**. The notebook runs the selected stages in order.
 Colab can ask for Drive access. A blank upload or Drive path opens a file picker during setup.
 
 | Source | Fibers | Winding surfaces |
@@ -54,15 +55,64 @@ Full scroll uses the AFV extent or the full CT for inferred fibers. The inferenc
 Imported predictions supply both fiber tracing and the solver. Each remote NPZ needs a relative path and SHA-256.
 The notebook verifies the tiles that intersect the region. M7 probability maps alone lack the phase and normal data.
 
+### Coarse and fine fields
+
+Stage 4 solves the selected region as one block. **Coarse only** saves the field,
+checkpoint and calibration and skips every later calculation, including export.
+To continue, change only **SOLVE_TO** to **Coarse then fine** and select **Run all**.
+The notebook checks and reuses the saved field. Keep the same work folder and inputs.
+Fine tiles use the coarse field for initialization, calibration and a common reference.
+Stage 6 uses the coarse field to align tile signs before the overlap merge.
+
+**COARSE_FACTOR** multiplies the fine grid spacing. At 8.64 µm per CT voxel the
+default grid spacings are 138.24 µm and 34.56 µm. Each axis must cover at least
+two coarse nodes. The GPU estimate is approximate. Use a smaller region if necessary.
+
+**COARSE_STRIDE** controls the coarse observation lattice. **Auto** selects the
+smallest supported divisor of the coarse grid step that fits the disk estimate.
+For inferred surfaces, larger steps change the input to the model and can miss
+sheets. Accuracy at reduced sampling is unverified. Select **1** to require native
+CT sampling. The fine solve always uses step 1. With **Infer**, each pass runs
+inference separately. Imported predictions use the same verified source.
+
+### Indexed fiber planning
+
+Stage 3 copies the AFV to the runtime and verifies its checksum. It reads the block bounds once.
+Stage 4 uses the bounds to assign whole fibers to overlapping tiles. Keep `TILES.json` and
+`FIBRES.i64` together. The index contains fiber IDs. Keep the original AFV for future sessions.
+The notebook displays progress for the copy, block scan and index.
+
+For the CLI, add `--index-fibres` to a new `scroll plan --surface-model winding-surface`
+command. Use `--coarse PATH` to supply a completed field from the same CT frame.
+Fine tiles need both indexed fibers and an observed cell for interpolation.
+Use `scroll tiles` to resume. Each indexed plan uses one
+built-in worker through the field stage. Keep the original AFV and geometry at their planned paths.
+Use the default split mode for multiple workers or a custom executable.
+Existing plans keep their original format and run folders.
+
 ### Local surface inference
 
-Colab uses local disk for Stage 5 when you select **Infer** for surfaces and keep
+Colab uses local disk for Stages 4 and 5 when you select **Infer** for surfaces and keep
 `CLEANUP_SURFACE_CACHE` on. It stores the working CT cache, maps and uncompressed
 predictions on the runtime. It verifies each completed field checkpoint and the
 phase samples for the merge in your work folder before it removes the local tile.
+The planner selects the writable local workspace with the most free space.
+The indexed worker keeps the model loaded. It can read the next CT window and
+save the previous field while the solver runs. At batch 1, it can reuse identical
+windows from the previous tile. Check **Windows from the previous tile** for hits.
 Select Drive to retain completed tiles across runtime resets. The active tile
 can resume on the same machine. A new runtime must repeat the unfinished tile.
-Use the same settings and folder to resume. Old CLI revisions use separate folders.
+Keep the [previous notebook](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/35b31478054411d97448cec558c83218bceb4128/notebooks/scroll_winding_surface_to_spiral.ipynb)
+for runs that started directly at fine resolution. The two-pass workflow uses a
+separate folder. A fine tile calculated without a prior cannot be reused as a
+tile initialized from the new coarse field.
+
+After inference, check the number of synchronized overlaps, map blocks and fiber
+blocks. The local worker caches decoded windows and gradients for one tile.
+It uses up to half the available host memory, capped at 80 GiB by default.
+Set `WINDING_SURFACE_TILE_CACHE_BYTES` to override the limit. If RAM is limited,
+the worker can use temporary local files when disk space permits. These files
+are disposable. Keep the original predictions until the field is saved.
 
 For Docker, mount local storage at `/outputs/local-ssd` and use a new inferred winding-surface plan.
 

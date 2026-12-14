@@ -7,6 +7,7 @@ from contextlib import closing
 from functools import lru_cache
 import itertools
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -323,7 +324,11 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None, verified_w
             maps.write(tile, info=info, stored=sha.result())
             completed += 1
 
-    for key in maps.keys():
+    windows = winding_mod._windows() if winding else None
+    total_maps = math.prod((n + chunk - 1) // chunk for n in shape)
+    for pos, key in enumerate(maps.keys()):
+        if windows:
+            windows.report("Build maps", pos, total_maps)
         if stop and stop():
             publish(0)
             maps.close()
@@ -403,6 +408,8 @@ def _prepare(volume, run, config, stop, stack, verified_lasagna=None, verified_w
             maps.close()
             return dict(status="PAUSED", new_tiles=completed)
     publish(0)
+    if windows:
+        windows.report("Build maps", total_maps, total_maps)
     if surface_jobs is not None:
         if next(surface_jobs, None) is not None:
             raise ValueError("unexpected extra imported surface tile")

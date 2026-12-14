@@ -19,10 +19,11 @@ class SolverProgress:
         if "--winding-tile-size" in args and "--winding-tile-stride" in args:
             size = int(args[args.index("--winding-tile-size") + 1])
             stride = int(args[args.index("--winding-tile-stride") + 1])
+            sample = int(args[args.index("--stride") + 1]) if "--stride" in args else 1
             for tid, tile in self.tiles.items():
                 roi = tile["roi"]
                 self.windows[tid] = math.prod(
-                    1 + math.ceil(max(0, hi - lo - size) / stride)
+                    1 + math.ceil(max(0, (hi - lo - 1) // sample + 1 - size) / stride)
                     for lo, hi in zip(roi[::2], roi[1::2])
                 )
         self.done = {}
@@ -62,7 +63,48 @@ class SolverProgress:
                 continue
             stage = state.get("active_stage", "starting")
             active.append(("Active tile", f"{tid} · {stage}"))
-            if stage != "prepare" or tid not in self.windows:
+            info = self.read(folder / "winding-surface-source" / "PROGRESS.json")
+            phase = info.get("phase")
+            if stage == "fibres":
+                data = self.read(folder / "fibres" / "STATUS.json")
+                if data.get("blocks_total"):
+                    active.append(
+                        (
+                            "Fiber blocks saved",
+                            f"{data.get('blocks_committed', 0):,} / {data['blocks_total']:,}",
+                        )
+                    )
+                continue
+            if stage == "field":
+                data = self.read(folder / "field" / "STATUS.json")
+                if data.get("total_blocks"):
+                    active.append(("Solver", data.get("phase", data.get("status", "Starting"))))
+                    active.append(("Sweep", data.get("active_sweep", data.get("sweep", 0))))
+                    active.append(
+                        ("Blocks in sweep", f"{data.get('next_block', 0)} / {data['total_blocks']}")
+                    )
+                    continue
+                if phase != "Field constraints":
+                    active.append(("Solver", "Prepare the field"))
+                    continue
+            if stage not in ("field", "prepare") or tid not in self.windows:
+                continue
+            if phase and phase != "Inference":
+                count, limit = info["done"], info["total"]
+                label = phase if phase != "Build maps" or count < limit else "Maps ready"
+                if phase == "Verify archives":
+                    active.append(("Verify archives", f"{limit} files"))
+                else:
+                    active.append((label, f"{count:,} / {limit:,} · {count / max(1, limit):.1%}"))
+                if info.get("budget_bytes"):
+                    active.append(
+                        (
+                            "Window cache (RAM)",
+                            f"{info['ram_bytes'] / 2**30:.1f} / {info['budget_bytes'] / 2**30:.1f} GiB",
+                        )
+                    )
+                if info.get("spill_bytes"):
+                    active.append(("Window cache (disk)", f"{info['spill_bytes'] / 2**30:.1f} GiB"))
                 continue
             work = self.read(folder / "winding-surface-source" / "WORK.json")
             if not work:
@@ -70,6 +112,8 @@ class SolverProgress:
             n, total = len(work), self.windows[tid]
             active.append(("Surface windows", f"{n} / {total} · {n / total:.1%}"))
             timing = self.read(folder / "winding-surface-source" / "TIMING.json")
+            if timing.get("adjacent_hits"):
+                active.append(("Windows from the previous tile", timing["adjacent_hits"]))
             if timing.get("windows"):
                 means = [
                     f"{timing[k] / timing['windows']:.2f}"
@@ -79,6 +123,8 @@ class SolverProgress:
                 active.append(
                     ("Batch limit / writers", f"{timing['batch_limit']} / {timing['writers']}")
                 )
+            if n == total:
+                continue
             start, initial = self.samples.setdefault(tid, (now, n))
             if n > initial and now - start >= 30 and n < total:
                 pace = (now - start) / (n - initial)

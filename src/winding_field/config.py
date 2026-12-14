@@ -67,6 +67,10 @@ def validate_observations(config, volume, shape):
         and volume.dtype not in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32"))
     ):
         raise ValueError("winding-surface requires uint8, uint16 or float32 CT")
+    if surface == "winding-surface" and config.get("stride", 1) > 8:
+        sampled = np.asarray(volume.spacing_xyz) * config["stride"]
+        if (sampled > config["field_spacing_um"] * (1.0 + 1e-9)).any():
+            raise ValueError("The coarse observation stride exceeds the field spacing.")
     if config.get("prediction") == "qual-v2" and not config.get("fibres"):
         spacing = np.asarray(volume.spacing_xyz) * config.get("stride", 1)
         if (
@@ -374,9 +378,23 @@ def validate_config(config):
     stride = config.get("stride", 1)
     if type(stride) is not int or not (
         1 <= stride <= 8
-        or (stride in (16, 32) and config.get("fibres") and config.get("lasagna_input"))
+        or (
+            stride in (16, 32)
+            and config.get("fibres")
+            and (
+                config.get("lasagna_input")
+                or (
+                    surface == "winding-surface"
+                    and config.get("prediction") == "winding-surface"
+                    and config.get("field_spacing_um")
+                    and not config.get("field_prior")
+                )
+            )
+        )
     ):
-        raise ValueError("stride must be 1..8; 16 or 32 require both --fibres and --lasagna-input")
+        raise ValueError(
+            "stride must be 1..8; 16 or 32 require --fibres with imported Lasagna or a coarse winding-surface field"
+        )
     integers = {
         "import_workers": (0, None),
         "chunk": (4, 128),

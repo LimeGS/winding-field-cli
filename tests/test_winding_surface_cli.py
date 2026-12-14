@@ -627,7 +627,7 @@ def test_winding_tile_store_bounded_lru_and_streaming_equivalence(tmp_path, monk
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path, local):
+def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path, local, monkeypatch):
     import sqlite3
     from avf_spline_generator.afv import export_afv
     from field_store import BlockStore
@@ -710,49 +710,48 @@ def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path, 
     )
 
     plan_dir = tmp_path / "plan"
-    plan_res = scroll.plan(
-        scroll._parser().parse_args(
-            [
-                "plan",
-                "--surface-model",
-                "winding-surface",
-                "--source",
-                str(source),
-                "--voxel-um",
-                "9.6",
-                "--level",
-                "0",
-                "--field-spacing-um",
-                "9.6",
-                "--tile-nodes",
-                "64",
-                "--overlap-nodes",
-                "16",
-                "--fibres",
-                str(afv_path),
-                "--fibres-geometry",
-                str(geom_path),
-                "--winding-model-path",
-                str(ckpt_path),
-                "--winding-tile-size",
-                "32",
-                "--winding-tile-stride",
-                "16",
-                "--sweeps",
-                "1",
-                "--device",
-                "cpu",
-                "--threads",
-                "1",
-                "--run-arg=--reserve-gib",
-                "--run-arg=0",
-                "--run-arg=--maxiter",
-                "--run-arg=300",
-                "--output",
-                str(plan_dir),
-            ]
-        )
+    plan_args = scroll._parser().parse_args(
+        [
+            "plan",
+            "--surface-model",
+            "winding-surface",
+            "--source",
+            str(source),
+            "--voxel-um",
+            "9.6",
+            "--level",
+            "0",
+            "--field-spacing-um",
+            "9.6",
+            "--tile-nodes",
+            "64",
+            "--overlap-nodes",
+            "16",
+            "--fibres",
+            str(afv_path),
+            "--fibres-geometry",
+            str(geom_path),
+            "--winding-model-path",
+            str(ckpt_path),
+            "--winding-tile-size",
+            "32",
+            "--winding-tile-stride",
+            "16",
+            "--sweeps",
+            "1",
+            "--device",
+            "cpu",
+            "--threads",
+            "1",
+            "--run-arg=--reserve-gib",
+            "--run-arg=0",
+            "--run-arg=--maxiter",
+            "--run-arg=300",
+            "--output",
+            str(plan_dir),
+        ]
     )
+    plan_res = scroll.plan(plan_args)
     assert plan_res["status"] == "PLANNED"
     assert plan_res["supported_tiles"] == 2
     plan_doc = json.loads((plan_dir / "TILES.json").read_text())
@@ -816,6 +815,81 @@ def test_scroll_winding_surface_plan_tiles_sign_sync_merge_and_spiral(tmp_path, 
         assert vals[4, 8, 120] > vals[4, 8, 70]
         assert vals[4, 8, 8] > vals[4, 8, 58]
 
+    if local:
+        import runpy
+        from winding_field import models, winding_surface
+
+        # Use the same synthetic encoder as the two legacy subprocesses.
+        monkeypatch.setattr(models, "WINDING_SURFACE_MODEL_SHA", ckpt_sha)
+        monkeypatch.setattr(winding_surface, "WindingSurfaceEncoder", None)
+        stub = runpy.run_path(str(wrapper))["StubScrollEncoder"]
+        calls = []
+
+        class Counted(stub):
+            def __init__(self, **kw):
+                calls.append("encoder")
+
+        monkeypatch.setattr(winding_surface, "WindingSurfaceEncoder", Counted)
+        indexed = tmp_path / "indexed"
+        plan_args.output = str(indexed)
+        plan_args.index_fibres = True
+        scroll.plan(plan_args)
+        assert not (indexed / "fibres").exists()
+        assert (indexed / "FIBRES.i64").is_file()
+        options = scroll._parser().parse_args(
+            [
+                "tiles",
+                str(indexed),
+                "--cleanup-surface-cache",
+                "--surface-scratch",
+                str(tmp_path / "scratch"),
+            ]
+        )
+        from winding_field import indexed_runner
+
+        # An interrupted upload keeps the verified local field for the retry.
+        with monkeypatch.context() as patch:
+            original_publish = indexed_runner.publish
+
+            def disconnect(run, dest):
+                if dest.name == "000-000-001":
+                    raise OSError("Drive disconnected")
+                original_publish(run, dest)
+
+            patch.setattr(indexed_runner, "publish", disconnect)
+            with pytest.raises(OSError, match="Drive disconnected"):
+                scroll.run_tiles(options)
+        local_root = Path(json.loads((indexed / "LOCAL_SURFACE.json").read_text())["root"])
+        assert (local_root / "tiles/000-000-001/FIELD.json").is_file()
+        assert not (indexed / "tiles/000-000-001").exists()
+        assert scroll.run_tiles(options)["DONE"] == 2
+        assert scroll.run_tiles(options)["DONE"] == 2
+        assert calls == ["encoder"]
+        for tid in ("000-000-000", "000-000-001"):
+            np.testing.assert_array_equal(
+                np.load(indexed / "tiles" / tid / "phase.npy"),
+                np.load(plan_dir / "tiles" / tid / "phase.npy"),
+            )
+        merged = tmp_path / "indexed-merged"
+        scroll.merge(
+            scroll._parser().parse_args(
+                [
+                    "merge",
+                    str(indexed),
+                    "--workers",
+                    "1",
+                    "--join",
+                    "overlap",
+                    "--output",
+                    str(merged),
+                ]
+            )
+        )
+        with open_field(merged) as result:
+            actual, mask = result.read([0, 0, 0], list(result.shape))
+            np.testing.assert_array_equal(obs, mask)
+            np.testing.assert_array_equal(vals, actual)
+
     # Verify --coarse anchoring overrides radial flux orientation cleanly.
     coarse_dir = tmp_path / "coarse_inward"
     coarse_geom = dict(field_meta["geometry"])
@@ -855,7 +929,7 @@ def test_colab_notebook_structure_and_syntax():
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text())
     assert nb["nbformat"] == 4
-    assert len(nb["cells"]) == 25
+    assert len(nb["cells"]) == 27
     header = "".join(nb["cells"][0]["source"])
     assert header.startswith("# Winding Field · CT to flattened meshes")
     assert all(stage in header for stage in ("1–3", "4–6", "7–8", "**9**"))
@@ -865,8 +939,8 @@ def test_colab_notebook_structure_and_syntax():
 
     md_cells = [c for c in nb["cells"] if c["cell_type"] == "markdown"]
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(md_cells) == 13
-    assert len(code_cells) == 12
+    assert len(md_cells) == 14
+    assert len(code_cells) == 13
 
     md_source = "\n".join("".join(c["source"]) for c in md_cells)
     for stage in range(1, 10):

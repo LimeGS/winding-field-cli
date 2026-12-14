@@ -20,7 +20,6 @@ from winding_surface_observations import (
     _assemble_blended_fields,
     annotate_fibre_breaks,
     compile_winding_model_constraints,
-    compute_overlap_coupling,
     concat_stencil_constraints,
     load_tile_arrays,
     load_winding_tiles_manifest,
@@ -30,6 +29,22 @@ from winding_surface_observations import (
 )
 from .models import WINDING_SURFACE_MODEL_SHA, WindingSurfaceEncoder, checkpoint
 from .util import atomic_json, file_sha
+
+from .surface_overlap import coupling
+from .surface_pipeline import ACTIVE
+
+
+def _windows():
+    session = ACTIVE.get()
+    return session.windows if session else None
+
+
+def _manifest(source, **kwargs):
+    cache = _windows()
+    if cache:
+        return cache.validate_manifest(source, **kwargs)
+    return load_winding_tiles_manifest(source, **kwargs)
+
 
 DEFAULT_TILE_SIZE = 192
 DEFAULT_TILE_STRIDE = 128
@@ -177,10 +192,15 @@ class WindingTileStore:
         *,
         max_bytes: int | None = None,
     ):
+        self.local = _windows()
         self.entries = list(entries)
         self.signs = np.asarray(signs, dtype=np.int8)
         self.receipt = receipt
         self.max_bytes = int(_tile_cache_budget() if max_bytes is None else max_bytes)
+        if self.local:
+            # Charge the decoded arrays once. Leave room for an embedding LRU.
+            base = sum(math.prod(t["shape_zyx"]) * 52 for t in entries)
+            self.max_bytes = max(1, self.local.budget - min(base, self.local.base_budget))
         if self.max_bytes <= 0:
             raise ValueError("tile cache max_bytes must be positive")
         if self.signs.shape != (len(self.entries),) or not np.isin(self.signs, (-1, 1)).all():
@@ -271,6 +291,11 @@ class WindingTileStore:
             if not include_emb:
                 alt_keys.append((idx, True, True))
 
+        if self.local:
+            entry = self.entries[idx]
+            self.local.check(entry["path"], entry["sha256"])
+            if not include_emb and (not oriented_flag or sigma >= 0):
+                return self.local.decoded(entry, _load_tile_arrays)
         with self._lock:
             for candidate_key in alt_keys:
                 hit = self._cache.get(candidate_key)
@@ -279,7 +304,15 @@ class WindingTileStore:
                     self._stats["hits"] += 1
                     return hit[0]
 
-        tile = _load_tile_arrays(self.entries[idx], include_embedding=include_emb)
+        if self.local:
+            from .surface_cache import attach_embedding
+
+            tile = self.local.decoded(entry, _load_tile_arrays)
+            if include_emb:
+                tile = attach_embedding(tile, entry["path"])
+                self.local.check(entry["path"], entry["sha256"])
+        else:
+            tile = _load_tile_arrays(self.entries[idx], include_embedding=include_emb)
         if oriented_flag:
             tile = _orient_tile(tile, sigma)
         nbytes = _tile_nbytes(tile)
@@ -526,7 +559,7 @@ def _solve_large_component_z2(
 
 
 def _anchor_component_signs_stream(
-    store: WindingTileStore, signs: np.ndarray, couplings: dict[tuple[int, int], float]
+    store: WindingTileStore, signs: np.ndarray, couplings: dict[tuple[int, int], float], stop=None
 ) -> tuple[np.ndarray, str]:
     m = len(store)
     components = _connected_components(m, couplings)
@@ -536,6 +569,10 @@ def _anchor_component_signs_stream(
     normal_sums = np.zeros((m, 3), dtype=np.float64)
 
     for idx in range(m):
+        if stop and stop():
+            return None
+        if store.local:
+            store.local.report("Anchor normals", idx, m)
         tile = store.get_tile(idx, include_embedding=False, oriented=False)
         all_w = tile.feather.astype(np.float64) * tile.surface_prob.astype(np.float64)
         normal_sums[idx] = np.einsum("zyx,zyxc->c", all_w, tile.normal_xyz.astype(np.float64))
@@ -568,9 +605,15 @@ def _anchor_component_signs_stream(
                 out[comp] = -out[comp]
         return out, "planar_axis_majority_flux"
 
+    anchored_count = 0
     for comp in components:
         flux = 0.0
         for idx in comp:
+            if stop and stop():
+                return None
+            if store.local:
+                store.local.report("Radial orientation", anchored_count, m)
+            anchored_count += 1
             t = store.get_tile(idx, include_embedding=False, oriented=False)
             y = t.origin_xyz[1] + np.arange(t.shape_zyx[1], dtype=np.float64) * t.spacing_xyz[1]
             x = t.origin_xyz[0] + np.arange(t.shape_zyx[2], dtype=np.float64) * t.spacing_xyz[0]
@@ -587,22 +630,37 @@ def _anchor_component_signs_stream(
     return out, "centroid_majority_radial_flux"
 
 
-def _synchronize_store(entries: list[dict], *, large_threshold: int = _LARGE_Z2_THRESHOLD):
+def _synchronize_store(
+    entries: list[dict], *, large_threshold: int = _LARGE_Z2_THRESHOLD, stop=None
+):
     m = len(entries)
     if m == 0:
         raise ValueError("at least one winding tile is required for sign synchronization")
     store = WindingTileStore(entries, np.ones(m, dtype=np.int8), {})
     couplings: dict[tuple[int, int], float] = {}
-    for i in range(m):
-        neighbors = store.query_box(store.lo_xyz[i], store.hi_xyz[i])
+    pairs = (
+        [j for j in store.query_box(store.lo_xyz[i], store.hi_xyz[i]) if j > i] for i in range(m)
+    )
+    if store.local:
+        pairs = list(pairs)
+        total = sum(map(len, pairs))
+    done = 0
+    for i, neighbors in enumerate(pairs):
+        if not neighbors:
+            continue
         t_i = store.get_tile(i, include_embedding=False, oriented=False)
         for j in neighbors:
-            if j <= i:
-                continue
+            if stop and stop():
+                return None
+            if store.local:
+                store.local.report("Synchronize overlaps", done, total)
             t_j = store.get_tile(j, include_embedding=False, oriented=False)
-            val = compute_overlap_coupling(t_i, t_j)
+            val = coupling(t_i, t_j)
             if val != 0.0:
                 couplings[(i, j)] = float(val)
+            done += 1
+    if store.local:
+        store.local.report("Synchronize overlaps", done, total)
 
     components = _connected_components(m, couplings)
     max_comp = max((len(c) for c in components), default=1)
@@ -638,7 +696,10 @@ def _synchronize_store(entries: list[dict], *, large_threshold: int = _LARGE_Z2_
             tile_signs={entries[idx]["id"]: int(signs[idx]) for idx in range(m)},
         )
 
-    anchored, authority = _anchor_component_signs_stream(store, signs, couplings)
+    result = _anchor_component_signs_stream(store, signs, couplings, stop)
+    if result is None:
+        return None
+    anchored, authority = result
     audit = dict(
         audit,
         global_gauge_authority=authority,
@@ -666,7 +727,23 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
         recipe=RECIPE_VERSION,
         invalid_value=config.get("invalid_value"),
     )
-    batch = int(os.environ.get("WF_LOCAL_SURFACE_BATCH", "0"))
+    from .surface_pipeline import local_batch
+
+    session = ACTIVE.get()
+    batch = local_batch()
+    if session:
+        session.prepare(
+            (
+                volume.identity,
+                identity["model_sha256"],
+                identity["recipe"],
+                identity["invalid_value"],
+                config.get("device", "cpu"),
+                tuple(geometry["spacing_xyz"]),
+                geometry["stride"],
+                batch,
+            )
+        )
     if batch:
         identity["local_batch_limit"] = batch
     id_path = root / "IDENTITY.json"
@@ -688,6 +765,16 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
     invalid = config.get("invalid_value")
     reserve = int(config.get("reserve_bytes", 0))
 
+    cache = _windows()
+    if cache:
+        cache.configure(geometry["shape_zyx"], reserve)
+        cache.remaining = sum(
+            88 * math.prod(e["shape_zyx"]) + 65536
+            for e in plan_info["tiles"]
+            if e["id"] not in work
+        )
+        cache.report("Check windows" if work else "Inference", 0, len(plan_info["tiles"]))
+
     def sample(entry):
         indices = [
             lo_roi[i] + np.arange(a, b) * stride
@@ -704,16 +791,28 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
         prob = np.clip(pred["surface_prob"], 0.0, 1.0).astype(np.float32)
         if invalid is not None:
             prob = np.where(ct != invalid, prob, 0.0).astype(np.float32)
-        aligned_n, _ = orient_tile_normals_to_phase(
-            pred["normal_xyz"], pred["phase"], prob, spacing
-        )
-        return dict(
+        decoded = None
+        if cache and pred["phase"].dtype == np.float32:
+            from .surface_cache import align_prediction
+
+            aligned_n, normals, grad = align_prediction(
+                pred["normal_xyz"], pred["phase"], prob, spacing
+            )
+            decoded = (prob, normals, pred["phase"].astype(np.float64), feather, grad)
+        else:
+            aligned_n, _ = orient_tile_normals_to_phase(
+                pred["normal_xyz"], pred["phase"], prob, spacing
+            )
+        arrays = dict(
             surface_prob=prob,
             normal_xyz=aligned_n.astype(np.float32),
             phase=pred["phase"].astype(np.float32),
             embedding=pred["embedding"].astype(np.float16),
             feather=feather,
         )
+        if decoded is not None:
+            arrays["_decoded"] = decoded
+        return arrays
 
     if batch:
         from .surface_pipeline import pipeline
@@ -729,10 +828,11 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
             reserve,
             batch,
             stop,
+            origin=lo_roi if stride == 1 else None,
         ):
             return None
     else:
-        encoder = None
+        encoder = session.model if session else None
         for entry in plan_info["tiles"]:
             tid = entry["id"]
             tile_file = tiles_dir / f"{tid}.npz"
@@ -755,6 +855,8 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
                     raise OSError("insufficient free space for winding-surface tiles and reserve")
                 if encoder is None:
                     encoder = make_encoder()
+                    if session:
+                        session.model = encoder
                 sha = _write_npz_tile(
                     tile_file,
                     encode(
@@ -774,6 +876,8 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
                 if stop and stop():
                     return None
 
+    if session and session.prefetch:
+        session.prefetch()
     manifest_tiles = []
     for entry in plan_info["tiles"]:
         tid = entry["id"]
@@ -801,9 +905,9 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
     )
     manifest_path = root / "winding_tiles.json"
     atomic_json(manifest_path, manifest)
-    loaded_manifest = load_winding_tiles_manifest(
-        {"path": str(manifest_path)}, expected_frame=geometry["frame"]
-    )
+    if cache:
+        cache.report("Verify archives", 0, len(manifest_tiles))
+    loaded_manifest = _manifest({"path": str(manifest_path)}, expected_frame=geometry["frame"])
     return dict(
         mode="inferred",
         identity=identity,
@@ -860,7 +964,10 @@ def prepare(volume, run, config, geometry, stop=None, *, verified_source=None):
         if staged is None:
             return dict(status="PAUSED")
 
-    signs, sync_audit = _synchronize_store(staged["manifest_tiles"])
+    synchronized = _synchronize_store(staged["manifest_tiles"], stop=stop)
+    if synchronized is None:
+        return dict(status="PAUSED")
+    signs, sync_audit = synchronized
     receipt = dict(
         status="READY",
         mode=staged["mode"],
@@ -897,9 +1004,7 @@ def load_tile_store(run) -> WindingTileStore:
             _STORE_CACHE.move_to_end(key)
             return cached
     receipt = json.loads(receipt_path.read_bytes())
-    manifest = load_winding_tiles_manifest(
-        {"path": receipt["manifest_path"], "sha256": receipt["manifest_sha256"]}
-    )
+    manifest = _manifest({"path": receipt["manifest_path"], "sha256": receipt["manifest_sha256"]})
     if {t["id"]: t["sha256"] for t in manifest["tiles"]} != receipt["tile_hashes"]:
         raise ValueError("winding-surface tile inventory changed")
     signs = np.asarray(receipt["signs"], dtype=np.int8)
@@ -1113,7 +1218,9 @@ def model_constraints(run, geometry, config):
     phase_pairs = 0
     embedding_pairs = 0
     tiles_contributing = 0
-    for idx in idxs:
+    for pos, idx in enumerate(idxs):
+        if store.local:
+            store.local.report("Field constraints", pos, len(idxs))
         tile = store.get_tile(idx, include_embedding=True, oriented=False)
         sigma = int(store.signs[idx])
         sub_stencil, _, sub_audit = compile_winding_model_constraints(
@@ -1134,6 +1241,8 @@ def model_constraints(run, geometry, config):
             tile_stencils.append(sub_stencil)
             tiles_contributing += 1
 
+    if store.local:
+        store.local.report("Field constraints", len(idxs), len(idxs))
     stencil = concat_stencil_constraints(tile_stencils)
     total_pairs = int(len(stencil._weights)) if stencil is not None else 0
     audit = dict(
@@ -1165,7 +1274,7 @@ def validate_retained(run, config, *, volume=None):
         if not import_root.exists():
             raise ValueError("winding-surface-import missing for configured --winding-tiles")
         identity = json.loads((import_root / "IDENTITY.json").read_bytes())
-        manifest = load_winding_tiles_manifest(
+        manifest = _manifest(
             {"path": identity["manifest_path"], "sha256": identity["manifest_sha256"]}
         )
         if {t["id"]: t["sha256"] for t in manifest["tiles"]} != identity["tile_hashes"]:
@@ -1187,12 +1296,19 @@ def validate_retained(run, config, *, volume=None):
             work_path = source_root / "WORK.json"
             if work_path.exists():
                 work = json.loads(work_path.read_bytes())
+                cache = _windows()
+                if cache and (source_root / "winding_tiles.json").is_file():
+                    cache.report("Verify archives", 0, len(work))
+                    _manifest({"path": str(source_root / "winding_tiles.json")})
                 for tid, rec in work.items():
                     tile_path = source_root / f"tiles/{tid}.npz"
-                    if not tile_path.is_file() or file_sha(tile_path) != rec["sha256"]:
+                    if not tile_path.is_file() or (
+                        not (cache and cache.check(tile_path, rec["sha256"]))
+                        and file_sha(tile_path) != rec["sha256"]
+                    ):
                         raise ValueError(f"retained winding-surface tile changed: {tid}")
             if receipt_path.exists():
-                manifest = load_winding_tiles_manifest(
+                manifest = _manifest(
                     {
                         "path": str(source_root / "winding_tiles.json"),
                         "sha256": json.loads(receipt_path.read_bytes())["manifest_sha256"],
@@ -1204,6 +1320,4 @@ def validate_retained(run, config, *, volume=None):
                     raise ValueError("winding-surface tile inventory changed")
     if receipt_path.exists():
         receipt = json.loads(receipt_path.read_bytes())
-        load_winding_tiles_manifest(
-            {"path": receipt["manifest_path"], "sha256": receipt["manifest_sha256"]}
-        )
+        _manifest({"path": receipt["manifest_path"], "sha256": receipt["manifest_sha256"]})

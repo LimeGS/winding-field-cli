@@ -83,6 +83,15 @@ def _header(db):
 
 
 def source_identity(path, geometry_path, source):
+    from .afv_index import ACTIVE
+
+    index = ACTIVE.get()
+    if index is not None:
+        return index.identity(path, geometry_path, source, _source_identity)
+    return _source_identity(path, geometry_path, source)
+
+
+def _source_identity(path, geometry_path, source, *, checked_stamp=None):
     path = Path(path).expanduser().resolve()
     sha = file_sha(path)
     try:
@@ -148,7 +157,15 @@ def source_identity(path, geometry_path, source):
             or (name == "spacing_xyz_um" and (value <= 0).any())
         ):
             raise ValueError("invalid AFV geometry " + name)
-    if file_sha(path) != sha:
+    # The indexed worker checks the open file identity and change time before and
+    # after each tile. Ordinary imports still hash both sides of the validation.
+    if checked_stamp is not None:
+        from .afv_index import stamp
+
+        changed = stamp(path) != checked_stamp
+    else:
+        changed = file_sha(path) != sha
+    if changed:
         raise ValueError("AFV source changed during validation")
     return dict(
         path=str(path),
@@ -303,9 +320,14 @@ def _source_blocks(src, source, meta, stop):
         else "'unknown'"
     )
     total = 0
-    for fid, family, count, annotation in src.execute(
-        f"SELECT id,{family_column},point_count,annotation FROM fibers ORDER BY id"
-    ):
+    from .afv_index import ACTIVE
+
+    query = f"SELECT id,{family_column},point_count,annotation FROM fibers"
+    index = ACTIVE.get()
+    if ("selection" in source) != (index is not None):
+        raise ValueError("AFV selection context mismatch. Resume with scroll tiles.")
+    rows = index.fibres(src, query) if index is not None else src.execute(query + " ORDER BY id")
+    for fid, family, count, annotation in rows:
         if (
             type(count) is not int
             or count < 2
