@@ -785,3 +785,115 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, 
     rows = dict(monitor.snapshot()[2])
     assert rows["Active tile"] == "0 · prepare"
     assert "Local disk free" in rows
+
+
+def test_solver_progress_after_inference(notebook, tmp_path):
+    code = "".join(
+        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "cell-10")["source"]
+    )
+    exec(code.split("command_logs.clear()")[0], notebook)
+    tile = tmp_path / "tiles/0"
+    (tile / "winding-surface-source").mkdir(parents=True)
+    (tmp_path / "TILES.json").write_text(
+        json.dumps(
+            dict(
+                tiles=[dict(id="0", supported=True, roi=[0, 32, 0, 56, 0, 56])],
+                run_args=["--winding-tile-size", "16", "--winding-tile-stride", "8"],
+            )
+        )
+    )
+    monitor = notebook["SolverProgress"](tmp_path)
+    state = tile / "RUN.json"
+    state.write_text('{"status":"RUNNING","active_stage":"prepare"}')
+    folder = tile / "winding-surface-source"
+    (folder / "WORK.json").write_text(json.dumps(dict.fromkeys(range(108))))
+    for phase in ("Synchronize overlaps", "Anchor normals", "Build maps", "Field constraints"):
+        if phase == "Field constraints":
+            state.write_text('{"status":"RUNNING","active_stage":"field"}')
+        (folder / "PROGRESS.json").write_text(
+            json.dumps(
+                dict(
+                    phase=phase,
+                    done=3,
+                    total=12,
+                    ram_bytes=1 << 30,
+                    budget_bytes=3 << 30,
+                    spill_bytes=2 << 30,
+                )
+            )
+        )
+        rows = dict(monitor.snapshot()[2])
+        assert rows[phase] == "3 / 12 · 25.0%"
+        assert "Surface windows" not in rows
+        assert rows["Window cache (disk)"] == "2.0 GiB"
+    for stage_name, data, label in (
+        ("fibres", dict(blocks_total=12, blocks_committed=3), "Fiber blocks saved"),
+        ("field", dict(total_blocks=12, next_block=3), "Blocks in sweep"),
+    ):
+        state.write_text(json.dumps(dict(status="RUNNING", active_stage=stage_name)))
+        (tile / stage_name).mkdir()
+        (tile / stage_name / "STATUS.json").write_text(json.dumps(data))
+        assert dict(monitor.snapshot()[2])[label] == "3 / 12"
+
+
+def test_same_runtime_upgrade(notebook, tmp_path, monkeypatch):
+    from winding_field.scroll_checkpoint import local_root
+
+    cells = {c["id"]: "".join(c["source"]) for c in json.loads(NOTEBOOK.read_text())["cells"]}
+    exec(cells["cell-10"].split("command_logs.clear()")[0], notebook)
+    exec(
+        "def compatible_plan"
+        + cells["cell-06"]
+        .split("def compatible_plan")[1]
+        .split("plan_inputs = compatible_plan")[0],
+        notebook,
+    )
+    old = "b03dcf28566bd5737a7cb9d0d2d110443e17255b"
+    current = notebook["EXPECTED_CLI"]
+    prior = dict(cli=old, scan="original")
+    inputs = dict(prior, cli=current)
+    root = tmp_path / notebook["key"](prior)
+    plan = root / "disk-fit/plan-retry-1"
+    plan.mkdir(parents=True)
+    notebook.update(
+        RUN_BASE=tmp_path, PLAN_DIR=plan, SCRATCH_DIR=tmp_path / "scratch", LOCAL_SURFACE=True
+    )
+    (root / "PLAN_INPUTS.json").write_text(json.dumps(prior))
+    (plan / "TILES.json").write_text("{}")
+    choose = notebook["compatible_plan"]
+    assert choose(inputs) == inputs
+    (plan / "FIBRES.i64").touch()
+    assert choose(inputs) == prior
+    assert choose(dict(inputs, scan="other"))["cli"] == current
+    scratch = local_root(notebook["SCRATCH_DIR"], plan)
+    (plan / "LOCAL_SURFACE.json").write_text(json.dumps(dict(root=str(scratch), batch=1)))
+    cmd = [sys.executable, "-m", "winding_field", "scroll", "tiles", str(plan)]
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    environment = notebook["solver_environment"]
+    assert environment(cmd, checkout) == os.environ.copy()
+    notebook["EXPECTED_CLI"] = old
+    with pytest.raises(RuntimeError, match="original local"):
+        environment(cmd, checkout)
+    (scratch / "tiles").mkdir(parents=True)
+
+    def git(args, cwd):
+        assert cwd == checkout
+        if "fetch" in args:
+            assert args[-1] == current
+        return subprocess.CompletedProcess(args, 0, stdout=current)
+
+    notebook["run_cmd"] = git
+    env = environment(cmd, checkout)
+    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(checkout / "src")
+    assert notebook["EXPECTED_CLI"] == old
+    assert (scratch / "tiles").is_dir()
+    notebook["run_cmd"] = lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=old)
+    with pytest.raises(RuntimeError, match="revision"):
+        environment(cmd, checkout)
+    proc = tmp_path / "1234/cmdline"
+    proc.parent.mkdir()
+    proc.write_bytes(b"\0".join(os.fsencode(arg) for arg in cmd))
+    monkeypatch.setattr(Path, "glob", lambda *args: [proc])
+    with pytest.raises(RuntimeError, match="Solver 1234"):
+        environment(cmd, checkout)

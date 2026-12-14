@@ -79,7 +79,23 @@ save the previous field while the solver runs. At batch 1, it can reuse identica
 windows from the previous tile. Check **Windows from the previous tile** for hits.
 Select Drive to retain completed tiles across runtime resets. The active tile
 can resume on the same machine. A new runtime must repeat the unfinished tile.
-Use the same settings and folder to resume. Old CLI revisions use separate folders.
+Use the same settings and folder to resume. The notebook can reuse indexed plans from
+`b03dcf2` when the other inputs match. It keeps older split plans separate.
+
+**Update a running indexed notebook from b03dcf2.** Keep the original tab connected.
+Stop Stage 5 once and wait for the solver to exit. The previous solver can finish
+synchronization before it stops. Copy only **Run the solver** from the updated
+notebook into the original Stage 5 cell. Run that cell. It checks the local folder
+and uses a temporary checkout of the pinned CLI for the solver process. It leaves
+the installed packages and the plan in place. Valid windows can be reused.
+Work since the last checkpoint can repeat. Continue with Stage 6 after `TILES_DONE`.
+
+After inference, check the number of synchronized overlaps, map blocks and fiber
+blocks. The local worker caches decoded windows and gradients for one tile.
+It uses up to half the available host memory, capped at 80 GiB by default.
+Set `WINDING_SURFACE_TILE_CACHE_BYTES` to override the limit. If RAM is limited,
+the worker can use temporary local files when disk space permits. These files
+are disposable. Keep the original predictions until the field is saved.
 
 For Docker, mount local storage at `/outputs/local-ssd` and use a new inferred winding-surface plan.
 
