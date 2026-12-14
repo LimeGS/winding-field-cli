@@ -53,6 +53,9 @@ paused at `TIME_LIMIT`; levels that finished or never started are not extended.
 
 ## Optional CUDA SLIM for the native route
 
+Python 3.14 uses CuPy 14.2.0. Python 3.11 through 3.13 use CuPy 13.6.0.
+Use the same CuPy version to resume a CUDA export. GPU measurements cover Python 3.12.
+
 On a Linux NVIDIA host, install `.[cuda-slim]` and set
 `WINDING_SLIM_BACKEND=cuda` before running the normal native export command.
 This selects the experimental FP64 GPU implementation for both sheet and chart

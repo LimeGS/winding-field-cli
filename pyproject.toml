@@ -29,7 +29,8 @@ dependencies = [
 
 [project.optional-dependencies]
 cuda-slim = [
-  "cupy-cuda12x==13.6.0",
+  "cupy-cuda12x==13.6.0; python_version < '3.14'",
+  "cupy-cuda12x==14.2.0; python_version >= '3.14'",
   "nvidia-cudss-cu12==1.0.0.35",
   "nvidia-cublas-cu12==12.9.2.10",
   "nvidia-cuda-nvrtc-cu12==12.9.86",

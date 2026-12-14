@@ -104,6 +104,27 @@ jobs:
           python -m pip install -r "$RUNNER_TEMP/requirements.txt" "matplotlib>=3.8,<4" "libigl==2.6.3" "tifffile>=2023.7"
       - run: python -I -c "from vc_reader.reader import ObjectStore, ZarrReader, decode_chunk; from vc_reader import _reader; assert hasattr(_reader.DiskCache, 'write')"
       - run: python -m pip check
+      - name: Check CUDA SLIM wheels without changing the CPU environment
+        if: runner.os == 'Linux'
+        run: |
+          python - <<'PY'
+          import subprocess, sys, tomllib
+          from packaging.requirements import Requirement
+          with open("pyproject.toml", "rb") as file:
+              extra = tomllib.load(file)["project"]["optional-dependencies"]["cuda-slim"]
+          pip = [sys.executable, "-m", "pip", "install", "--only-binary=:all:"]
+          subprocess.run([*pip, "--dry-run", *extra], check=True)
+          (cupy,) = [r for r in map(Requirement, extra)
+                     if r.name == "cupy-cuda12x" and (not r.marker or r.marker.evaluate())]
+          if sys.version_info[:2] == (3, 14):
+              import tempfile
+              with tempfile.TemporaryDirectory() as target:
+                  subprocess.run([*pip, "--target", target, str(cupy)], check=True)
+                  sys.path.insert(0, target)
+                  import cupy as cp
+                  assert cp.__version__ in cupy.specifier
+                  print(cp.__version__, cp.RawModule)
+          PY
       # SLIM is Flatboi: Linux runs provide the pinned AppImage runtime and require it.
       - name: Cached Flatboi runtime (Linux)
         if: runner.os == 'Linux'
