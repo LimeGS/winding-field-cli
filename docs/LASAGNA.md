@@ -15,7 +15,7 @@ Actual prediction/AFV data, source pins and validity ledgers remain mandatory.
 
 ## One-time runtime setup
 
-The CLI/core retain Python 3.11/3.12. Pinned Villa Lasagna requires Python 3.14,
+The CLI and core support Python 3.11 through 3.14. Pinned Villa Lasagna requires Python 3.14,
 so install it separately with [uv](https://docs.astral.sh/uv/):
 
 ```bash

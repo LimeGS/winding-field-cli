@@ -25,9 +25,9 @@ jobs:
     needs: preflight
     strategy:
       fail-fast: false
-      # Pull requests get one Linux leg for fast feedback; pushes to main keep the full matrix.
+      # Test both new interpreters on Linux. Keep the macOS lane on main.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python":"3.11"}]' || '[{"os":"ubuntu-latest","python":"3.11"},{"os":"macos-latest","python":"3.12"}]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.13"},{"os":"ubuntu-latest","python":"3.14"}]' || '[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.13"},{"os":"ubuntu-latest","python":"3.14"},{"os":"macos-latest","python":"3.12"}]') }}
     runs-on: ${{ matrix.os }}
     env:
       OMP_NUM_THREADS: '4'
@@ -104,6 +104,29 @@ jobs:
           python -m pip install -r "$RUNNER_TEMP/requirements.txt" "matplotlib>=3.8,<4" "libigl==2.6.3" "tifffile>=2023.7"
       - run: python -I -c "from vc_reader.reader import ObjectStore, ZarrReader, decode_chunk; from vc_reader import _reader; assert hasattr(_reader.DiskCache, 'write')"
       - run: python -m pip check
+      - name: Check CUDA SLIM wheels without changing the CPU environment
+        if: runner.os == 'Linux'
+        run: |
+          python - <<'PY'
+          import subprocess, sys, tomllib
+          from packaging.requirements import Requirement
+          with open("pyproject.toml", "rb") as file:
+              extra = tomllib.load(file)["project"]["optional-dependencies"]["cuda-slim"]
+          pip = [sys.executable, "-m", "pip", "install", "--only-binary=:all:"]
+          subprocess.run([*pip, "--dry-run", *extra], check=True)
+          (cupy,) = [r for r in map(Requirement, extra)
+                     if r.name == "cupy-cuda12x" and (not r.marker or r.marker.evaluate())]
+          if sys.version_info[:2] == (3, 14):
+              import tempfile
+              from importlib.metadata import version
+              with tempfile.TemporaryDirectory() as target:
+                  numpy = "numpy==" + version("numpy")
+                  subprocess.run([*pip, "--target", target, str(cupy), numpy], check=True)
+                  sys.path.insert(0, target)
+                  import cupy as cp
+                  assert cp.__version__ in cupy.specifier
+                  print(cp.__version__, cp.RawModule)
+          PY
       # SLIM is Flatboi: Linux runs provide the pinned AppImage runtime and require it.
       - name: Cached Flatboi runtime (Linux)
         if: runner.os == 'Linux'
@@ -140,7 +163,7 @@ jobs:
       - if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: verify-receipt
+          name: verify-receipt-${{ matrix.python }}
           path: ${{ runner.temp }}/VERIFY.json
           if-no-files-found: ignore
       - name: Installed CLI outside checkout
@@ -172,6 +195,13 @@ jobs:
   colab-reader:
     needs: preflight
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.12.13', numpy: '2.0.2'}
+          - {python: '3.13', numpy: '2.4.6'}
+          - {python: '3.14', numpy: '2.4.6'}
     container: ubuntu:22.04
     permissions:
       contents: read
@@ -181,9 +211,9 @@ jobs:
       - name: Install Python inside Jammy
         run: |
           python3 -m pip install uv==0.11.16
-          uv venv --managed-python --python 3.12.13 --seed /opt/colab
+          uv venv --managed-python --python "${{ matrix.python }}" --seed /opt/colab
           echo "/opt/colab/bin" >> "$GITHUB_PATH"
-      - run: python -m pip install packaging numpy==2.0.2 cmake==3.31.10
+      - run: python -m pip install packaging 'numpy==${{ matrix.numpy }}' cmake==3.31.10
       - name: Build and import the Colab reader on Ubuntu 22.04
         env:
           PYTHONPATH: tests
