@@ -91,7 +91,15 @@ def test_native_setup_is_visible_without_execution():
             assert all(name.isidentifier() for name in params)
             controls[cell["id"]] = params
     assert list(controls) == ["cell-02", "file-options", "run-options"]
-    assert controls["cell-02"] == ["SCAN", "MODE", "ROI_ZYX", "FIBER_INPUT", "SURFACE_INPUT"]
+    assert controls["cell-02"] == [
+        "SCAN",
+        "MODE",
+        "ROI_ZYX",
+        "FIBER_INPUT",
+        "SURFACE_INPUT",
+        "SOLVE_TO",
+    ]
+    assert form_choices("SOLVE_TO") == ["Coarse then fine", "Coarse only"]
     assert form_choices("MODE") == ["Pilot slab", "Full scroll", "Custom ROI"]
     assert form_choices("SURFACE_INPUT") == [
         "Community predictions",
@@ -149,7 +157,7 @@ def test_manual_setup_matches_form_defaults(notebook):
         for key in ("file-options", "run-options")
     }
     optional = controls["file-options"] + controls["run-options"]
-    assert len(set(optional)) == len(optional) == 33
+    assert len(set(optional)) == len(optional) == 35
     stage(1, notebook, skip_options=True)
     initial = {}
     stage(1, initial)
@@ -493,6 +501,25 @@ def test_new_catalog_scan_id(notebook, monkeypatch):
         stage(1, notebook, SCAN=scan)
 
 
+def _fine_plan(notebook, tmp_path):
+    """Exercise the fine planner independently of the numerical coarse solve."""
+    cells = {c["id"]: "".join(c["source"]) for c in json.loads(NOTEBOOK.read_text())["cells"]}
+    from winding_field import scroll
+
+    prior = {"path": str(tmp_path), "checkpoint_sha256": "prior"}
+    notebook.update(COARSE_DIR=tmp_path, coarse_meta=prior)
+    exec(cells["coarse-solve"].split("COARSE_DIR = None")[0], notebook)
+
+    def read(folder):
+        data = json.loads((folder / "TILES.json").read_text())
+        return dict(data, coarse=prior)
+
+    from unittest.mock import patch
+
+    with patch.object(scroll, "_read_plan", read):
+        exec(cells["cell-08"], notebook)
+
+
 def test_pilot_plan_respects_drive_space(notebook, tmp_path, monkeypatch):
     import shutil
     from types import SimpleNamespace
@@ -556,13 +583,13 @@ def test_pilot_plan_respects_drive_space(notebook, tmp_path, monkeypatch):
         surface_args=[],
         run_cmd=plan,
     )
-    stage(4, notebook)
+    _fine_plan(notebook, tmp_path)
     assert notebook["tile_space"](256, 0) / gib == pytest.approx(106.73, abs=0.01)
     assert notebook["disk_budget"](96 * gib, 1000 * gib, 0) is None
     with pytest.raises(RuntimeError, match="Smaller|smaller ROI"):
         notebook["disk_budget"](96 * gib, 5 * gib, 0)
     monkeypatch.setattr(scroll, "plan_indexed", lambda *a: pytest.fail("Rebuilt a saved plan"))
-    stage(4, notebook)
+    _fine_plan(notebook, tmp_path)
     assert json.loads((old / "TILES.json").read_text())["tile_nodes"] == 704
 
 
@@ -576,7 +603,7 @@ def test_incomplete_plan_preserves_solver_results(notebook, tmp_path, artifact):
     saved.touch()
     notebook.update(RUN_BASE=tmp_path, plan_inputs={}, LOCAL_SURFACE=False)
     with pytest.raises(RuntimeError, match="Missing TILES.json"):
-        stage(4, notebook)
+        _fine_plan(notebook, tmp_path)
     assert saved.exists() and not (fitted / "plan-retry-1").exists()
 
 
@@ -605,6 +632,8 @@ def test_failed_tile_reports_disk_requirement(notebook, tmp_path, capsys):
     def fail(cmd):
         raise subprocess.CalledProcessError(3, cmd)
 
+    cells = {c["id"]: "".join(c["source"]) for c in json.loads(NOTEBOOK.read_text())["cells"]}
+    exec(cells["coarse-solve"].split("command_logs.clear()")[0], notebook)
     notebook.update(PLAN_DIR=tmp_path, run_cmd=fail)
     with pytest.raises(RuntimeError, match="Tile A failed"):
         stage(5, notebook)
@@ -614,7 +643,9 @@ def test_failed_tile_reports_disk_requirement(notebook, tmp_path, capsys):
 def test_solver_progress_with_live_window_counts(notebook, tmp_path, monkeypatch):
     source = (NOTEBOOK.parents[1] / "tools/colab_progress.py").read_text()
     code = "".join(
-        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "cell-10")["source"]
+        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "coarse-solve")[
+            "source"
+        ]
     )
     assert (
         source[source.index("class SolverProgress:") : source.index("if __name__")].strip() in code
@@ -665,7 +696,9 @@ def test_solver_progress_with_live_window_counts(notebook, tmp_path, monkeypatch
 
 def test_colab_live_output_keeps_solver_result(notebook, tmp_path, monkeypatch):
     code = "".join(
-        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "cell-10")["source"]
+        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "coarse-solve")[
+            "source"
+        ]
     )
     exec(code.split("command_logs.clear()")[0], notebook)
     outputs = []
@@ -751,7 +784,7 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, 
         (fitted / "plan-retry-1").mkdir()
         (fitted / "plan-retry-1/FIBRES.i64").write_bytes(b"partial index")
         (fitted / "plan-retry-1.ct-cache").mkdir()
-    stage(4, notebook)
+    _fine_plan(notebook, tmp_path)
     expected = fitted / ("plan-retry-2" if interrupted else "plan")
     assert notebook["PLAN_DIR"] == expected
     assert notebook["STAGE_ROOT"] == fitted
@@ -760,7 +793,7 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, 
         monkeypatch.setattr(
             scroll, "plan_indexed", lambda *a: pytest.fail("Rebuilt a completed retry")
         )
-        stage(4, notebook)
+        _fine_plan(notebook, tmp_path)
         assert notebook["PLAN_DIR"] == expected
     assert notebook["tile_space"](192, 4.4142 * gib) / gib == pytest.approx(225.29, abs=0.01)
 
@@ -789,7 +822,9 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, 
 
 def test_solver_progress_after_inference(notebook, tmp_path):
     code = "".join(
-        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "cell-10")["source"]
+        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "coarse-solve")[
+            "source"
+        ]
     )
     exec(code.split("command_logs.clear()")[0], notebook)
     tile = tmp_path / "tiles/0"
@@ -840,31 +875,15 @@ def test_same_runtime_upgrade(notebook, tmp_path, monkeypatch):
     from winding_field.scroll_checkpoint import local_root
 
     cells = {c["id"]: "".join(c["source"]) for c in json.loads(NOTEBOOK.read_text())["cells"]}
-    exec(cells["cell-10"].split("command_logs.clear()")[0], notebook)
-    exec(
-        "def compatible_plan"
-        + cells["cell-06"]
-        .split("def compatible_plan")[1]
-        .split("plan_inputs = compatible_plan")[0],
-        notebook,
-    )
+    exec(cells["coarse-solve"].split("command_logs.clear()")[0], notebook)
     old = "b03dcf28566bd5737a7cb9d0d2d110443e17255b"
     current = notebook["EXPECTED_CLI"]
-    prior = dict(cli=old, scan="original")
-    inputs = dict(prior, cli=current)
-    root = tmp_path / notebook["key"](prior)
-    plan = root / "disk-fit/plan-retry-1"
+    plan = tmp_path / "disk-fit/plan-retry-1"
     plan.mkdir(parents=True)
     notebook.update(
         RUN_BASE=tmp_path, PLAN_DIR=plan, SCRATCH_DIR=tmp_path / "scratch", LOCAL_SURFACE=True
     )
-    (root / "PLAN_INPUTS.json").write_text(json.dumps(prior))
     (plan / "TILES.json").write_text("{}")
-    choose = notebook["compatible_plan"]
-    assert choose(inputs) == inputs
-    (plan / "FIBRES.i64").touch()
-    assert choose(inputs) == prior
-    assert choose(dict(inputs, scan="other"))["cli"] == current
     scratch = local_root(notebook["SCRATCH_DIR"], plan)
     (plan / "LOCAL_SURFACE.json").write_text(json.dumps(dict(root=str(scratch), batch=1)))
     cmd = [sys.executable, "-m", "winding_field", "scroll", "tiles", str(plan)]

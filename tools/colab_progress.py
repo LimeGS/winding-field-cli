@@ -19,10 +19,11 @@ class SolverProgress:
         if "--winding-tile-size" in args and "--winding-tile-stride" in args:
             size = int(args[args.index("--winding-tile-size") + 1])
             stride = int(args[args.index("--winding-tile-stride") + 1])
+            sample = int(args[args.index("--stride") + 1]) if "--stride" in args else 1
             for tid, tile in self.tiles.items():
                 roi = tile["roi"]
                 self.windows[tid] = math.prod(
-                    1 + math.ceil(max(0, hi - lo - size) / stride)
+                    1 + math.ceil(max(0, (hi - lo - 1) // sample + 1 - size) / stride)
                     for lo, hi in zip(roi[::2], roi[1::2])
                 )
         self.done = {}

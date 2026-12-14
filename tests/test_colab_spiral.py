@@ -354,9 +354,25 @@ def test_colab_custom_surface_solve_and_resume(pilot, surface_bundle, monkeypatc
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     params, manifest = surface_bundle
     orig = file_sha(manifest)
+    # x=0,16 is entirely in the gaps of this periodic fixture. Sample at x=2,18.
+    params["ROI_ZYX"] = "0 32 0 32 2 32"
+    stage(1, pilot, **params, SOLVE_TO="Coarse only", RUN_EXPORT_SHEETS=True)
+    stage(3, pilot)
+    assert pilot["bounds_zyx"] == [0, 32, 0, 32, 2, 32]
+    root = pilot["STAGE_ROOT"]
+    for number in range(4, 10):
+        stage(number, pilot)
+    assert not (root / "plan").exists() and not (root / "merged").exists()
+    assert not {"MERGED_DIR", "sample_cmd", "SPIRAL_WORK", "plan_doc"} & pilot.keys()
+    prior = pilot["COARSE_DIR"]
+    checkpoint = prior / "field/CHECKPOINT.json"
+    stamp = checkpoint.stat().st_mtime_ns
+    assert (prior / "CALIBRATION.json").is_file()
+    assert pilot["coarse_meta"]["geometry"]["spacing_xyz"] == [144.0] * 3
+    assert pilot["coarse_meta"]["solver"]["local_solves_converged"]
     stage(1, pilot, **params)
     stage(3, pilot)
-    assert pilot["bounds_zyx"] == [0, 32, 0, 32, 0, 32]
+    assert root == pilot["STAGE_ROOT"] and pilot["RUN_FINE"]
     original = pilot["STAGE_ROOT"] / "plan"
     original.mkdir()
     stage(4, pilot)
@@ -367,12 +383,28 @@ def test_colab_custom_surface_solve_and_resume(pilot, surface_bundle, monkeypatc
     stage(4, pilot)
     assert pilot["PLAN_DIR"] == original.with_name("plan-retry-1")
     args = pilot["plan_doc"]["run_args"]
+    assert checkpoint.stat().st_mtime_ns == stamp
+    assert args[args.index("--field-prior") + 1] == str(prior)
+    assert args[args.index("--field-prior-calibration") + 1] == "inherit"
+    assert args[args.index("--stride") + 1] == "1"
     assert args[args.index("--winding-tiles") + 1] == pilot["surface_args"][1]
     assert not {"--winding-model-path", "--winding-tile-size", "--winding-tile-stride"} & set(args)
     stage(5, pilot)
     assert "--cleanup-surface-cache" not in pilot["cmd"]
     stage(6, pilot)
     assert (pilot["MERGED_DIR"] / "FIELD.json").is_file()
+    fine = json.loads(next((pilot["PLAN_DIR"] / "tiles").glob("*/FIELD.json")).read_bytes())
+    assert fine["field_prior"]["checkpoint_sha256"] == file_sha(checkpoint)
+    assert fine["geometry"]["spacing_xyz"] == [36.0] * 3
+    assert pilot["sign_sync"]["anchor_source"] == "coarse"
+    from winding_field import scroll
+
+    cal = prior / "CALIBRATION.json"
+    saved = cal.read_bytes()
+    cal.write_text("{}")
+    with pytest.raises(ValueError, match="Coarse field changed"):
+        scroll._read_plan(pilot["PLAN_DIR"])
+    cal.write_bytes(saved)
     assert file_sha(manifest) == orig and (manifest.parent / "tiles/0.npz").is_file()
     first = pilot["STAGE_ROOT"]
     stage(3, pilot)
@@ -695,3 +727,17 @@ def test_colab_pinned_provider_download_and_registration(pilot, monkeypatch, tmp
     assert pilot["afv_sha"] == preset["sha256"]
     assert "Paulo Sergio Camillo" in pilot["credits"]["fibers"]
     assert pilot["afv_path"].parent != pilot["AFV_CACHE"]
+
+
+def test_colab_does_not_start_fine_without_observed_coarse_nodes(
+    pilot, surface_bundle, monkeypatch
+):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    params, _ = surface_bundle
+    stage(1, pilot, **params)
+    stage(3, pilot)
+    with pytest.raises(ValueError, match="No observed coarse nodes"):
+        stage(4, pilot)
+    assert not (pilot["STAGE_ROOT"] / "plan").exists()
