@@ -362,6 +362,8 @@ def test_colab_custom_surface_solve_and_resume(pilot, surface_bundle, monkeypatc
     stage(4, pilot)
     assert pilot["PLAN_DIR"] == original.with_name("plan-retry-1")
     assert original.is_dir() and not any(original.iterdir())
+    assert (pilot["PLAN_DIR"] / "FIBRES.i64").is_file()
+    assert not (pilot["PLAN_DIR"] / "fibres").exists()
     stage(4, pilot)
     assert pilot["PLAN_DIR"] == original.with_name("plan-retry-1")
     args = pilot["plan_doc"]["run_args"]

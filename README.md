@@ -54,12 +54,29 @@ Full scroll uses the AFV extent or the full CT for inferred fibers. The inferenc
 Imported predictions supply both fiber tracing and the solver. Each remote NPZ needs a relative path and SHA-256.
 The notebook verifies the tiles that intersect the region. M7 probability maps alone lack the phase and normal data.
 
+### Indexed fiber planning
+
+Stage 3 copies the AFV to the runtime and verifies its checksum. It reads the block bounds once.
+Stage 4 uses the bounds to assign whole fibers to overlapping tiles. Keep `TILES.json` and
+`FIBRES.i64` together. The index contains fiber IDs. Keep the original AFV for future sessions.
+The notebook displays progress for the copy, block scan and index.
+
+For the CLI, add `--index-fibres` to a new `scroll plan --surface-model winding-surface`
+command without a coarse prior. Use `scroll tiles` to resume. Each indexed plan uses one
+built-in worker through the field stage. Keep the original AFV and geometry at their planned paths.
+Use the default split mode for multiple workers or a custom executable.
+Existing plans keep their original format and run folders.
+
 ### Local surface inference
 
 Colab uses local disk for Stage 5 when you select **Infer** for surfaces and keep
 `CLEANUP_SURFACE_CACHE` on. It stores the working CT cache, maps and uncompressed
 predictions on the runtime. It verifies each completed field checkpoint and the
 phase samples for the merge in your work folder before it removes the local tile.
+The planner selects the writable local workspace with the most free space.
+The indexed worker keeps the model loaded. It can read the next CT window and
+save the previous field while the solver runs. At batch 1, it can reuse identical
+windows from the previous tile. Check **Windows from the previous tile** for hits.
 Select Drive to retain completed tiles across runtime resets. The active tile
 can resume on the same machine. A new runtime must repeat the unfinished tile.
 Use the same settings and folder to resume. Old CLI revisions use separate folders.

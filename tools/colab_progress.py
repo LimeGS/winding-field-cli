@@ -70,6 +70,8 @@ class SolverProgress:
             n, total = len(work), self.windows[tid]
             active.append(("Surface windows", f"{n} / {total} · {n / total:.1%}"))
             timing = self.read(folder / "winding-surface-source" / "TIMING.json")
+            if timing.get("adjacent_hits"):
+                active.append(("Windows from the previous tile", timing["adjacent_hits"]))
             if timing.get("windows"):
                 means = [
                     f"{timing[k] / timing['windows']:.2f}"

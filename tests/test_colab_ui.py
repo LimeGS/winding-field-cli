@@ -541,7 +541,9 @@ def test_pilot_plan_respects_drive_space(notebook, tmp_path, monkeypatch):
         )
         (out / "TILES.json").write_text(json.dumps(doc))
 
+    monkeypatch.setattr(scroll, "plan_indexed", lambda cmd, inventory: plan(cmd))
     notebook.update(
+        afv_inventory={},
         RUN_BASE=tmp_path,
         plan_inputs={},
         afv_path=afv,
@@ -559,7 +561,7 @@ def test_pilot_plan_respects_drive_space(notebook, tmp_path, monkeypatch):
     assert notebook["disk_budget"](96 * gib, 1000 * gib, 0) is None
     with pytest.raises(RuntimeError, match="Smaller|smaller ROI"):
         notebook["disk_budget"](96 * gib, 5 * gib, 0)
-    notebook["run_cmd"] = lambda cmd: pytest.fail("Rebuilt a saved plan")
+    monkeypatch.setattr(scroll, "plan_indexed", lambda *a: pytest.fail("Rebuilt a saved plan"))
     stage(4, notebook)
     assert json.loads((old / "TILES.json").read_text())["tile_nodes"] == 704
 
@@ -721,7 +723,9 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, 
         )
         (out / "TILES.json").write_text(json.dumps(doc))
 
+    monkeypatch.setattr(scroll, "plan_indexed", lambda cmd, inventory: plan(cmd))
     notebook.update(
+        afv_inventory={},
         LOCAL_SURFACE=True,
         SURFACE_BATCH="2",
         RUN_BASE=tmp_path,
@@ -745,6 +749,7 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, 
         partial.parent.mkdir(parents=True)
         partial.write_bytes(b"unfinished split")
         (fitted / "plan-retry-1").mkdir()
+        (fitted / "plan-retry-1/FIBRES.i64").write_bytes(b"partial index")
         (fitted / "plan-retry-1.ct-cache").mkdir()
     stage(4, notebook)
     expected = fitted / ("plan-retry-2" if interrupted else "plan")
@@ -752,7 +757,9 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, 
     assert notebook["STAGE_ROOT"] == fitted
     if interrupted:
         assert partial.read_bytes() == b"unfinished split"
-        notebook["run_cmd"] = lambda cmd: pytest.fail("Rebuilt a completed retry")
+        monkeypatch.setattr(
+            scroll, "plan_indexed", lambda *a: pytest.fail("Rebuilt a completed retry")
+        )
         stage(4, notebook)
         assert notebook["PLAN_DIR"] == expected
     assert notebook["tile_space"](192, 4.4142 * gib) / gib == pytest.approx(225.29, abs=0.01)
