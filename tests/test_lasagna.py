@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import venv
 
 import numpy as np
 import pytest
@@ -34,10 +35,16 @@ def test_missing_runtime_preflight(tmp_path):
     assert not (tmp_path / "absent").exists()
 
 
-def test_runtime_rejects_cli_python_version():
+def test_runtime_rejects_unprovisioned_python(tmp_path):
     lasagna = bridge()
-    with pytest.raises(ValueError, match="3.14"):
-        lasagna.runtime_identity(sys.executable)
+    venv.EnvBuilder(symlinks=True).create(tmp_path / "empty")
+    expected = (
+        r"PackageNotFoundError: .*vesuvius-lasagna"
+        if sys.version_info[:2] == (3, 14)
+        else r"official Lasagna runtime requires Python 3\.14"
+    )
+    with pytest.raises(ValueError, match=expected):
+        lasagna.runtime_identity(tmp_path / "empty/bin/python")
 
 
 @pytest.mark.parametrize(

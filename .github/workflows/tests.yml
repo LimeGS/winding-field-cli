@@ -118,8 +118,10 @@ jobs:
                      if r.name == "cupy-cuda12x" and (not r.marker or r.marker.evaluate())]
           if sys.version_info[:2] == (3, 14):
               import tempfile
+              from importlib.metadata import version
               with tempfile.TemporaryDirectory() as target:
-                  subprocess.run([*pip, "--target", target, str(cupy)], check=True)
+                  numpy = "numpy==" + version("numpy")
+                  subprocess.run([*pip, "--target", target, str(cupy), numpy], check=True)
                   sys.path.insert(0, target)
                   import cupy as cp
                   assert cp.__version__ in cupy.specifier
