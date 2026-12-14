@@ -47,7 +47,10 @@ class Session:
             self.limit = 0
 
     @contextmanager
-    def activate(self, next_tile, prefetch=None, upload=None):
+    def activate(self, next_tile, prefetch=None, upload=None, run=None):
+        from .surface_cache import LocalWindows
+
+        self.windows = LocalWindows(run) if self.batch and run is not None else None
         self.upload = upload
         self.prefetch = prefetch
         self.next_roi = next_tile["roi"] if next_tile else None
@@ -58,6 +61,7 @@ class Session:
             ACTIVE.reset(token)
             self.prefetch = None
             self.upload = None
+            self.windows = None
             for key in list(self.cache):
                 if not self._fits_next(key):
                     self.take(key)
@@ -186,6 +190,7 @@ def pipeline(
     from .winding_surface import tile_feather_weights
 
     session = ACTIVE.get()
+    cache = session.windows if session else None
     work_path = root / "WORK.json"
     voxels = math.prod(entries[0]["shape_zyx"])
     batch, writers = capacity(voxels, requested)
@@ -193,6 +198,7 @@ def pipeline(
     metrics = dict(
         read_s=0.0, predict_s=0.0, post_s=0.0, write_s=0.0, reused=0, windows=0, writers=writers
     )
+    checked = 0
     pending = deque()
     known = {}
     encoder = None
@@ -211,7 +217,10 @@ def pipeline(
             or rec.get("ct_sha256") != sha
             or rec.get("lo_zyx") != entry["lo_zyx"]
             or rec.get("hi_zyx") != entry["hi_zyx"]
-            or file_sha(path(entry)) != rec["sha256"]
+            or (
+                not (cache and cache.check(path(entry), rec["sha256"]))
+                and file_sha(path(entry)) != rec["sha256"]
+            )
         ):
             raise ValueError("retained winding-surface tile changed or corrupt: " + entry["id"])
         return entry, ct, sha, rec, monotonic() - t
@@ -219,14 +228,20 @@ def pipeline(
     def write(entry, ct, pred):
         t = monotonic()
         arrays = encode(ct, pred, spacing, feather)
+        retained = arrays.pop("_decoded", None)
         post = monotonic() - t
         t = monotonic()
         sha = store_window(path(entry), arrays)
-        return sha, post, monotonic() - t
+        return sha, post, monotonic() - t, retained
 
     def commit():
         entry, ct_sha, future = pending.popleft()
-        sha, post, write_time = future.result()
+        sha, post, write_time, retained = future.result()
+        if cache:
+            cache.remaining = max(0, cache.remaining - 88 * math.prod(entry["shape_zyx"]) - 65536)
+            cache.report("Inference", len(work) + 1, len(entries))
+        if retained is not None:
+            cache.keep(path(entry), sha, retained)
         metrics["post_s"] += post
         metrics["write_s"] += write_time
         metrics["windows"] += 1
@@ -266,6 +281,9 @@ def pipeline(
                 refill()
                 metrics["read_s"] += elapsed
                 if rec is not None:
+                    checked += 1
+                    if cache:
+                        cache.report("Check windows", checked, len(entries))
                     known[sha] = entry
                     continue
                 # Reuse only exact CT matches on the same geometry/model. Even a blank
@@ -278,7 +296,7 @@ def pipeline(
                         pass
                     else:
                         linked = Future()
-                        linked.set_result((work[original["id"]]["sha256"], 0.0, 0.0))
+                        linked.set_result((work[original["id"]]["sha256"], 0.0, 0.0, None))
                         metrics["reused"] += 1
                         pending.append((entry, sha, linked))
                         commit()

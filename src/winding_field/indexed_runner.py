@@ -132,7 +132,7 @@ def run_indexed(args, root, document, queue, work, gpus, batch):
                     redirect_stdout(log),
                     redirect_stderr(log),
                     index.select(tile),
-                    session.activate(next_tile, prefetch, upload),
+                    session.activate(next_tile, prefetch, upload, run),
                 ):
                     print(f"\n# {time.strftime('%FT%T')} {command}", flush=True)
                     try:
