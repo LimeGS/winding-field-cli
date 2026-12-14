@@ -582,3 +582,77 @@ def test_failed_tile_reports_disk_requirement(notebook, tmp_path, capsys):
     with pytest.raises(RuntimeError, match="Tile A failed"):
         stage(5, notebook)
     assert "Disk required: 343.0 GiB. Free: 215.0 GiB" in capsys.readouterr().out
+
+
+def test_solver_progress_with_live_window_counts(notebook, tmp_path, monkeypatch):
+    source = (NOTEBOOK.parents[1] / "tools/colab_progress.py").read_text()
+    code = "".join(
+        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "cell-10")["source"]
+    )
+    assert (
+        source[source.index("class SolverProgress:") : source.index("if __name__")].strip() in code
+    )
+    exec(code.split("command_logs.clear()")[0], notebook)
+    clock = [0]
+    notebook["monotonic"] = lambda: clock[0]
+    from winding_field.scroll import tile_ranges
+    import itertools
+
+    axes = [tile_ranges(n, 256, 32) for n in [116, 1578, 1727]]
+    tiles = []
+    for idx, ranges in enumerate(itertools.product(*axes)):
+        roi = [v for a in ranges for v in (a["nodes"][0] * 4, a["nodes"][1] * 4 + 1)]
+        tiles.append(dict(id=str(idx), supported=True, roi=roi))
+    tiles.append(dict(id="skip", supported=False))
+    (tmp_path / "TILES.json").write_text(
+        json.dumps(
+            dict(
+                tiles=tiles, run_args=["--winding-tile-size", "192", "--winding-tile-stride", "128"]
+            )
+        )
+    )
+    monitor = notebook["SolverProgress"](tmp_path)
+    assert sum(monitor.windows.values()) == 16104
+    tile = tmp_path / "tiles/0"
+    work = tile / "winding-surface-source/WORK.json"
+    work.parent.mkdir(parents=True)
+    (tile / "RUN.json").write_text('{"status":"RUNNING","active_stage":"prepare"}')
+    work.write_text(json.dumps(dict.fromkeys(range(43))))
+    done, total, rows = monitor.snapshot()
+    assert (done, total) == (0, 49)
+    assert dict(rows)["Surface windows"] == "43 / 196 · 21.9%"
+    assert "Inference left on tile" not in dict(rows)
+    clock[0] = 120
+    work.write_text(json.dumps(dict.fromkeys(range(49))))
+    rows = dict(monitor.snapshot()[2])
+    assert rows["Seconds per window"] == "20.0"
+    assert rows["Inference left on tile"] == "00:49:00"
+    (tmp_path / "status").mkdir()
+    (tmp_path / "status/0.json").write_text('{"status":"DONE","seconds":196}')
+    done, total, rows = monitor.snapshot()
+    assert (done, total) == (1, 49)
+    assert dict(rows)["Stage 5 left (approx.)"] == "04:25:08"
+    assert "Surface windows" not in dict(rows)
+    assert monitor.snapshot()[0] == 1
+
+
+def test_colab_live_output_keeps_solver_result(notebook, tmp_path, monkeypatch):
+    code = "".join(
+        next(c for c in json.loads(NOTEBOOK.read_text())["cells"] if c["id"] == "cell-10")["source"]
+    )
+    exec(code.split("command_logs.clear()")[0], notebook)
+    outputs = []
+    display = ModuleType("IPython.display")
+    display.display = outputs.append
+    display.HTML = str
+    display.clear_output = lambda wait: None
+    monkeypatch.setitem(sys.modules, "IPython.display", display)
+    notebook.update(IN_COLAB=True, PLAN_DIR=tmp_path)
+    (tmp_path / "TILES.json").write_text('{"tiles":[{"id":"a","supported":true}],"run_args":[]}')
+    result = notebook["run_solver"](
+        [sys.executable, "-c", "import time; time.sleep(0.1); print(42)"]
+    )
+    assert result.strip() == "42" and "<progress" in outputs[0]
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        notebook["run_solver"]([sys.executable, "-c", "exit(3)"])
+    assert exc.value.returncode == 3
