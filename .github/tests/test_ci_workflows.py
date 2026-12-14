@@ -89,11 +89,21 @@ def test_test_image_build_uses_runner_dns_without_enabling_runtime_network():
 
 def test_full_suites_and_optional_gpu_checks_are_preserved_and_timed():
     package = workflow("tests.yml")["jobs"]["installed-package"]
-    assert matrix_for(package, "push") == [
-        {"os": "ubuntu-latest", "python": "3.11"},
-        {"os": "macos-latest", "python": "3.12"},
-    ]
-    assert matrix_for(package, "pull_request") == [{"os": "ubuntu-latest", "python": "3.11"}]
+    linux = [{"os": "ubuntu-latest", "python": v} for v in ("3.11", "3.13", "3.14")]
+    assert matrix_for(package, "push") == linux + [{"os": "macos-latest", "python": "3.12"}]
+    assert matrix_for(package, "pull_request") == linux
+    reader = workflow("tests.yml")["jobs"]["colab-reader"]
+    assert {entry["python"] for entry in reader["strategy"]["matrix"]["include"]} == {
+        "3.12.13",
+        "3.13",
+        "3.14",
+    }
+    artifact = next(
+        step
+        for step in package["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    )
+    assert "${{ matrix.python }}" in artifact["with"]["name"]
     package_commands = "\n".join(step.get("run", "") for step in package["steps"])
     assert "python -m pytest -q --durations=30 -o pythonpath=" in package_commands
     assert "winding-field resume demo" in package_commands

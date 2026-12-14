@@ -25,9 +25,9 @@ jobs:
     needs: preflight
     strategy:
       fail-fast: false
-      # Pull requests get one Linux leg for fast feedback; pushes to main keep the full matrix.
+      # Test both new interpreters on Linux. Keep the macOS lane on main.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python":"3.11"}]' || '[{"os":"ubuntu-latest","python":"3.11"},{"os":"macos-latest","python":"3.12"}]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.13"},{"os":"ubuntu-latest","python":"3.14"}]' || '[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.13"},{"os":"ubuntu-latest","python":"3.14"},{"os":"macos-latest","python":"3.12"}]') }}
     runs-on: ${{ matrix.os }}
     env:
       OMP_NUM_THREADS: '4'
@@ -140,7 +140,7 @@ jobs:
       - if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: verify-receipt
+          name: verify-receipt-${{ matrix.python }}
           path: ${{ runner.temp }}/VERIFY.json
           if-no-files-found: ignore
       - name: Installed CLI outside checkout
@@ -172,6 +172,13 @@ jobs:
   colab-reader:
     needs: preflight
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.12.13', numpy: '2.0.2'}
+          - {python: '3.13', numpy: '2.4.6'}
+          - {python: '3.14', numpy: '2.4.6'}
     container: ubuntu:22.04
     permissions:
       contents: read
@@ -181,9 +188,9 @@ jobs:
       - name: Install Python inside Jammy
         run: |
           python3 -m pip install uv==0.11.16
-          uv venv --managed-python --python 3.12.13 --seed /opt/colab
+          uv venv --managed-python --python "${{ matrix.python }}" --seed /opt/colab
           echo "/opt/colab/bin" >> "$GITHUB_PATH"
-      - run: python -m pip install packaging numpy==2.0.2 cmake==3.31.10
+      - run: python -m pip install packaging 'numpy==${{ matrix.numpy }}' cmake==3.31.10
       - name: Build and import the Colab reader on Ubuntu 22.04
         env:
           PYTHONPATH: tests

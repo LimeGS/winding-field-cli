@@ -102,19 +102,30 @@ def test_native_setup_is_visible_without_execution():
     assert "ipywidgets" not in NOTEBOOK.read_text()
 
 
-def test_colab_runtime_matches_install_requirements(colab, monkeypatch):
+@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+def test_colab_uses_default_runtime(colab, monkeypatch, minor):
     nb = json.loads(NOTEBOOK.read_text())
     assert nb["metadata"]["accelerator"] == "GPU"
-    version = nb["metadata"]["colab"]["runtime_attributes"]["runtime_version"]
-    assert version == "2026.07"
+    assert "runtime_version" not in nb["metadata"]["colab"].get("runtime_attributes", {})
+    monkeypatch.setattr(sys, "version_info", (3, minor, 0))
+    scope = {}
+    stage(1, scope, USE_DRIVE=False)
+    assert (
+        scope["EXPECTED_CORE"]
+        == json.loads((NOTEBOOK.parents[1] / "provenance/core.json").read_text())["revision"]
+    )
+
+
+@pytest.mark.parametrize("minor", [10, 15])
+def test_colab_rejects_unsupported_python_before_drive(colab, monkeypatch, minor):
     mounts = []
     colab.drive.mount = lambda *a, **kw: mounts.append(a)
-    monkeypatch.setattr(sys, "version_info", (3, 13, 18))
-    monkeypatch.setattr(sys, "version", "3.13.18 (test)")
+    monkeypatch.setattr(sys, "version_info", (3, minor, 0))
+    monkeypatch.setattr(sys, "version", f"3.{minor}.0 (test)")
     with pytest.raises(RuntimeError) as error:
         stage(1, {}, USE_DRIVE=True)
     message = str(error.value)
-    assert "3.13.18" in message and f"Runtime version to {version}" in message
+    assert f"3.{minor}.0" in message and "3.11 through 3.14" in message
     assert "Save" in message and "Run all" in message
     assert not mounts
 

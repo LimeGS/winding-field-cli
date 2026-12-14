@@ -3,7 +3,7 @@
 [![Audit](https://github.com/LimeGS/winding-field-cli/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/LimeGS/winding-field-cli/actions/workflows/tests.yml)
 [![Coverage (local): 84.01%](https://img.shields.io/badge/coverage%20%28local%29-84.01%25-brightgreen)](#checks)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%E2%80%933.12-blue)](pyproject.toml)
+[![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)](pyproject.toml)
 [![Release](https://img.shields.io/github/v/release/LimeGS/winding-field-cli?include_prereleases)](https://github.com/LimeGS/winding-field-cli/releases)
 
 ![Illustrated workflow: original CT → Lasagna surfaces + Qual V2 fibres/splines → winding field → 3D meshes → flattened charts](docs/assets/workflow-banner.png)
@@ -24,8 +24,8 @@ The notebook pins a CLI commit with local inference and core v2.1.1. Configure *
 Expand **Files and links** for file paths and community URLs. Expand **Optional settings** for storage, export and solver controls.
 To flatten and export all turns, select `RUN_EXPORT_SHEETS`. Otherwise Stage 9 shows a sample command.
 
-The notebook requests Colab **2026.07** (Python 3.12). Both packages require Python 3.11 or 3.12.
-If Colab shows **Latest**, open **Runtime → Change runtime type**. Keep your GPU, set **Runtime version** to **2026.07** and select **Save**.
+The notebook uses the default Colab runtime. Select a GPU and keep **Latest**.
+The pinned CLI and core support Python 3.11 through 3.14. Earlier release tags still require 3.11 or 3.12.
 Select **Run all**. The nine stages run in order.
 Colab can ask for Drive access. A blank upload or Drive path opens a file picker during setup.
 
