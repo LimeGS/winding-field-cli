@@ -231,12 +231,12 @@ def plan(config, volume=None, stages=()):
                 )
                 winding_tiles_bytes = math.prod(shape.tolist()) * 16
             else:
+                from .surface_pipeline import local_batch
+
                 tile_info = winding_surface.tile_plan(shape, config)
                 voxel_total = sum(math.prod(t["shape_zyx"]) for t in tile_info["tiles"])
                 # Stored NPZ has six float32 channels and 32 float16 embedding channels.
-                winding_tiles_bytes = voxel_total * (
-                    88 if os.environ.get("WF_LOCAL_SURFACE_BATCH") else 24
-                )
+                winding_tiles_bytes = voxel_total * (88 if local_batch() else 24)
         elif config.get("lasagna_input"):
             from .lasagna_input import source_identity, streamed
 
@@ -443,6 +443,14 @@ def plan(config, volume=None, stages=()):
             parent = parent.parent
         free = shutil.disk_usage(parent).free
         reserve = config.get("reserve_bytes", 1 << 30)
+        if surface_kind == "winding-surface" and free < remaining + reserve:
+            # The previous tile may still occupy this disk during publication.
+            from .surface_pipeline import ACTIVE
+
+            session = ACTIVE.get()
+            if session and session.upload is not None:
+                session.upload.result()
+                free = shutil.disk_usage(parent).free
         cache_free = shutil.disk_usage(volume.cache).free
         shared = os.stat(parent).st_dev == os.stat(volume.cache).st_dev
         fits = (

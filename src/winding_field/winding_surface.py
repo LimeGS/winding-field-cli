@@ -666,7 +666,23 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
         recipe=RECIPE_VERSION,
         invalid_value=config.get("invalid_value"),
     )
-    batch = int(os.environ.get("WF_LOCAL_SURFACE_BATCH", "0"))
+    from .surface_pipeline import ACTIVE, local_batch
+
+    session = ACTIVE.get()
+    batch = local_batch()
+    if session:
+        session.prepare(
+            (
+                volume.identity,
+                identity["model_sha256"],
+                identity["recipe"],
+                identity["invalid_value"],
+                config.get("device", "cpu"),
+                tuple(geometry["spacing_xyz"]),
+                geometry["stride"],
+                batch,
+            )
+        )
     if batch:
         identity["local_batch_limit"] = batch
     id_path = root / "IDENTITY.json"
@@ -729,10 +745,11 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
             reserve,
             batch,
             stop,
+            origin=lo_roi if stride == 1 else None,
         ):
             return None
     else:
-        encoder = None
+        encoder = session.model if session else None
         for entry in plan_info["tiles"]:
             tid = entry["id"]
             tile_file = tiles_dir / f"{tid}.npz"
@@ -755,6 +772,8 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
                     raise OSError("insufficient free space for winding-surface tiles and reserve")
                 if encoder is None:
                     encoder = make_encoder()
+                    if session:
+                        session.model = encoder
                 sha = _write_npz_tile(
                     tile_file,
                     encode(
@@ -774,6 +793,8 @@ def _prepare_inferred(volume, run: Path, config: dict, geometry: dict, stop=None
                 if stop and stop():
                     return None
 
+    if session and session.prefetch:
+        session.prefetch()
     manifest_tiles = []
     for entry in plan_info["tiles"]:
         tid = entry["id"]

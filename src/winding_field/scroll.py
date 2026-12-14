@@ -41,6 +41,7 @@ import numpy as np
 from .util import atomic_json, file_sha
 
 PLAN_SCHEMA = "winding-scroll-plan-v1"
+INDEXED_PLAN_SCHEMA = "winding-scroll-indexed-plan-v1"
 MERGE_SCHEMA = "winding-scroll-merge-v1"
 JOINS = ("overlap", "coarse", "none")
 FIELD_CHUNK = 64
@@ -247,11 +248,11 @@ def visible_gpus():
 AFV_APPLICATION_ID = 1447249475
 
 
-def _afv_geometry_and_bounds(afv, geometry_path=None):
+def _afv_geometry_and_bounds(afv, geometry_path=None, *, inventory=None):
     import sqlite3
 
     afv = Path(afv).resolve()
-    source_sha = file_sha(afv)
+    source_sha = file_sha(afv) if inventory is None else inventory["sha"]
     uri = afv.as_uri() + "?mode=ro&immutable=1"
     src = sqlite3.connect(uri, uri=True)
     try:
@@ -259,11 +260,12 @@ def _afv_geometry_and_bounds(afv, geometry_path=None):
             raise ValueError("not an AFV v1 file")
         header = {k: v for k, v in src.execute("SELECT key,value FROM metadata")}
         frame = json.loads(header.get("frame", "{}"))
-        geom = (
-            json.loads(Path(geometry_path).expanduser().resolve().read_text())
+        geometry_bytes = (
+            Path(geometry_path).expanduser().resolve().read_bytes()
             if geometry_path is not None
             else None
         )
+        geom = json.loads(geometry_bytes) if geometry_bytes is not None else None
         origin_raw = (
             frame["origin_xyz_um"]
             if "origin_xyz_um" in frame
@@ -289,6 +291,13 @@ def _afv_geometry_and_bounds(afv, geometry_path=None):
         ):
             raise ValueError(
                 "splitting needs an AFV with an embedded µm frame or --fibres-geometry"
+            )
+        if inventory is not None:
+            return dict(
+                afv=afv,
+                origin=origin,
+                spacing=spacing,
+                geometry_sha=hashlib.sha256(geometry_bytes).hexdigest() if geometry_bytes else None,
             )
         schema = [
             sql
@@ -452,7 +461,12 @@ _WINDING_PLAN_FLAGS = (
 )
 
 
-def plan(args):
+def plan_indexed(argv, inventory):
+    """Plan using the block extents that the notebook used to choose its CT bounds."""
+    return plan(_parser().parse_args(["plan", "--index-fibres", *argv]), inventory=inventory)
+
+
+def plan(args, *, inventory=None):
     from .surface_sources import FieldSource
     from .workflow import open_volume
 
@@ -478,6 +492,27 @@ def plan(args):
                 "--winding-tiles conflicts with --winding-model-path, --winding-tile-size and --winding-tile-stride"
             )
 
+    indexed = getattr(args, "index_fibres", False)
+    if indexed and (surface_model != "winding-surface" or args.coarse or not args.split_fibres):
+        raise ValueError(
+            "--index-fibres requires winding-surface without --coarse or --no-split-fibres"
+        )
+    if indexed and any(
+        arg.split("=")[0]
+        in {
+            "--fibres",
+            "--fibres-geometry",
+            "--roi",
+            "--output",
+            "--source",
+            "--until",
+            "--reuse-from",
+        }
+        for arg in args.run_arg or []
+    ):
+        raise ValueError("Do not override indexed plan inputs with --run-arg")
+    if inventory is not None and not indexed:
+        raise ValueError("An AFV inventory requires --index-fibres")
     output = Path(args.output).resolve()
     if output.exists():
         raise ValueError("plan output must be a new directory")
@@ -542,8 +577,14 @@ def plan(args):
         else None
     )
     afv_geom = getattr(args, "fibres_geometry", None)
+    if indexed and inventory is None:
+        from .afv_index import inventory as read_inventory
+
+        inventory = read_inventory(args.fibres)
     afv_precomputed = (
-        _afv_geometry_and_bounds(args.fibres, geometry_path=afv_geom) if coarse is None else None
+        _afv_geometry_and_bounds(args.fibres, geometry_path=afv_geom, inventory=inventory)
+        if coarse is None
+        else None
     )
 
     tile_memory = None
@@ -635,7 +676,8 @@ def plan(args):
                     core_lo=core_lo,
                     core_hi=core_hi,
                     roi=roi,
-                    supported=_afv_box_supported(afv_precomputed, t_lo_um, t_hi_um, margin_um),
+                    supported=not indexed
+                    and _afv_box_supported(afv_precomputed, t_lo_um, t_hi_um, margin_um),
                 )
             )
     if surface_model == "lasagna":
@@ -699,7 +741,7 @@ def plan(args):
         run_args += ["--field-kernel", "fused"]
     run_args += list(args.run_arg or [])
     document = dict(
-        schema=PLAN_SCHEMA,
+        schema=INDEXED_PLAN_SCHEMA if indexed else PLAN_SCHEMA,
         created_unix=time.time(),
         ct=ct,
         grid=grid,
@@ -718,8 +760,12 @@ def plan(args):
     if surface_model == "winding-surface":
         document["surface_model"] = "winding-surface"
     output.mkdir(parents=True)
+    if indexed:
+        from .afv_index import write_index
+
+        write_index(output, document, inventory, axes, afv_precomputed, afv_geom)
     supported_tiles = [t for t in tiles if t["supported"]]
-    if args.split_fibres and supported_tiles:
+    if not indexed and args.split_fibres and supported_tiles:
         origin = np.asarray(grid["origin_zyx_um"])[::-1]
         boxes = {
             t["id"]: (
@@ -797,11 +843,26 @@ def _cleanup_tile_surface_cache(run):
         item.unlink(missing_ok=True)
 
 
+def _read_plan(root):
+    document = _json(root / "TILES.json")
+    if document.get("schema") not in (PLAN_SCHEMA, INDEXED_PLAN_SCHEMA):
+        raise ValueError("not a scroll tile plan")
+    indexed = document["schema"] == INDEXED_PLAN_SCHEMA
+    if ("fibre_index" in document) != indexed or any(
+        ("fibre_range" in t) != indexed for t in document["tiles"]
+    ):
+        raise ValueError("Missing AFV index or tile range")
+    if indexed:
+        from .afv_index import check_plan
+
+        check_plan(document)
+    return document
+
+
 def run_tiles(args):
     root = Path(args.plan).resolve()
-    document = _json(root / "TILES.json")
-    if document.get("schema") != PLAN_SCHEMA:
-        raise ValueError("not a scroll tile plan")
+    document = _read_plan(root)
+    indexed = "fibre_index" in document
     wanted = set(args.ids or [])
     queue = [t for t in document["tiles"] if t["supported"] and (not wanted or t["id"] in wanted)]
     for name in ("tiles", "logs", "status", "cache"):
@@ -851,6 +912,8 @@ def run_tiles(args):
         ):
             raise ValueError("unsafe scratch directory")
         (work / "tiles").mkdir(parents=True, exist_ok=True)
+        # Avoid thousands of remote stat calls on an empty Drive plan.
+        existing = {p.name for p in (root / "tiles").iterdir()} if indexed else None
         for tile in queue:
             tid = tile["id"]
             if (
@@ -860,6 +923,8 @@ def run_tiles(args):
                 or (work / "tiles" / tid).is_symlink()
             ):
                 raise ValueError("unsafe scratch tile id")
+            if existing is not None and tid not in existing:
+                continue
             dest = root / "tiles" / tid
             if dest.exists() and (
                 not _tile_done(dest) or not (dest / "MERGE_INPUT.json").is_file()
@@ -871,6 +936,11 @@ def run_tiles(args):
         if settings.exists() and _json(settings)["batch"] != batch:
             raise ValueError("surface batch changed; use a new plan")
         atomic_json(settings, options)
+
+    if indexed:
+        from .indexed_runner import run_indexed
+
+        return run_indexed(args, root, document, queue, work, gpus, batch)
 
     # Each tile process sees one GPU; tiles go to the least loaded one.
     load = {g: 0 for g in gpus}
@@ -1893,9 +1963,7 @@ def _percentile(hist, q):
 
 def merge(args):
     root = Path(args.plan).resolve()
-    document = _json(root / "TILES.json")
-    if document.get("schema") != PLAN_SCHEMA:
-        raise ValueError("not a scroll tile plan")
+    document = _read_plan(root)
     output = Path(args.output).resolve()
     if output.exists():
         raise ValueError("merge output must be a new directory")
@@ -2771,6 +2839,11 @@ def _parser():
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--import-workers", type=int, default=0)
     p.add_argument("--run-arg", action="append", help="extra flag passed to every tile run")
+    p.add_argument(
+        "--index-fibres",
+        action="store_true",
+        help="index whole AFV fibres once for a single persistent winding-surface worker",
+    )
     p.add_argument(
         "--no-split-fibres",
         dest="split_fibres",
