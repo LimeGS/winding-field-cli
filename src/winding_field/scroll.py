@@ -761,6 +761,11 @@ def _tile_done(run):
     return "field" in state.get("stages", {}) and (run / "FIELD.json").is_file()
 
 
+def _ready_for_merge(run):
+    # A normal --until field stop is PAUSED because later mesh stages are optional.
+    return _tile_done(run) and _json(run / "RUN.json").get("status") in {"PAUSED", "COMPLETE"}
+
+
 def _run_until(run_args):
     """The stage a tile run stops after: the last --until wins, as in argparse."""
     until = "field"
@@ -899,7 +904,7 @@ def run_tiles(args):
                     continue
                 if scratch:
                     run = work / "tiles" / tile["id"]
-                    if _tile_done(run) and _json(run / "RUN.json").get("status") == "COMPLETE":
+                    if _ready_for_merge(run):
                         publish(run, root / "tiles" / tile["id"])
                         atomic_json(
                             root / "status" / (tile["id"] + ".json"),
@@ -957,10 +962,8 @@ def run_tiles(args):
                 if gpu is not None:
                     load[gpu] -= 1
                 run = work / "tiles" / tile_id
-                if _tile_done(run) and (
-                    not scratch
-                    or (code == 0 and _json(run / "RUN.json").get("status") == "COMPLETE")
-                ):
+                done = (code == 0 and _ready_for_merge(run)) if scratch else _tile_done(run)
+                if done:
                     state = "DONE"
                     if scratch:
                         publish(run, root / "tiles" / tile_id)
