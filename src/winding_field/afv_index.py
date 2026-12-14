@@ -133,6 +133,9 @@ def write_index(root, document, data, axes, info, geometry):
     with path.open("xb") as stream:
         for tile, pieces, count in zip(document["tiles"], parts, counts, strict=True):
             start = offset
+            # A fine tile also needs an interpolation anchor in the coarse prior.
+            if document.get("coarse") and not tile["supported"]:
+                pieces, count = (), 0
             for ids in pieces:
                 raw = ids.astype("<i8", copy=False).tobytes()
                 stream.write(raw)

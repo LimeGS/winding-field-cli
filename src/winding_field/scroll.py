@@ -38,7 +38,7 @@ import uuid
 
 import numpy as np
 
-from .util import atomic_json, file_sha
+from .util import atomic_json, digest, file_sha
 
 PLAN_SCHEMA = "winding-scroll-plan-v1"
 INDEXED_PLAN_SCHEMA = "winding-scroll-indexed-plan-v1"
@@ -124,7 +124,7 @@ def global_grid(bounds, ratio, level_spacing_um, origin_xyz):
     )
 
 
-def _coarse_supported(coarse, grid, nodes_lo, nodes_hi):
+def _coarse_supported(coarse, grid, nodes_lo, nodes_hi, *, require_anchor=False):
     """True when the coarse field's observed support touches this tile's box."""
     if coarse is None:
         return True
@@ -133,6 +133,25 @@ def _coarse_supported(coarse, grid, nodes_lo, nodes_hi):
     origin = np.asarray(geometry["origin_xyz"], float)[::-1]
     lo_um = np.asarray(grid["origin_zyx_um"]) + np.asarray(nodes_lo) * grid["spacing_um"]
     hi_um = np.asarray(grid["origin_zyx_um"]) + np.asarray(nodes_hi) * grid["spacing_um"]
+    if require_anchor:
+        # FieldPrior.anchor needs eight observed corners around a fine node.
+        bases = []
+        for axis in range(3):
+            start = nodes_lo[axis]
+            points = lo_um[axis] + np.arange(nodes_hi[axis] - start + 1) * grid["spacing_um"]
+            positions = (points - origin[axis]) / spacing[axis]
+            n = source.shape[axis]
+            inside = positions[(positions >= 0) & (positions <= n - 1)]
+            if not inside.size or n < 2:
+                return False
+            bases.append(np.unique(np.minimum(np.floor(inside).astype(int), n - 2)))
+        first = np.array([b[0] for b in bases])
+        end = [int(b[-1]) + 2 for b in bases]
+        _, valid = source.read(first.tolist(), end)
+        cells = np.ones(np.array(valid.shape) - 1, dtype=bool)
+        for corner in np.ndindex(2, 2, 2):
+            cells &= valid[tuple(slice(c, c + n) for c, n in zip(corner, cells.shape))]
+        return bool(cells[np.ix_(*(b - a for b, a in zip(bases, first)))].any())
     first = np.maximum(0, np.floor((lo_um - origin) / spacing).astype(np.int64))
     last = np.minimum(
         np.asarray(source.shape) - 1, np.ceil((hi_um - origin) / spacing).astype(np.int64)
@@ -493,10 +512,8 @@ def plan(args, *, inventory=None):
             )
 
     indexed = getattr(args, "index_fibres", False)
-    if indexed and (surface_model != "winding-surface" or args.coarse or not args.split_fibres):
-        raise ValueError(
-            "--index-fibres requires winding-surface without --coarse or --no-split-fibres"
-        )
+    if indexed and (surface_model != "winding-surface" or not args.split_fibres):
+        raise ValueError("--index-fibres requires winding-surface without --no-split-fibres")
     if indexed and any(
         arg.split("=")[0]
         in {
@@ -507,6 +524,9 @@ def plan(args, *, inventory=None):
             "--source",
             "--until",
             "--reuse-from",
+            "--field-prior",
+            "--field-prior-calibration",
+            "--field-scope",
         }
         for arg in args.run_arg or []
     ):
@@ -525,6 +545,7 @@ def plan(args, *, inventory=None):
         )
     )
     try:
+        ct_frame = digest(volume.identity) if indexed and getattr(args, "coarse", None) else None
         spacing = np.asarray(volume.spacing_xyz, float)
         if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0):
             raise ValueError("scroll tiles require isotropic CT spacing")
@@ -534,7 +555,7 @@ def plan(args, *, inventory=None):
             if args.stride is not None
             else (1 if surface_model == "winding-surface" else ratio)
         )
-        if ratio % stride:
+        if stride < 1 or ratio % stride:
             raise ValueError("--stride must divide the field/CT spacing ratio")
         shape = list(volume.shape)
         bounds = args.bounds or [0, shape[0], 0, shape[1], 0, shape[2]]
@@ -559,6 +580,11 @@ def plan(args, *, inventory=None):
 
     coarse_dir = Path(args.coarse).resolve() if getattr(args, "coarse", None) else None
     coarse_meta = _json(coarse_dir / "FIELD.json") if coarse_dir is not None else None
+    if indexed and coarse_dir is not None:
+        if coarse_meta["geometry"]["frame"] != ct_frame:
+            raise ValueError("Coarse field and fine plan must use the same CT frame")
+        if not (coarse_dir / "CALIBRATION.json").is_file():
+            raise ValueError("Coarse field has no calibration")
     coarse = (
         FieldSource(
             dict(
@@ -583,7 +609,7 @@ def plan(args, *, inventory=None):
         inventory = read_inventory(args.fibres)
     afv_precomputed = (
         _afv_geometry_and_bounds(args.fibres, geometry_path=afv_geom, inventory=inventory)
-        if coarse is None
+        if coarse is None or indexed
         else None
     )
 
@@ -651,7 +677,11 @@ def plan(args, *, inventory=None):
                         core_hi=core_hi,
                         roi=roi,
                         supported=_coarse_supported(
-                            (coarse, coarse_meta["geometry"]), grid, nodes_lo, nodes_hi
+                            (coarse, coarse_meta["geometry"]),
+                            grid,
+                            nodes_lo,
+                            nodes_hi,
+                            require_anchor=indexed,
                         ),
                     )
                 )
@@ -757,6 +787,11 @@ def plan(args, *, inventory=None):
         run_args=run_args,
         tiles=tiles,
     )
+    if indexed and coarse_dir is not None:
+        document["coarse"].update(
+            field_sha256=file_sha(coarse_dir / "FIELD.json"),
+            calibration_sha256=file_sha(coarse_dir / "CALIBRATION.json"),
+        )
     if surface_model == "winding-surface":
         document["surface_model"] = "winding-surface"
     output.mkdir(parents=True)
@@ -856,6 +891,16 @@ def _read_plan(root):
         from .afv_index import check_plan
 
         check_plan(document)
+        prior = document.get("coarse")
+        if prior:
+            path = Path(prior["path"])
+            for name, key in (
+                ("FIELD.json", "field_sha256"),
+                ("CALIBRATION.json", "calibration_sha256"),
+                ("field/CHECKPOINT.json", "checkpoint_sha256"),
+            ):
+                if file_sha(path / name) != prior[key]:
+                    raise ValueError(f"Coarse field changed since planning: {name}")
     return document
 
 
