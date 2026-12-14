@@ -13,7 +13,7 @@ Defaults: Lasagna surface observations, Qual V2 fibres/splines and native surfac
 flattened with Flatboi SLIM. Saved stages let you stop and continue later.
 
 [Open CT to flattened meshes in Google Colab](https://colab.research.google.com/github/LimeGS/winding-field-cli/blob/main/notebooks/scroll_winding_surface_to_spiral.ipynb).
-The notebook pins the CLI and core to v2.1.1. Configure **Stage 1** before you connect to a runtime.
+The notebook pins a CLI commit with local inference and core v2.1.1. Configure **Stage 1** before you connect to a runtime.
 
 1. **Scan** — Select one of 74 CT scans or enter a catalog ID. The scan identifies the scroll.
 2. **Mode** — Select **Pilot slab**, **Full scroll** or **Custom ROI**.
@@ -24,7 +24,7 @@ The notebook pins the CLI and core to v2.1.1. Configure **Stage 1** before you c
 Expand **Files and links** for file paths and community URLs. Expand **Optional settings** for storage, export and solver controls.
 To flatten and export all turns, select `RUN_EXPORT_SHEETS`. Otherwise Stage 9 shows a sample command.
 
-The notebook requests Colab **2026.07** (Python 3.12). Both v2.1.1 packages require Python 3.11 or 3.12.
+The notebook requests Colab **2026.07** (Python 3.12). Both packages require Python 3.11 or 3.12.
 If Colab shows **Latest**, open **Runtime → Change runtime type**. Keep your GPU, set **Runtime version** to **2026.07** and select **Save**.
 Select **Run all**. The nine stages run in order.
 Colab can ask for Drive access. A blank upload or Drive path opens a file picker during setup.
@@ -53,6 +53,31 @@ Full scroll uses the AFV extent or the full CT for inferred fibers. The inferenc
 
 Imported predictions supply both fiber tracing and the solver. Each remote NPZ needs a relative path and SHA-256.
 The notebook verifies the tiles that intersect the region. M7 probability maps alone lack the phase and normal data.
+
+### Local surface inference
+
+Colab uses local disk for Stage 5 when you select **Infer** for surfaces and keep
+`CLEANUP_SURFACE_CACHE` on. It stores the working CT cache, maps and uncompressed
+predictions on the runtime. It verifies each completed field checkpoint and the
+phase samples for the merge in your work folder before it removes the local tile.
+Select Drive to retain completed tiles across runtime resets. The active tile
+can resume on the same machine. A new runtime must repeat the unfinished tile.
+Use the same settings and folder to resume. Old CLI revisions use separate folders.
+
+The CLI equivalent for a new inferred winding-surface plan is
+
+```bash
+winding-field scroll tiles PLAN --surface-scratch /local/ssd --cleanup-surface-cache --surface-batch 1
+```
+
+Use one tile job. The compact checkpoints support `scroll merge`. They omit the
+full-resolution maps needed to resume a standalone tile after the field stage.
+Omit both surface options for the standard workflow. Keep batch 1 for reference
+results. Limits 2 and 4 can change floating-point rounding. The scheduler reduces
+the batch for host memory or CUDA allocation failures. It reads up to eight
+windows ahead and uses at most four writers. The default CT cache is 2 GiB.
+Use `python tools/colab_progress.py PLAN` to see the measured rate and ETA.
+The read, model, postprocessing and save times overlap. Do not add them together.
 
 Start with **1 → 2 → 4**: install, run the demo, then a small region. Use **3**
 for a full scroll only when its plan fits your resources; **5** resumes work,

@@ -138,7 +138,7 @@ def test_manual_setup_matches_form_defaults(notebook):
         for key in ("file-options", "run-options")
     }
     optional = controls["file-options"] + controls["run-options"]
-    assert len(set(optional)) == len(optional) == 32
+    assert len(set(optional)) == len(optional) == 33
     stage(1, notebook, skip_options=True)
     initial = {}
     stage(1, initial)
@@ -656,3 +656,84 @@ def test_colab_live_output_keeps_solver_result(notebook, tmp_path, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError) as exc:
         notebook["run_solver"]([sys.executable, "-c", "exit(3)"])
     assert exc.value.returncode == 3
+
+
+def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    from winding_field import scroll
+    import torch
+
+    gib = 2**30
+    root = tmp_path / notebook["key"]({})
+    root.mkdir()
+    afv = tmp_path / "test.afv"
+    afv.touch()
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=227 * gib))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=96 * gib)
+    )
+    nodes = [116, 1578, 1727]
+
+    def plan(cmd):
+        assert "--run-arg=--reserve-gib=30" in cmd
+        memory = float(cmd[cmd.index("--gpu-memory-gib") + 1])
+        core, _ = scroll.auto_tile_nodes(memory * gib, 34.56, 32)
+        assert core == 192
+        out = Path(cmd[cmd.index("--output") + 1])
+        out.mkdir()
+        doc = dict(
+            tiles=[{"id": "0", "supported": True}],
+            run_args=[],
+            grid=dict(voxel_lo_zyx=[0] * 3, shape_zyx=nodes, ratio=4, spacing_um=34.56),
+            ct=dict(source="scan"),
+            surface_model="winding-surface",
+            overlap_nodes=32,
+            tile_nodes=core,
+        )
+        (out / "TILES.json").write_text(json.dumps(doc))
+
+    notebook.update(
+        LOCAL_SURFACE=True,
+        SURFACE_BATCH="2",
+        RUN_BASE=tmp_path,
+        plan_inputs={},
+        afv_path=afv,
+        ct_source="scan",
+        ct_voxel_um=8.64,
+        ratio=4,
+        nodes_zyx=nodes,
+        bounds_zyx=[0, 461, 0, 6309, 0, 6905],
+        fibres_geometry_path=None,
+        surface_args=[],
+        run_cmd=plan,
+    )
+    # Redirect only the runtime path, leaving the Drive substitute separate.
+    path = tmp_path / "local"
+    notebook["Path"] = lambda p: path if p == "/content/winding-field-scratch" else Path(p)
+    stage(4, notebook)
+    assert notebook["tile_space"](192, 4.4142 * gib) / gib == pytest.approx(225.29, abs=0.01)
+
+    def solver(cmd):
+        assert cmd[-4:] == ["--surface-scratch", str(path), "--surface-batch", "2"]
+        return SimpleNamespace(
+            stdout=json.dumps(
+                dict(
+                    status="TILES_DONE", DONE=1, PREPARED=0, FAILED=0, STOPPED=0, jobs=1, gpus=["0"]
+                )
+            )
+        )
+
+    notebook["run_cmd"] = solver
+    stage(5, notebook)
+    plan = notebook["PLAN_DIR"]
+    (plan / "LOCAL_SURFACE.json").write_text(json.dumps({"root": str(path)}))
+    folder = path / "tiles/0"
+    folder.mkdir(parents=True)
+    (folder / "RUN.json").write_text('{"status":"RUNNING","active_stage":"prepare"}')
+    monitor = notebook["SolverProgress"](plan)
+    rows = dict(monitor.snapshot()[2])
+    assert rows["Active tile"] == "0 · prepare"
+    assert "Local disk free" in rows
