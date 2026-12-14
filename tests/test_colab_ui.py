@@ -564,6 +564,20 @@ def test_pilot_plan_respects_drive_space(notebook, tmp_path, monkeypatch):
     assert json.loads((old / "TILES.json").read_text())["tile_nodes"] == 704
 
 
+@pytest.mark.parametrize(
+    "artifact", ["plan/tiles", "plan/status", "plan/LOCAL_SURFACE.json", "merged", "spiral"]
+)
+def test_incomplete_plan_preserves_solver_results(notebook, tmp_path, artifact):
+    fitted = tmp_path / notebook["key"]({}) / "disk-fit"
+    (fitted / "plan").mkdir(parents=True)
+    saved = fitted / artifact
+    saved.touch()
+    notebook.update(RUN_BASE=tmp_path, plan_inputs={}, LOCAL_SURFACE=False)
+    with pytest.raises(RuntimeError, match="Missing TILES.json"):
+        stage(4, notebook)
+    assert saved.exists() and not (fitted / "plan-retry-1").exists()
+
+
 def test_failed_tile_reports_disk_requirement(notebook, tmp_path, capsys):
     for path, data in (
         ("status/A.json", '{"status":"FAILED"}'),
@@ -669,7 +683,8 @@ def test_colab_live_output_keeps_solver_result(notebook, tmp_path, monkeypatch):
     assert exc.value.returncode == 3
 
 
-def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch, interrupted):
     import shutil
     from types import SimpleNamespace
     from winding_field import scroll
@@ -724,7 +739,22 @@ def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch):
     # Redirect only the runtime path, leaving the Drive substitute separate.
     path = tmp_path / "local"
     notebook["Path"] = lambda p: path if p == "/content/winding-field-scratch" else Path(p)
+    fitted = root / "disk-fit"
+    partial = fitted / "plan/fibres/.000-000-000.afv.partial"
+    if interrupted:
+        partial.parent.mkdir(parents=True)
+        partial.write_bytes(b"unfinished split")
+        (fitted / "plan-retry-1").mkdir()
+        (fitted / "plan-retry-1.ct-cache").mkdir()
     stage(4, notebook)
+    expected = fitted / ("plan-retry-2" if interrupted else "plan")
+    assert notebook["PLAN_DIR"] == expected
+    assert notebook["STAGE_ROOT"] == fitted
+    if interrupted:
+        assert partial.read_bytes() == b"unfinished split"
+        notebook["run_cmd"] = lambda cmd: pytest.fail("Rebuilt a completed retry")
+        stage(4, notebook)
+        assert notebook["PLAN_DIR"] == expected
     assert notebook["tile_space"](192, 4.4142 * gib) / gib == pytest.approx(225.29, abs=0.01)
 
     def solver(cmd):

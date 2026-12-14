@@ -357,7 +357,13 @@ def test_colab_custom_surface_solve_and_resume(pilot, surface_bundle, monkeypatc
     stage(1, pilot, **params)
     stage(3, pilot)
     assert pilot["bounds_zyx"] == [0, 32, 0, 32, 0, 32]
+    original = pilot["STAGE_ROOT"] / "plan"
+    original.mkdir()
     stage(4, pilot)
+    assert pilot["PLAN_DIR"] == original.with_name("plan-retry-1")
+    assert original.is_dir() and not any(original.iterdir())
+    stage(4, pilot)
+    assert pilot["PLAN_DIR"] == original.with_name("plan-retry-1")
     args = pilot["plan_doc"]["run_args"]
     assert args[args.index("--winding-tiles") + 1] == pilot["surface_args"][1]
     assert not {"--winding-model-path", "--winding-tile-size", "--winding-tile-stride"} & set(args)
