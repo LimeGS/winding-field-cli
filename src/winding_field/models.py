@@ -278,43 +278,50 @@ class WindingSurfaceEncoder:
         self.device = torch.device(device)
         self.model.to(self.device).eval()
 
-    @torch.inference_mode()
     def predict(self, ct):
+        return self.predict_batch([ct])[0]
+
+    @torch.inference_mode()
+    def predict_batch(self, windows):
+        """Run one model pass on equally sized CT windows."""
         from ._vendor.vesuvius.neural_tracing.winding_models.triton_kernels import (
             trilinear_upsample_3d,
         )
 
-        array = np.asarray(ct, dtype=np.float32)
-        if array.ndim != 3 or not np.isfinite(array).all():
+        array = np.asarray(windows, dtype=np.float32)
+        if array.ndim != 4 or not len(array) or not np.isfinite(array).all():
             raise ValueError("finite 3D CT required for winding-surface inference")
-        shape = array.shape
+        shape = array.shape[1:]
         pad = [(0, (-n) % 8) for n in shape]
-        padded = np.ascontiguousarray(np.pad(array, pad, mode="edge"))
-        tensor = torch.from_numpy(padded)[None].to(self.device)
+        padded = np.ascontiguousarray(np.pad(array, [(0, 0), *pad], mode="edge"))
+        tensor = torch.from_numpy(padded).to(self.device)
         use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
         with ctx:
             out = self.model.forward_with_features(tensor, allow_grad=False)
-        surface_prob = torch.sigmoid(out["band"][0, 0].float())
-        phase = out["phase"][0, 0].float()
-        # AtlasWindingModel outputs normal in (nx, ny, nz) channel order.
-        normal_xyz = torch.nn.functional.normalize(
-            out["normal"][0].float(), dim=0, eps=1e-6
-        ).permute(1, 2, 3, 0)
         emb = out["embedding"].float()
-        if emb.shape[2:] != padded.shape:
+        if emb.shape[2:] != padded.shape[1:]:
             emb = torch.nn.functional.normalize(
-                trilinear_upsample_3d(emb, padded.shape), dim=1, eps=1e-6
+                trilinear_upsample_3d(emb, padded.shape[1:]), dim=1, eps=1e-6
             )
-        embedding = emb[0].permute(1, 2, 3, 0)
-        core = tuple(slice(0, n) for n in shape)
-        result = dict(
-            surface_prob=surface_prob[core].cpu().numpy().astype(np.float32, copy=True),
-            normal_xyz=normal_xyz[core].cpu().numpy().astype(np.float32, copy=True),
-            phase=phase[core].cpu().numpy().astype(np.float32, copy=True),
-            embedding=embedding[core].cpu().numpy().astype(np.float32, copy=True),
-        )
-        for name, value in result.items():
-            if not np.isfinite(value).all():
-                raise ValueError(f"winding-surface returned nonfinite {name}")
-        return result
+        results = []
+        for index in range(len(array)):
+            surface_prob = torch.sigmoid(out["band"][index, 0].float())
+            phase = out["phase"][index, 0].float()
+            # AtlasWindingModel outputs normal in (nx, ny, nz) channel order.
+            normal_xyz = torch.nn.functional.normalize(
+                out["normal"][index].float(), dim=0, eps=1e-6
+            ).permute(1, 2, 3, 0)
+            embedding = emb[index].permute(1, 2, 3, 0)
+            core = tuple(slice(0, n) for n in shape)
+            result = dict(
+                surface_prob=surface_prob[core].cpu().numpy().astype(np.float32, copy=True),
+                normal_xyz=normal_xyz[core].cpu().numpy().astype(np.float32, copy=True),
+                phase=phase[core].cpu().numpy().astype(np.float32, copy=True),
+                embedding=embedding[core].cpu().numpy().astype(np.float32, copy=True),
+            )
+            for name, value in result.items():
+                if not np.isfinite(value).all():
+                    raise ValueError(f"winding-surface returned nonfinite {name}")
+            results.append(result)
+        return results

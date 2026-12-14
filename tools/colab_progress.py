@@ -44,8 +44,12 @@ class SolverProgress:
     def snapshot(self):
         now = monotonic()
         failed, active = 0, []
-        for folder in (self.root / "tiles").glob("*"):
-            tid = folder.name
+        local_settings = self.read(self.root / "LOCAL_SURFACE.json")
+        workspace = Path(local_settings["root"]) if local_settings else self.root
+        folders = {p.name: p for p in (self.root / "tiles").glob("*")}
+        if local_settings:
+            folders.update({p.name: p for p in (workspace / "tiles").glob("*")})
+        for tid, folder in folders.items():
             if tid not in self.tiles or tid in self.done:
                 continue
             status = self.read(self.root / "status" / f"{tid}.json")
@@ -65,6 +69,16 @@ class SolverProgress:
                 continue
             n, total = len(work), self.windows[tid]
             active.append(("Surface windows", f"{n} / {total} · {n / total:.1%}"))
+            timing = self.read(folder / "winding-surface-source" / "TIMING.json")
+            if timing.get("windows"):
+                means = [
+                    f"{timing[k] / timing['windows']:.2f}"
+                    for k in ("read_s", "predict_s", "post_s", "write_s")
+                ]
+                active.append(("Read / predict / process / save (s per window)", " / ".join(means)))
+                active.append(
+                    ("Batch limit / writers", f"{timing['batch_limit']} / {timing['writers']}")
+                )
             start, initial = self.samples.setdefault(tid, (now, n))
             if n > initial and now - start >= 30 and n < total:
                 pace = (now - start) / (n - initial)
@@ -80,14 +94,17 @@ class SolverProgress:
             *active,
             ("Monitor time", self.duration(now - self.started)),
         ]
-        if done and not failed:
+        if done and not failed and sum(self.done.values()) > 0:
             weights = self.windows or dict.fromkeys(self.tiles, 1)
+            timed = sum(weights[t] for t in self.done if self.done[t] > 0)
             completed = sum(weights[t] for t in self.done)
-            estimate = sum(self.done.values()) * (sum(weights.values()) - completed) / completed
+            estimate = sum(self.done.values()) * (sum(weights.values()) - completed) / timed
             rows.append(("Stage 5 left (approx.)", self.duration(estimate)))
         elif not failed:
             rows.append(("Stage 5 left", "Wait for one complete tile."))
         rows.append(("Free disk", f"{shutil.disk_usage(self.root).free / 2**30:.1f} GiB"))
+        if local_settings and workspace.is_dir():
+            rows.append(("Local disk free", f"{shutil.disk_usage(workspace).free / 2**30:.1f} GiB"))
         return done, total, rows
 
 

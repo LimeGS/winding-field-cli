@@ -102,19 +102,30 @@ def test_native_setup_is_visible_without_execution():
     assert "ipywidgets" not in NOTEBOOK.read_text()
 
 
-def test_colab_runtime_matches_install_requirements(colab, monkeypatch):
+@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+def test_colab_uses_default_runtime(colab, monkeypatch, minor):
     nb = json.loads(NOTEBOOK.read_text())
     assert nb["metadata"]["accelerator"] == "GPU"
-    version = nb["metadata"]["colab"]["runtime_attributes"]["runtime_version"]
-    assert version == "2026.07"
+    assert "runtime_version" not in nb["metadata"]["colab"].get("runtime_attributes", {})
+    monkeypatch.setattr(sys, "version_info", (3, minor, 0))
+    scope = {}
+    stage(1, scope, USE_DRIVE=False)
+    assert (
+        scope["EXPECTED_CORE"]
+        == json.loads((NOTEBOOK.parents[1] / "provenance/core.json").read_text())["revision"]
+    )
+
+
+@pytest.mark.parametrize("minor", [10, 15])
+def test_colab_rejects_unsupported_python_before_drive(colab, monkeypatch, minor):
     mounts = []
     colab.drive.mount = lambda *a, **kw: mounts.append(a)
-    monkeypatch.setattr(sys, "version_info", (3, 13, 18))
-    monkeypatch.setattr(sys, "version", "3.13.18 (test)")
+    monkeypatch.setattr(sys, "version_info", (3, minor, 0))
+    monkeypatch.setattr(sys, "version", f"3.{minor}.0 (test)")
     with pytest.raises(RuntimeError) as error:
         stage(1, {}, USE_DRIVE=True)
     message = str(error.value)
-    assert "3.13.18" in message and f"Runtime version to {version}" in message
+    assert f"3.{minor}.0" in message and "3.11 through 3.14" in message
     assert "Save" in message and "Run all" in message
     assert not mounts
 
@@ -138,7 +149,7 @@ def test_manual_setup_matches_form_defaults(notebook):
         for key in ("file-options", "run-options")
     }
     optional = controls["file-options"] + controls["run-options"]
-    assert len(set(optional)) == len(optional) == 32
+    assert len(set(optional)) == len(optional) == 33
     stage(1, notebook, skip_options=True)
     initial = {}
     stage(1, initial)
@@ -656,3 +667,84 @@ def test_colab_live_output_keeps_solver_result(notebook, tmp_path, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError) as exc:
         notebook["run_solver"]([sys.executable, "-c", "exit(3)"])
     assert exc.value.returncode == 3
+
+
+def test_local_scratch_disk_and_solver_options(notebook, tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    from winding_field import scroll
+    import torch
+
+    gib = 2**30
+    root = tmp_path / notebook["key"]({})
+    root.mkdir()
+    afv = tmp_path / "test.afv"
+    afv.touch()
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=227 * gib))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=96 * gib)
+    )
+    nodes = [116, 1578, 1727]
+
+    def plan(cmd):
+        assert "--run-arg=--reserve-gib=30" in cmd
+        memory = float(cmd[cmd.index("--gpu-memory-gib") + 1])
+        core, _ = scroll.auto_tile_nodes(memory * gib, 34.56, 32)
+        assert core == 192
+        out = Path(cmd[cmd.index("--output") + 1])
+        out.mkdir()
+        doc = dict(
+            tiles=[{"id": "0", "supported": True}],
+            run_args=[],
+            grid=dict(voxel_lo_zyx=[0] * 3, shape_zyx=nodes, ratio=4, spacing_um=34.56),
+            ct=dict(source="scan"),
+            surface_model="winding-surface",
+            overlap_nodes=32,
+            tile_nodes=core,
+        )
+        (out / "TILES.json").write_text(json.dumps(doc))
+
+    notebook.update(
+        LOCAL_SURFACE=True,
+        SURFACE_BATCH="2",
+        RUN_BASE=tmp_path,
+        plan_inputs={},
+        afv_path=afv,
+        ct_source="scan",
+        ct_voxel_um=8.64,
+        ratio=4,
+        nodes_zyx=nodes,
+        bounds_zyx=[0, 461, 0, 6309, 0, 6905],
+        fibres_geometry_path=None,
+        surface_args=[],
+        run_cmd=plan,
+    )
+    # Redirect only the runtime path, leaving the Drive substitute separate.
+    path = tmp_path / "local"
+    notebook["Path"] = lambda p: path if p == "/content/winding-field-scratch" else Path(p)
+    stage(4, notebook)
+    assert notebook["tile_space"](192, 4.4142 * gib) / gib == pytest.approx(225.29, abs=0.01)
+
+    def solver(cmd):
+        assert cmd[-4:] == ["--surface-scratch", str(path), "--surface-batch", "2"]
+        return SimpleNamespace(
+            stdout=json.dumps(
+                dict(
+                    status="TILES_DONE", DONE=1, PREPARED=0, FAILED=0, STOPPED=0, jobs=1, gpus=["0"]
+                )
+            )
+        )
+
+    notebook["run_cmd"] = solver
+    stage(5, notebook)
+    plan = notebook["PLAN_DIR"]
+    (plan / "LOCAL_SURFACE.json").write_text(json.dumps({"root": str(path)}))
+    folder = path / "tiles/0"
+    folder.mkdir(parents=True)
+    (folder / "RUN.json").write_text('{"status":"RUNNING","active_stage":"prepare"}')
+    monitor = notebook["SolverProgress"](plan)
+    rows = dict(monitor.snapshot()[2])
+    assert rows["Active tile"] == "0 · prepare"
+    assert "Local disk free" in rows

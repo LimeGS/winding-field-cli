@@ -29,6 +29,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -760,6 +761,11 @@ def _tile_done(run):
     return "field" in state.get("stages", {}) and (run / "FIELD.json").is_file()
 
 
+def _ready_for_merge(run):
+    # A normal --until field stop is PAUSED because later mesh stages are optional.
+    return _tile_done(run) and _json(run / "RUN.json").get("status") in {"PAUSED", "COMPLETE"}
+
+
 def _run_until(run_args):
     """The stage a tile run stops after: the last --until wins, as in argparse."""
     until = "field"
@@ -813,6 +819,59 @@ def run_tiles(args):
     until = _run_until(run_args)
     per_gpu = int((document.get("tile_memory") or {}).get("jobs_per_gpu", 1))
     jobs = args.jobs or (len(gpus) * per_gpu if gpus else 1)
+    work = root
+    scratch = getattr(args, "surface_scratch", None)
+    batch = getattr(args, "surface_batch", 1)
+    settings = root / "LOCAL_SURFACE.json"
+    if not scratch and settings.exists():
+        raise ValueError("Resume this plan with --surface-scratch and its original batch limit")
+    if batch != 1 and not scratch:
+        raise ValueError("--surface-batch requires --surface-scratch")
+    if scratch:
+        from .scroll_checkpoint import local_root, publish
+
+        if (
+            not cleanup_surface
+            or until != "field"
+            or document.get("surface_model") != "winding-surface"
+            or any(a.split("=")[0] == "--winding-tiles" for a in run_args)
+        ):
+            raise ValueError(
+                "--surface-scratch requires inferred surfaces, --until field and --cleanup-surface-cache"
+            )
+        if args.jobs not in (None, 1):
+            raise ValueError("--surface-scratch supports one tile at a time")
+        jobs = 1
+        work = local_root(scratch, root)
+        if (
+            work.is_symlink()
+            or (work / "tiles").is_symlink()
+            or work == root
+            or work in root.parents
+        ):
+            raise ValueError("unsafe scratch directory")
+        (work / "tiles").mkdir(parents=True, exist_ok=True)
+        for tile in queue:
+            tid = tile["id"]
+            if (
+                not tid
+                or Path(tid).name != tid
+                or tid in (".", "..")
+                or (work / "tiles" / tid).is_symlink()
+            ):
+                raise ValueError("unsafe scratch tile id")
+            dest = root / "tiles" / tid
+            if dest.exists() and (
+                not _tile_done(dest) or not (dest / "MERGE_INPUT.json").is_file()
+            ):
+                raise ValueError(
+                    "Finish the existing tile without --surface-scratch or use a new plan"
+                )
+        options = dict(batch=batch, root=str(work))
+        if settings.exists() and _json(settings)["batch"] != batch:
+            raise ValueError("surface batch changed; use a new plan")
+        atomic_json(settings, options)
+
     # Each tile process sees one GPU; tiles go to the least loaded one.
     load = {g: 0 for g in gpus}
     running = {}
@@ -823,7 +882,9 @@ def run_tiles(args):
         nonlocal stopping
         stopping = True
         for tile_id in running:
-            (root / "tiles" / tile_id / "STOP").touch()
+            folder = work / "tiles" / tile_id
+            if folder.is_dir():
+                (folder / "STOP").touch()
 
     previous = {s: signal.signal(s, stop) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
@@ -833,10 +894,25 @@ def run_tiles(args):
                 tile = pending.pop(0)
                 run = root / "tiles" / tile["id"]
                 if _tile_done(run):
+                    if scratch:
+                        status_path = root / "status" / (tile["id"] + ".json")
+                        if not status_path.exists() or _json(status_path).get("status") != "DONE":
+                            atomic_json(status_path, dict(status="DONE", exit_code=0, seconds=0))
                     if cleanup_surface:
                         _cleanup_tile_surface_cache(run)
                     results[tile["id"]] = "DONE"
                     continue
+                if scratch:
+                    run = work / "tiles" / tile["id"]
+                    if _ready_for_merge(run):
+                        publish(run, root / "tiles" / tile["id"])
+                        atomic_json(
+                            root / "status" / (tile["id"] + ".json"),
+                            dict(status="DONE", exit_code=0, seconds=0),
+                        )
+                        results[tile["id"]] = "DONE"
+                        shutil.rmtree(run)
+                        continue
                 if (run / "RUN.json").exists():
                     command = executable + ["field", str(run)]
                 else:
@@ -853,6 +929,8 @@ def run_tiles(args):
                         str(
                             Path(args.cache).resolve()
                             if args.cache
+                            else work / "cache"
+                            if scratch
                             else root / "cache" / tile["id"]
                         ),
                         "--output",
@@ -868,6 +946,8 @@ def run_tiles(args):
                     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
                     log.write(f"# GPU {gpu}\n".encode())
                     log.flush()
+                if scratch:
+                    env = dict(env or os.environ, WF_LOCAL_SURFACE_BATCH=str(batch))
                 process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
                 running[tile["id"]] = (process, log, time.time(), gpu)
             if not running:
@@ -881,10 +961,13 @@ def run_tiles(args):
                 del running[tile_id]
                 if gpu is not None:
                     load[gpu] -= 1
-                run = root / "tiles" / tile_id
-                if _tile_done(run):
+                run = work / "tiles" / tile_id
+                done = (code == 0 and _ready_for_merge(run)) if scratch else _tile_done(run)
+                if done:
                     state = "DONE"
-                    if cleanup_surface:
+                    if scratch:
+                        publish(run, root / "tiles" / tile_id)
+                    elif cleanup_surface:
                         _cleanup_tile_surface_cache(run)
                 elif code == 0 and _tile_prepared(run, until):
                     state = "PREPARED"
@@ -895,6 +978,11 @@ def run_tiles(args):
                     root / "status" / f"{tile_id}.json",
                     dict(status=state, exit_code=code, seconds=time.time() - started),
                 )
+                if scratch:
+                    if state == "DONE":
+                        shutil.rmtree(run)
+                    else:
+                        pending.clear()
     finally:
         for s, handler in previous.items():
             signal.signal(s, handler)
@@ -972,7 +1060,12 @@ class _Tile:
         self.observed = FieldSource(
             dict(descriptor, support_policy="observed"), self.geometry, cache_bytes=64 << 20
         )
-        self.maps = Tiles(self.run / "maps", readonly=True)
+        self.maps = (
+            None
+            if (self.run / "MERGE_INPUT.json").exists()
+            else Tiles(self.run / "maps", readonly=True)
+        )
+        self.phase = None
         self.lo = np.asarray(tile["nodes_lo"])
         self.hi = np.asarray(tile["nodes_hi"])
         self.core_lo = np.asarray(tile["core_lo"])
@@ -984,7 +1077,30 @@ class _Tile:
     def close(self):
         self.stored.close()
         self.observed.close()
-        self.maps.close()
+        if self.maps is not None:
+            self.maps.close()
+        self.phase = None
+
+    def merge_phase(self, lo, hi):
+        from .field import map_axes
+
+        if self.maps is not None:
+            channel = (
+                "surface_phase"
+                if self.prepared.get("surface_method") in ("lasagna", "winding-surface")
+                else "presence"
+            )
+            return self.maps.sample((channel,), map_axes(self.prepared, self.geometry, lo, hi))[
+                channel
+            ]
+        if self.phase is None:
+            phase = self.run / "phase.npy"
+            if file_sha(phase) != _json(self.run / "MERGE_INPUT.json")["phase_sha256"]:
+                raise ValueError("corrupt merge phase grid")
+            self.phase = np.load(phase, mmap_mode="r", allow_pickle=False)
+            if list(self.phase.shape) != self.geometry["shape_zyx"]:
+                raise ValueError("invalid merge phase grid shape")
+        return self.phase[tuple(map(slice, lo, hi))]
 
 
 CORRECTION_STEP = 4
@@ -1727,17 +1843,7 @@ def _merge_chunk(task):
         own_lo = np.maximum(first, tile.core_lo)
         own_hi = np.minimum(last, tile.core_hi + 1)
         if (own_hi > own_lo).all():
-            from .field import map_axes
-
-            meta = tile.prepared
-            channel = (
-                "surface_phase"
-                if meta.get("surface_method") in ("lasagna", "winding-surface")
-                else "presence"
-            )
-            presence = tile.maps.sample(
-                (channel,), map_axes(meta, tile.geometry, own_lo - tile.lo, own_hi - tile.lo)
-            )[channel]
+            presence = tile.merge_phase(own_lo - tile.lo, own_hi - tile.lo)
             own = tuple(slice(a - b, c - b) for a, b, c in zip(own_lo, lo, own_hi))
             own_tile = tuple(slice(a - b, c - b) for a, b, c in zip(own_lo, first, own_hi))
             owners.append((own, presence, seen[own_tile] & stored[own_tile]))
@@ -2686,6 +2792,17 @@ def _parser():
         "visible GPUs; empty string: none)",
     )
     p.add_argument("--ids", nargs="*")
+    p.add_argument(
+        "--surface-scratch",
+        help="local workspace for inferred windows and CT cache; publish merge checkpoints only",
+    )
+    p.add_argument(
+        "--surface-batch",
+        type=int,
+        choices=[1, 2, 4],
+        default=1,
+        help="maximum CT windows per forward pass in local mode",
+    )
     p.add_argument("--executable", nargs="+", help="command prefix (default: this Python)")
     p.add_argument(
         "--cache",
@@ -2848,6 +2965,7 @@ def main(argv=None):
             "local",
             "cache",
             "renders",
+            "surface_scratch",
         ),
     )
     try:

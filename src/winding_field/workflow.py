@@ -233,7 +233,10 @@ def plan(config, volume=None, stages=()):
             else:
                 tile_info = winding_surface.tile_plan(shape, config)
                 voxel_total = sum(math.prod(t["shape_zyx"]) for t in tile_info["tiles"])
-                winding_tiles_bytes = voxel_total * 24
+                # Stored NPZ has six float32 channels and 32 float16 embedding channels.
+                winding_tiles_bytes = voxel_total * (
+                    88 if os.environ.get("WF_LOCAL_SURFACE_BATCH") else 24
+                )
         elif config.get("lasagna_input"):
             from .lasagna_input import source_identity, streamed
 
